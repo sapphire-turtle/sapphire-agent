@@ -157,6 +157,9 @@ pub struct ServeState {
     /// aborting startup — a resumed subagent falls back to one-shot
     /// rather than the process failing to start.
     pub(crate) subagent_cache: Option<Arc<SubagentCache>>,
+    /// The ACP turn that may hold for background tasks, per session id:
+    /// the newest prompt's, on whichever connection.
+    pub(crate) acp_holds: acp::Holds,
     /// Background tasks started by sessions and their undelivered results.
     pub(crate) background: Arc<crate::background::BackgroundTasks>,
     /// Background shell commands still running, for peeking at their
@@ -235,6 +238,7 @@ impl ServeState {
             acp_session_store,
             acp_sessions: tokio::sync::Mutex::new(HashSet::new()),
             subagent_cache,
+            acp_holds: Default::default(),
             background,
             shell_runs: Arc::new(crate::tools::background_shell::ShellRuns::new()),
             acp_terminals: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -2866,16 +2870,17 @@ impl TurnLoop<'_> {
                 Ok(resp) if !resp.has_tool_calls() => {
                     let text = resp.text.unwrap_or_default();
                     // A holding turn may call the provider again after this
-                    // reply, and providers reject an empty message that is
+                    // reply, and providers reject a blank message that is
                     // not the last one.
-                    if hold.is_none() || !text.is_empty() {
+                    let blank = text.is_empty() || (hold.is_some() && text.trim().is_empty());
+                    if hold.is_none() || !blank {
                         let msg = ChatMessage::assistant(&text);
                         history.push(msg.clone());
                         if let Some(p) = self.persistence {
                             p.append_message(&msg);
                         }
                     }
-                    if !text.is_empty() {
+                    if !blank {
                         progress.message_chunk(&text).await;
                         accumulated_text.push(text);
                     }
@@ -4521,6 +4526,7 @@ rooms    = []
             acp_session_store,
             acp_sessions: Default::default(),
             subagent_cache,
+            acp_holds: Default::default(),
             background: crate::background::BackgroundTasks::in_memory(4),
             shell_runs: Default::default(),
             acp_terminals: Default::default(),
@@ -5889,13 +5895,13 @@ type = "mock"
         assert!(state.background.has_inbox(sid));
     }
 
-    /// A model that says nothing after dispatching must not have an empty
+    /// A model that says nothing after dispatching must not have a blank
     /// assistant message sent back on the resume: providers reject those.
     #[tokio::test]
     async fn a_silent_reply_is_not_sent_back_when_the_hold_resumes() {
         let (state, log) = ServeState::for_test_scripted_with_log(
             true,
-            vec![final_round(""), final_round("all done")],
+            vec![final_round(" \n"), final_round("all done")],
         );
         let sid = "hold-silent";
         let id = finished_task_pending(&state, sid, "scout");
@@ -5909,8 +5915,8 @@ type = "mock"
         assert!(
             calls[1]
                 .iter()
-                .all(|m| texts_of(m).iter().all(|t| !t.is_empty())),
-            "an empty message was sent: {:?}",
+                .all(|m| texts_of(m).iter().all(|t| !t.trim().is_empty())),
+            "a blank message was sent: {:?}",
             calls[1]
         );
     }

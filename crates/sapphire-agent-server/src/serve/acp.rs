@@ -156,7 +156,7 @@ struct AcpSession {
     ///
     /// Entries are removed by the turn that owns them, so this holds only
     /// turns that are still running.
-    turns: HashMap<u64, TurnTokens>,
+    turns: HashMap<u64, CancellationToken>,
     /// The permission mode this session is in. Per session, not per
     /// connection: two sessions on one socket are judged separately.
     /// Shared, so a background child started from this session follows a
@@ -169,14 +169,53 @@ struct AcpSession {
     client_mcp: Arc<ClientMcp>,
 }
 
-/// What can end a turn in flight from outside it.
-struct TurnTokens {
-    /// Stops the turn: `session/cancel`, or the client gone.
-    cancel: CancellationToken,
-    /// Ends only its wait for background tasks: a newer prompt on the
-    /// session, which takes that wait over. See
-    /// [`TurnHost::hold_for_background`](super::TurnHost::hold_for_background).
+/// See [`ServeState::acp_holds`]. The number tells one turn's token from
+/// the next's: `CancellationToken` has no identity.
+pub(crate) type Holds = Arc<std::sync::Mutex<HashMap<String, (u64, CancellationToken)>>>;
+
+/// One turn's place as its session's holder, given up when dropped.
+struct Hold {
+    holds: Holds,
+    session: String,
+    id: u64,
+    /// Fired when a newer prompt on the session takes the place, from this
+    /// connection or another.
     release: CancellationToken,
+}
+
+impl Hold {
+    /// Take the place, releasing whichever turn has it. Two turns waiting
+    /// on the same tasks would race for their results; the newest waits.
+    fn take(holds: &Holds, session: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let release = CancellationToken::new();
+        let older = holds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session.to_string(), (id, release.clone()));
+        if let Some((_, older)) = older {
+            older.cancel();
+        }
+        Self {
+            holds: Arc::clone(holds),
+            session: session.to_string(),
+            id,
+            release,
+        }
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut holds = self.holds.lock().unwrap_or_else(|e| e.into_inner());
+        if holds
+            .get(&self.session)
+            .is_some_and(|(id, _)| *id == self.id)
+        {
+            holds.remove(&self.session);
+        }
+    }
 }
 
 /// A session's current mode, written by `session/set_mode` and read live
@@ -292,7 +331,11 @@ struct AcpProgress {
     /// Holds this turn while its session has background tasks running,
     /// until fired. Set by the `session/prompt` handler; `None` from
     /// [`Self::new`], and so on every detached copy, as `session_tools` is.
-    hold: Option<CancellationToken>,
+    hold: Option<Hold>,
+    /// Whether prose was the last thing this turn sent. Chunks are
+    /// fragments of one message, so a second piece with no tool call
+    /// between them needs a break of its own.
+    prose_open: std::sync::atomic::AtomicBool,
 }
 
 /// The `(read, write)` pair `TurnHost::client_fs_caps` reports, pulled
@@ -408,6 +451,7 @@ impl AcpProgress {
             terminals,
             session_tools: None,
             hold: None,
+            prose_open: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -457,6 +501,8 @@ impl super::TurnHost for AcpProgress {
     /// between the executor and the call; that stopped being true when
     /// the gate landed.
     async fn tool_start(&self, id: &str, name: &str, input: &serde_json::Value) {
+        self.prose_open
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         self.notify(SessionUpdate::ToolCall(
             AcpToolCall::new(ToolCallId::new(id), name)
                 .status(ToolCallStatus::Pending)
@@ -493,9 +539,20 @@ impl super::TurnHost for AcpProgress {
     /// `session/prompt` handler — because everything in it has already
     /// come through here, and sending it again would duplicate the whole
     /// reply.
+    ///
+    /// A held turn's replies follow one another directly, and are kept
+    /// apart by a blank line.
     async fn message_chunk(&self, text: &str) {
+        let follows = self
+            .prose_open
+            .swap(true, std::sync::atomic::Ordering::Relaxed);
+        let text = if follows {
+            format!("\n\n{text}")
+        } else {
+            text.to_string()
+        };
         self.notify(SessionUpdate::AgentMessageChunk(ContentChunk::new(
-            ContentBlock::Text(TextContent::new(text.to_string())),
+            ContentBlock::Text(TextContent::new(text)),
         )));
     }
 
@@ -604,7 +661,7 @@ impl super::TurnHost for AcpProgress {
     }
 
     fn hold_for_background(&self) -> Option<CancellationToken> {
-        self.hold.clone()
+        self.hold.as_ref().map(|hold| hold.release.clone())
     }
 
     /// An equivalent of this host with a fresh error slot: the
@@ -1768,7 +1825,7 @@ pub(crate) async fn serve_connection<O, I>(
                     match sessions.inner.lock().await.get(&notif.session_id) {
                         Some(session) => {
                             for turn in session.turns.values() {
-                                turn.cancel.cancel();
+                                turn.cancel();
                             }
                         }
                         None => warn!(
@@ -1855,23 +1912,11 @@ pub(crate) async fn serve_connection<O, I>(
                         let mut guard = sessions.inner.lock().await;
                         guard.get_mut(&req.session_id).map(|session| {
                             let turn_cancel = connection_cancel.child_token();
-                            // Two turns waiting on the same tasks would
-                            // both resume; the newest one waits.
-                            for older in session.turns.values() {
-                                older.release.cancel();
-                            }
-                            let release = CancellationToken::new();
-                            session.turns.insert(
-                                turn,
-                                TurnTokens {
-                                    cancel: turn_cancel.clone(),
-                                    release: release.clone(),
-                                },
-                            );
+                            session.turns.insert(turn, turn_cancel.clone());
                             (
                                 session.agent_session_id.clone(),
                                 turn_cancel,
-                                release,
+                                Hold::take(&state.acp_holds, &session.agent_session_id),
                                 Arc::clone(&session.mode),
                                 session.client_capabilities.clone(),
                                 session.cwd.clone(),
@@ -1882,7 +1927,7 @@ pub(crate) async fn serve_connection<O, I>(
                     let Some((
                         agent_session_id,
                         turn_cancel,
-                        release,
+                        hold,
                         live_mode,
                         client_capabilities,
                         cwd,
@@ -1997,7 +2042,7 @@ pub(crate) async fn serve_connection<O, I>(
                                 Arc::clone(&state.acp_terminals),
                             );
                             progress.session_tools = session_tools.clone();
-                            progress.hold = Some(release);
+                            progress.hold = Some(hold);
                             let progress = Arc::new(progress);
 
                             // Bound to a `let` on purpose: that drops the
@@ -3662,7 +3707,8 @@ mod tests {
 
         finish_task(&state, &sid, &task);
         let (prose, reply) = until_reply(&mut ws, 2).await;
-        assert_eq!(prose, ["all done"]);
+        // Chunks are fragments of one message: the break is sent.
+        assert_eq!(prose, ["\n\nall done"]);
         assert_eq!(reply["result"]["stopReason"], "end_turn", "got {reply}");
     }
 
@@ -3694,6 +3740,49 @@ mod tests {
         let seen = format!("{:?}", log.messages().last().unwrap());
         assert!(seen.contains("started"), "the earlier reply: {seen}");
         assert!(seen.contains("found it"), "the task's result: {seen}");
+    }
+
+    /// The session, not the connection, has one holder: a client that
+    /// reconnected must not race its own dead connection for the result.
+    #[tokio::test]
+    async fn a_prompt_on_another_connection_releases_the_first() {
+        let state = ServeState::for_test_scripted(
+            true,
+            vec![
+                reply_round("started"),
+                reply_round("and this too"),
+                reply_round("all done"),
+            ],
+        );
+        let addr = spawn(Arc::clone(&state)).await;
+        let (mut old, sid, task) = session_with_a_task(&state, &addr).await;
+        send_prompt(&mut old, 2, &sid).await;
+        until_prose(&mut old, "started").await;
+
+        let mut new = connect(&addr).await;
+        send_after_initialize(&mut new, load_request(1, &sid)).await;
+        until_reply(&mut new, 1).await;
+        send_prompt(&mut new, 2, &sid).await;
+        let (_, reply) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), until_reply(&mut old, 2))
+                .await
+                .expect("the older turn still holds");
+        assert_eq!(reply["result"]["stopReason"], "end_turn", "got {reply}");
+        until_prose(&mut new, "and this too").await;
+        assert_unanswered(&mut new).await;
+
+        finish_task(&state, &sid, &task);
+        let (prose, reply) = until_reply(&mut new, 2).await;
+        assert_eq!(prose, ["\n\nall done"]);
+        assert_eq!(reply["result"]["stopReason"], "end_turn", "got {reply}");
+        // The entry goes with the turn's host, just after the answer.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !state.acp_holds.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("an ended turn leaves no entry behind");
     }
 
     /// Reopening a session on the connection that already has it must not
@@ -3753,7 +3842,8 @@ mod tests {
 
         finish_task(&state, &sid, &task);
         let (prose, reply) = until_reply(&mut ws, 3).await;
-        assert_eq!(prose, ["all done"]);
+        // Chunks are fragments of one message: the break is sent.
+        assert_eq!(prose, ["\n\nall done"]);
         assert_eq!(reply["result"]["stopReason"], "end_turn", "got {reply}");
     }
 
@@ -5189,7 +5279,7 @@ mod tests {
                         PathBuf::from("/work"),
                         Arc::clone(&state.acp_terminals),
                     );
-                    progress.hold = Some(CancellationToken::new());
+                    progress.hold = Some(Hold::take(&state.acp_holds, "s-live-mode"));
                     assert!(progress.hold_for_background().is_some());
                     let detached = progress.detached();
                     assert!(
