@@ -51,11 +51,15 @@
 //!   that concurrency became *documented* rather than accidental, so this
 //!   says plainly that concurrent prompts on separate sessions are fine and
 //!   concurrent prompts on one session are not.
-//! - **A cancelled turn's future is dropped**, and `run_llm_turn` was not
-//!   written to be. Its user message is already on disk; its write-back to
-//!   `state.sessions` never runs. So a cancelled prompt is missing from the
-//!   next turn's model context but present in `list_sessions` and after a
-//!   restart. See the drop note on [`super::run_llm_turn`] itself.
+//! - **A cancelled turn's future is dropped** wherever it was awaiting. What
+//!   it had appended by then is on disk, and the next turn's model sees it:
+//!   [`super::run_llm_turn`] reads the history back from storage every turn.
+//!   See the drop note there.
+//!
+//! A turn is not answered while its session has background subagents or
+//! commands running: the model is resumed as each one ends
+//! ([`super::TurnHost::hold_for_background`]). A cancel stops the waiting
+//! but not the tasks, and a newer prompt takes the waiting over.
 
 use super::acp_mcp::{AcpMcpPeer, ClientMcp};
 use super::{ServeState, extract_bearer};
@@ -152,7 +156,7 @@ struct AcpSession {
     ///
     /// Entries are removed by the turn that owns them, so this holds only
     /// turns that are still running.
-    turns: HashMap<u64, CancellationToken>,
+    turns: HashMap<u64, TurnTokens>,
     /// The permission mode this session is in. Per session, not per
     /// connection: two sessions on one socket are judged separately.
     /// Shared, so a background child started from this session follows a
@@ -163,6 +167,16 @@ struct AcpSession {
     /// request on every `session/new`, `load` and `resume`: a client names
     /// its servers anew each time it opens a session.
     client_mcp: Arc<ClientMcp>,
+}
+
+/// What can end a turn in flight from outside it.
+struct TurnTokens {
+    /// Stops the turn: `session/cancel`, or the client gone.
+    cancel: CancellationToken,
+    /// Ends only its wait for background tasks: a newer prompt on the
+    /// session, which takes that wait over. See
+    /// [`TurnHost::hold_for_background`](super::TurnHost::hold_for_background).
+    release: CancellationToken,
 }
 
 /// A session's current mode, written by `session/set_mode` and read live
@@ -275,6 +289,10 @@ struct AcpProgress {
     /// every [`detached`](super::TurnHost::detached) copy: a background
     /// child, like a subagent, gets no session tools.
     session_tools: Option<Arc<crate::tools::ToolSet>>,
+    /// Holds this turn while its session has background tasks running,
+    /// until fired. Set by the `session/prompt` handler; `None` from
+    /// [`Self::new`], and so on every detached copy, as `session_tools` is.
+    hold: Option<CancellationToken>,
 }
 
 /// The `(read, write)` pair `TurnHost::client_fs_caps` reports, pulled
@@ -389,6 +407,7 @@ impl AcpProgress {
             cwd,
             terminals,
             session_tools: None,
+            hold: None,
         }
     }
 
@@ -582,6 +601,10 @@ impl super::TurnHost for AcpProgress {
         self.notify(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
             ContentBlock::Text(TextContent::new(text.to_string())),
         )));
+    }
+
+    fn hold_for_background(&self) -> Option<CancellationToken> {
+        self.hold.clone()
     }
 
     /// An equivalent of this host with a fresh error slot: the
@@ -1340,15 +1363,21 @@ async fn adopt_session(
         // A re-adopted session starts in `default` like any other, but it
         // keeps its mode cell, so background children started before the
         // re-adoption follow the reset and later `session/set_mode`s.
-        let mode = match guard.get(session_id) {
+        //
+        // So does what can end its turns in flight: a turn waiting on
+        // background tasks would otherwise be out of reach of a cancel.
+        let (mode, turns) = match guard.get_mut(session_id) {
             Some(held) => {
                 *held.mode.lock().unwrap_or_else(|e| e.into_inner()) =
                     crate::tools::policy::SessionMode::Default;
-                Arc::clone(&held.mode)
+                (Arc::clone(&held.mode), std::mem::take(&mut held.turns))
             }
-            None => Arc::new(std::sync::Mutex::new(
-                crate::tools::policy::SessionMode::Default,
-            )),
+            None => (
+                Arc::new(std::sync::Mutex::new(
+                    crate::tools::policy::SessionMode::Default,
+                )),
+                HashMap::new(),
+            ),
         };
         guard
             .insert(
@@ -1357,7 +1386,7 @@ async fn adopt_session(
                     agent_session_id: id.clone(),
                     cwd,
                     client_capabilities: sessions.client_capabilities.lock().unwrap().clone(),
-                    turns: HashMap::new(),
+                    turns,
                     mode,
                     client_mcp,
                 },
@@ -1739,7 +1768,7 @@ pub(crate) async fn serve_connection<O, I>(
                     match sessions.inner.lock().await.get(&notif.session_id) {
                         Some(session) => {
                             for turn in session.turns.values() {
-                                turn.cancel();
+                                turn.cancel.cancel();
                             }
                         }
                         None => warn!(
@@ -1826,10 +1855,23 @@ pub(crate) async fn serve_connection<O, I>(
                         let mut guard = sessions.inner.lock().await;
                         guard.get_mut(&req.session_id).map(|session| {
                             let turn_cancel = connection_cancel.child_token();
-                            session.turns.insert(turn, turn_cancel.clone());
+                            // Two turns waiting on the same tasks would
+                            // both resume; the newest one waits.
+                            for older in session.turns.values() {
+                                older.release.cancel();
+                            }
+                            let release = CancellationToken::new();
+                            session.turns.insert(
+                                turn,
+                                TurnTokens {
+                                    cancel: turn_cancel.clone(),
+                                    release: release.clone(),
+                                },
+                            );
                             (
                                 session.agent_session_id.clone(),
                                 turn_cancel,
+                                release,
                                 Arc::clone(&session.mode),
                                 session.client_capabilities.clone(),
                                 session.cwd.clone(),
@@ -1840,6 +1882,7 @@ pub(crate) async fn serve_connection<O, I>(
                     let Some((
                         agent_session_id,
                         turn_cancel,
+                        release,
                         live_mode,
                         client_capabilities,
                         cwd,
@@ -1954,6 +1997,7 @@ pub(crate) async fn serve_connection<O, I>(
                                 Arc::clone(&state.acp_terminals),
                             );
                             progress.session_tools = session_tools.clone();
+                            progress.hold = Some(release);
                             let progress = Arc::new(progress);
 
                             // Bound to a `let` on purpose: that drops the
@@ -3496,6 +3540,223 @@ mod tests {
         );
     }
 
+    fn reply_round(text: &str) -> crate::provider::ChatResponse {
+        crate::provider::ChatResponse {
+            prompt_usage: None,
+            text: Some(text.to_string()),
+            tool_calls: Vec::new(),
+            stop_reason: None,
+        }
+    }
+
+    /// A session on a fresh connection with one background subagent
+    /// running: the socket, the session id and the task id.
+    async fn session_with_a_task(
+        state: &Arc<ServeState>,
+        addr: &str,
+    ) -> (TestSocket, String, String) {
+        let mut ws = connect(addr).await;
+        send_after_initialize(&mut ws, new_session_request(1)).await;
+        let (_, reply) = until_reply(&mut ws, 1).await;
+        let sid = reply["result"]["sessionId"].as_str().unwrap().to_string();
+        let task = state
+            .background
+            .register(
+                &sid,
+                crate::background::TaskKind::Subagent {
+                    agent: "scout".into(),
+                    handle: "h".into(),
+                },
+                "scout".into(),
+            )
+            .unwrap();
+        (ws, sid, task)
+    }
+
+    fn finish_task(state: &Arc<ServeState>, sid: &str, task: &str) {
+        assert!(state.background.complete(
+            sid,
+            task,
+            crate::background::Outcome::Finished {
+                text: "found it".into(),
+                refused: vec![],
+            },
+        ));
+    }
+
+    async fn send_prompt(ws: &mut TestSocket, id: i64, sid: &str) {
+        ws.send(Message::Text(
+            prompt_request(id, sid, text_prompt("go"))
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    }
+
+    /// Read up to the reply to request `id`: the prose on the way, and the
+    /// reply.
+    async fn until_reply(ws: &mut TestSocket, id: i64) -> (Vec<String>, serde_json::Value) {
+        let mut prose = Vec::new();
+        loop {
+            let Message::Text(t) = next_frame(ws).await else {
+                continue;
+            };
+            let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+            let update = &v["params"]["update"];
+            if update["sessionUpdate"] == "agent_message_chunk" {
+                prose.push(update["content"]["text"].as_str().unwrap().to_string());
+            } else if v["id"] == id {
+                return (prose, v);
+            }
+        }
+    }
+
+    /// Read until the turn's next piece of prose, which must be `text`.
+    /// Fails on a reply to a prompt: the turn was not held.
+    async fn until_prose(ws: &mut TestSocket, text: &str) {
+        loop {
+            let Message::Text(t) = next_frame(ws).await else {
+                continue;
+            };
+            let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+            assert!(v["result"]["stopReason"].is_null(), "answered: {v}");
+            let update = &v["params"]["update"];
+            if update["sessionUpdate"] == "agent_message_chunk" {
+                assert_eq!(update["content"]["text"], text);
+                return;
+            }
+        }
+    }
+
+    /// No prompt is answered for long enough that one which does not hold
+    /// would have been.
+    async fn assert_unanswered(ws: &mut TestSocket) {
+        let answered = tokio::time::timeout(std::time::Duration::from_millis(200), async {
+            loop {
+                let Message::Text(t) = next_frame(ws).await else {
+                    continue;
+                };
+                let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                if !v["result"]["stopReason"].is_null() {
+                    return v;
+                }
+            }
+        })
+        .await;
+        assert!(answered.is_err(), "answered early: {answered:?}");
+    }
+
+    #[tokio::test]
+    async fn a_prompt_is_not_answered_while_a_task_runs() {
+        let state = ServeState::for_test_scripted(
+            true,
+            vec![reply_round("started"), reply_round("all done")],
+        );
+        let addr = spawn(Arc::clone(&state)).await;
+        let (mut ws, sid, task) = session_with_a_task(&state, &addr).await;
+
+        send_prompt(&mut ws, 2, &sid).await;
+        until_prose(&mut ws, "started").await;
+        assert_unanswered(&mut ws).await;
+
+        finish_task(&state, &sid, &task);
+        let (prose, reply) = until_reply(&mut ws, 2).await;
+        assert_eq!(prose, ["all done"]);
+        assert_eq!(reply["result"]["stopReason"], "end_turn", "got {reply}");
+    }
+
+    /// Esc while waiting stops the waiting, not the task, and costs the
+    /// next prompt nothing: it is given the reply and the result.
+    #[tokio::test]
+    async fn cancelling_a_held_prompt_keeps_the_task_and_its_result() {
+        let (state, log) = ServeState::for_test_scripted_with_log(
+            true,
+            vec![reply_round("started"), reply_round("noted")],
+        );
+        let addr = spawn(Arc::clone(&state)).await;
+        let (mut ws, sid, task) = session_with_a_task(&state, &addr).await;
+
+        send_prompt(&mut ws, 2, &sid).await;
+        until_prose(&mut ws, "started").await;
+        assert_unanswered(&mut ws).await;
+        ws.send(Message::Text(cancel_notification(&sid).to_string().into()))
+            .await
+            .unwrap();
+        let (_, reply) = until_reply(&mut ws, 2).await;
+        assert_eq!(reply["result"]["stopReason"], "cancelled", "got {reply}");
+        assert_eq!(state.background.pending(&sid).len(), 1);
+
+        finish_task(&state, &sid, &task);
+        send_prompt(&mut ws, 3, &sid).await;
+        let (_, reply) = until_reply(&mut ws, 3).await;
+        assert_eq!(reply["result"]["stopReason"], "end_turn", "got {reply}");
+        let seen = format!("{:?}", log.messages().last().unwrap());
+        assert!(seen.contains("started"), "the earlier reply: {seen}");
+        assert!(seen.contains("found it"), "the task's result: {seen}");
+    }
+
+    /// Reopening a session on the connection that already has it must not
+    /// put a held turn out of reach of `session/cancel`.
+    #[tokio::test]
+    async fn a_held_prompt_can_be_cancelled_after_a_reload() {
+        let state = ServeState::for_test_scripted(true, vec![reply_round("started")]);
+        let addr = spawn(Arc::clone(&state)).await;
+        let (mut ws, sid, _task) = session_with_a_task(&state, &addr).await;
+        send_prompt(&mut ws, 2, &sid).await;
+        until_prose(&mut ws, "started").await;
+
+        ws.send(Message::Text(load_request(5, &sid).to_string().into()))
+            .await
+            .unwrap();
+        let (_, reply) = until_reply(&mut ws, 5).await;
+        assert!(reply["error"].is_null(), "got {reply}");
+
+        ws.send(Message::Text(cancel_notification(&sid).to_string().into()))
+            .await
+            .unwrap();
+        let reply =
+            tokio::time::timeout(std::time::Duration::from_secs(5), until_reply(&mut ws, 2))
+                .await
+                .expect("the cancel did not reach the held turn")
+                .1;
+        assert_eq!(reply["result"]["stopReason"], "cancelled", "got {reply}");
+    }
+
+    #[tokio::test]
+    async fn a_second_prompt_releases_the_first() {
+        let state = ServeState::for_test_scripted(
+            true,
+            vec![
+                reply_round("started"),
+                reply_round("and this too"),
+                reply_round("all done"),
+            ],
+        );
+        let addr = spawn(Arc::clone(&state)).await;
+        let (mut ws, sid, task) = session_with_a_task(&state, &addr).await;
+
+        send_prompt(&mut ws, 2, &sid).await;
+        until_prose(&mut ws, "started").await;
+        assert_unanswered(&mut ws).await;
+
+        send_prompt(&mut ws, 3, &sid).await;
+        // The first answer and the second turn's prose race each other.
+        let (mut prose, reply) = until_reply(&mut ws, 2).await;
+        assert_eq!(reply["result"]["stopReason"], "end_turn", "got {reply}");
+        if prose.is_empty() {
+            until_prose(&mut ws, "and this too").await;
+            prose.push("and this too".into());
+        }
+        assert_eq!(prose, ["and this too"]);
+        assert_unanswered(&mut ws).await;
+
+        finish_task(&state, &sid, &task);
+        let (prose, reply) = until_reply(&mut ws, 3).await;
+        assert_eq!(prose, ["all done"]);
+        assert_eq!(reply["result"]["stopReason"], "end_turn", "got {reply}");
+    }
+
     /// A client that leaves mid-turn must stop the turn: a tool loop still
     /// calling a provider with nobody listening spends money and can still
     /// write to the workspace.
@@ -4917,7 +5178,7 @@ mod tests {
             .connect_with(
                 Lines::new(outgoing, incoming),
                 async |connection: ConnectionTo<Client>| {
-                    let progress = AcpProgress::new(
+                    let mut progress = AcpProgress::new(
                         SessionId::new("s-live-mode"),
                         connection,
                         "default".to_string(),
@@ -4928,7 +5189,13 @@ mod tests {
                         PathBuf::from("/work"),
                         Arc::clone(&state.acp_terminals),
                     );
+                    progress.hold = Some(CancellationToken::new());
+                    assert!(progress.hold_for_background().is_some());
                     let detached = progress.detached();
+                    assert!(
+                        detached.hold_for_background().is_none(),
+                        "only the session's own turn holds"
+                    );
                     assert_eq!(
                         detached.origin(),
                         Origin::Acp {
