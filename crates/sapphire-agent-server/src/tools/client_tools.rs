@@ -652,7 +652,9 @@ impl ClientShellStart {
                     A session may hold at most {MAX_TERMINALS_PER_SESSION} terminals at \
                     once; starting one more than that is refused, naming the handles \
                     already held, until one is freed. \
-                    To be told when a command finishes, use shell with background instead."
+                    To be told when a command finishes, use shell with background instead. \
+                    The turn does not end while such a background command runs, so start one \
+                    that never exits on its own with shell_start."
                 )
                 .into(),
                 input_schema: json!({
@@ -991,6 +993,14 @@ mod tests {
             spec.spec()
                 .description
                 .contains("To be told when a command finishes, use shell with background instead."),
+            "{}",
+            spec.spec().description
+        );
+        assert!(
+            spec.spec().description.contains(
+                "The turn does not end while such a background command runs, so start one \
+                 that never exits on its own with shell_start."
+            ),
             "{}",
             spec.spec().description
         );
