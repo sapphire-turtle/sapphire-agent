@@ -46,7 +46,7 @@ This is not a Windows quirk, and it is the reason `sherpa-onnx` was briefly link
 
 The resolution is to keep `ort` out of the default graph, which restores static linking and single-file distribution everywhere:
 
-- **`crates/sapphire-agent-server/`** (the agent) — no longer embeds in-process at all: embedding moved to the sapphire bridge (framework 0.17), and the `fastembed-embed` feature (off by default since #225) is gone.
+- **`crates/sapphire-agent-server/`** (the agent) — embeds through the framework's `embed` feature (framework 0.30, #442), which runs its model on candle, not `ort`; the `fastembed-embed` feature (off by default since #225) is gone.
 - The old voice-satellite CLI's openWakeWord detector is gone, and so is the satellite (#278).
 - **`desktop/`** — never pulled `ort`. It links the agent (and so sherpa-onnx) now that it runs the CLI, statically like the headless edition.
 

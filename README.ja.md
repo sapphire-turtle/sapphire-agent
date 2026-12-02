@@ -31,7 +31,7 @@
   - `sapphire-agent` — チャネルリスナー＋JSON-RPC HTTP制御API（`/rpc`、`/a2a`、`/acp`）を開始
   - `sapphire-agent init [PATH]` — エージェントが読むファイル（`AGENTS.md`、`SOUL.md`など）でワークスペースをシードし、貼り付けるホストローカル設定を出力。既存ファイルを決して上書きしない
   - `sapphire-agent verify` — 設定を検証し、各 API キーがどの session_profile で動くかを含む読み込まれたワークスペースファイルを報告
-  - sapphire-framework の動詞（稼働中のサーバーまたは bridge と話す）: `status`、`service install|uninstall|status`、`workspace init|select|show|…`（エージェントは選択されたワークスペースを扱う。`config.toml` の `workspace_dir` は初回起動時にだけ取り込まれ、切り替えるとエージェントは新しいワークスペースで再起動する）、`api-key add|list|rotate|retire|restore`（ベアラートークンでエージェントにアクセスするクライアント。ワークスペースの API キーで、それぞれ `add --profile` で指定した session profile で動く。`add` と `rotate` はトークンを一度だけ表示）、`config`。ワークグループ・デバイス・埋め込みは bridge のもの: `sapphire-bridge workgroup|device|embedding`
+  - sapphire-framework の動詞（稼働中のサーバーと話す）: `status`、`service install|uninstall|status`、`workspace init|select|show|…`（エージェントは選択されたワークスペースを扱う。`config.toml` の `workspace_dir` は初回起動時にだけ取り込まれ、切り替えるとエージェントは新しいワークスペースで再起動する）、`api-key add|list|rotate|retire|restore`（ベアラートークンでエージェントにアクセスするクライアント。ワークスペースの API キーで、それぞれ `add --profile` で指定した session profile で動く。`add` と `rotate` はトークンを一度だけ表示）、`config`（埋め込みも `embed.*` 設定で行う）、ワークスペースのデバイスは `device list|invite|retire` と `workspace join <チケット>`
   - `sapphire-agent chat` — 同じホストで動いているエージェントとローカル IPC 経由で対話する REPL（`-m TEXT` で単発、`--list`、`--history`、`--session ID`、`--json`）。`[cli].profile` のルームプロファイルで動く
 
 ## インストール
@@ -60,8 +60,7 @@ curl -fsSL https://raw.githubusercontent.com/sapphire-turtle/sapphire-agent/main
 
 `sapphire-agent` を `~/.local/bin` にインストールします。ダウンロードしたファイルは、SHA-256 と、
 [minisign](https://jedisct1.github.io/minisign/) が `PATH` にあれば署名も確認してから入れます。
-同期に使う `sapphire-bridge` は入らないので、同期するホストでは [sapphire-framework のスクリプト](https://github.com/sapphire-turtle/sapphire-framework/tree/main/install/README.ja.md)で
-あわせて入れてください。オプションはそちらと同じです。
+オプションは [sapphire-framework のスクリプト](https://github.com/sapphire-turtle/sapphire-framework/tree/main/install/README.ja.md) と同じです。
 
 ### ヘッドレス版：cargo-binstall か cargo
 

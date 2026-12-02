@@ -18,9 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use sapphire_framework::ipc::ManagedBy;
 use sapphire_framework::server::{
-    AppServer, BridgeConnector, ReleaseSource, Selection, SelectionFile, SyncRuntime, WorkspaceHost,
+    AppServer, ReleaseSource, Selection, SelectionFile, SyncRuntime, WorkspaceHost,
 };
 use sapphire_framework::workspace::WorkspaceState;
 use tokio_util::sync::CancellationToken;
@@ -74,8 +73,7 @@ fn adopt_into(file: &SelectionFile, dir: &Path) -> Result<PathBuf> {
 
 /// The server the framework's one-shot verbs dispatch against. `status`,
 /// `workspace`, `service` and the rest read only the app name and the
-/// service spec from it and talk to the running server or the bridge
-/// themselves; `api-key` reads its key profiles, which the caller sets
+/// service spec from it and talk to the running server themselves; `api-key` reads its key profiles, which the caller sets
 /// ([`AppServer::key_profiles`]) to the room profiles.
 pub fn build(edition: Edition) -> AppServer {
     AppServer::new(&APP_CTX, VERSION)
@@ -83,22 +81,16 @@ pub fn build(edition: Edition) -> AppServer {
         .app_api(crate::serve::acp_tunnel::APP_API)
 }
 
-/// Attach sync, through the host's `sapphire-bridge`.
-///
-/// The framework connects when the server runs, and connects again whenever
-/// the bridge restarts. A bridge that is not running is not fatal — the agent
-/// serves its workspace without sync and picks the bridge up once it starts —
-/// but any other failure (a bridge of another version, say) stops the start.
-/// This is `AppServer::sync_via_bridge`, keeping the runtime for `placement`
-/// to ask.
-pub fn with_sync(server: AppServer) -> Result<(AppServer, Arc<SyncRuntime>)> {
-    let runtime = Arc::new(SyncRuntime::connecting(
-        &APP_CTX,
-        BridgeConnector::standard(APP_CTX.app_name, VERSION),
-        std::env::current_exe().context("locating this executable")?,
-        ManagedBy::Service,
-    ));
-    Ok((server.sync(Arc::clone(&runtime)), runtime))
+/// Attach sync over this app's own endpoint (bound when the server starts
+/// serving), and embedding with the model the `embed.*` settings name for
+/// `workspace_search`'s semantic mode. Returns the runtime for `placement` to
+/// ask.
+pub fn with_sync(server: AppServer) -> (AppServer, Arc<SyncRuntime>) {
+    let server = server
+        .p2p()
+        .embed_factory(sapphire_framework::embed::factory::factory());
+    let runtime = Arc::clone(server.sync_runtime().expect("p2p mounts a runtime"));
+    (server, runtime)
 }
 
 /// The workspace the running server has open, once it has one.
@@ -170,10 +162,10 @@ pub fn watch_for_switch(
 ///
 /// A new host has no workspace yet, and the agent's config is partly in it
 /// (`.sapphire-agent/config.toml`): the workspace verbs that would fetch it —
-/// `workspace init --sync --remote-workspace` above all — need a running
+/// `workspace join` above all — need a running
 /// server, so refusing to serve would leave nothing to fetch it with. The
 /// server comes up as it would around the agent (IPC, the selected
-/// workspace, sync through the bridge), and the agent with it once the
+/// workspace, sync), and the agent with it once the
 /// config can be used.
 ///
 /// The host config and the served workspace's config are watched; a change
@@ -199,7 +191,7 @@ pub async fn serve_without_agent(
     // Read from the config when asked: while it does not load, no room
     // profile is offered as a key profile.
     let profiles = crate::device_auth::configured_key_profiles(Some(host_config.to_owned()));
-    let (server, _sync) = with_sync(build(edition).key_profiles(profiles))?;
+    let (server, _sync) = with_sync(build(edition).key_profiles(profiles));
     let host = Arc::clone(server.host());
     let server_task = {
         let shutdown = shutdown.clone();
