@@ -208,6 +208,8 @@ pub(crate) struct BackgroundTasks {
     dir: Option<PathBuf>,
     max_per_session: usize,
     sessions: Mutex<HashMap<String, SessionTasks>>,
+    /// Notified whenever a task ends or the inbox grows, in any session.
+    changed: tokio::sync::Notify,
 }
 
 impl BackgroundTasks {
@@ -216,6 +218,7 @@ impl BackgroundTasks {
             dir: None,
             max_per_session,
             sessions: Mutex::new(HashMap::new()),
+            changed: tokio::sync::Notify::new(),
         })
     }
 
@@ -296,6 +299,7 @@ impl BackgroundTasks {
             dir,
             max_per_session,
             sessions: Mutex::new(sessions),
+            changed: tokio::sync::Notify::new(),
         });
         {
             let map = this.lock();
@@ -440,6 +444,7 @@ impl BackgroundTasks {
         };
         s.running.remove(pos);
         self.persist(session, s);
+        self.changed.notify_waiters();
         true
     }
 
@@ -493,6 +498,7 @@ impl BackgroundTasks {
             finished_at: Timestamp::now(),
         });
         self.persist(session, s);
+        self.changed.notify_waiters();
         true
     }
 
@@ -524,6 +530,7 @@ impl BackgroundTasks {
             finished_at: Timestamp::now(),
         });
         self.persist(session, s);
+        self.changed.notify_waiters();
         true
     }
 
@@ -579,6 +586,7 @@ impl BackgroundTasks {
             finished_at: Timestamp::now(),
         });
         self.persist(session, s);
+        self.changed.notify_waiters();
         true
     }
 
@@ -612,6 +620,7 @@ impl BackgroundTasks {
             s.inbox.append(&mut s.in_flight);
             s.inbox.sort_by_key(|c| c.finished_at);
             self.persist(session, s);
+            self.changed.notify_waiters();
         }
     }
 
@@ -633,6 +642,32 @@ impl BackgroundTasks {
         self.lock().get(session).is_some_and(|s| {
             !s.running.is_empty() || !s.inbox.is_empty() || !s.in_flight.is_empty()
         })
+    }
+
+    /// Wait until `session` has an undelivered completion (`true`), or has
+    /// neither one nor a running task (`false`). Questions are not waited
+    /// for: a human answers those, in their own time.
+    pub(crate) async fn wait_for_completion(&self, session: &str) -> bool {
+        loop {
+            // Registered before the check, so a task that ends between the
+            // check and the await still wakes this.
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let map = self.lock();
+                let Some(s) = map.get(session) else {
+                    return false;
+                };
+                if !s.inbox.is_empty() {
+                    return true;
+                }
+                if s.running.iter().all(|r| is_question(&r.task)) {
+                    return false;
+                }
+            }
+            changed.await;
+        }
     }
 
     /// Whether `id` is a shell command of `session` that has ended (one of
@@ -663,6 +698,7 @@ impl BackgroundTasks {
         let task = r.task.clone();
         Self::cancel_running(s, r);
         self.persist(session, s);
+        self.changed.notify_waiters();
         Ok(task)
     }
 
@@ -696,6 +732,7 @@ impl BackgroundTasks {
         {
             let _ = std::fs::remove_file(dir.join(format!("{session}.json")));
         }
+        self.changed.notify_waiters();
         questions
     }
 
@@ -1436,5 +1473,98 @@ mod tests {
             s,
             "[Question bg-1 was interrupted by a restart: \"Ship it?\"]"
         );
+    }
+
+    /// `wait_for_completion`, failing rather than hanging.
+    async fn wait(t: &BackgroundTasks, session: &str) -> bool {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            t.wait_for_completion(session),
+        )
+        .await
+        .expect("the wait never woke")
+    }
+
+    /// Start a wait on `session` and let it go to sleep.
+    async fn start_wait(
+        t: &Arc<BackgroundTasks>,
+        session: &'static str,
+    ) -> tokio::task::JoinHandle<bool> {
+        let t = Arc::clone(t);
+        let waiting = tokio::spawn(async move { wait(&t, session).await });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "nothing has ended yet");
+        waiting
+    }
+
+    #[tokio::test]
+    async fn wait_returns_false_with_nothing_running() {
+        let t = BackgroundTasks::in_memory(4);
+        assert!(!wait(&t, "s").await);
+    }
+
+    #[tokio::test]
+    async fn wait_ignores_questions() {
+        let t = BackgroundTasks::in_memory(4);
+        t.register_question("s", question("!r", "m1", "ok?", None), "q".into())
+            .unwrap();
+        assert!(!wait(&t, "s").await);
+    }
+
+    #[tokio::test]
+    async fn wait_returns_true_for_an_undelivered_completion() {
+        let t = BackgroundTasks::in_memory(4);
+        let id = t.register("s", kind("h"), "a".into()).unwrap();
+        t.complete("s", &id, fin());
+        assert!(wait(&t, "s").await);
+    }
+
+    #[tokio::test]
+    async fn wait_wakes_on_complete() {
+        let t = BackgroundTasks::in_memory(4);
+        let id = t.register("s", kind("h"), "a".into()).unwrap();
+        let waiting = start_wait(&t, "s").await;
+        t.complete("s", &id, fin());
+        assert!(waiting.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn wait_wakes_on_cancel() {
+        let t = BackgroundTasks::in_memory(4);
+        let id = t.register("s", kind("h"), "a".into()).unwrap();
+        let waiting = start_wait(&t, "s").await;
+        t.cancel("s", &id).unwrap();
+        assert!(waiting.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn wait_wakes_on_teardown() {
+        let t = BackgroundTasks::in_memory(4);
+        t.register("s", kind("h"), "a".into()).unwrap();
+        let waiting = start_wait(&t, "s").await;
+        t.cancel_all("s");
+        assert!(!waiting.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn wait_wakes_on_discard() {
+        let t = BackgroundTasks::in_memory(4);
+        let id = t.register("s", kind("h"), "a".into()).unwrap();
+        let waiting = start_wait(&t, "s").await;
+        t.discard("s", &id);
+        assert!(!waiting.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn wait_is_per_session() {
+        let t = BackgroundTasks::in_memory(4);
+        let a = t.register("a", kind("h"), "a".into()).unwrap();
+        let b = t.register("b", kind("h"), "b".into()).unwrap();
+        let waiting = start_wait(&t, "a").await;
+        t.complete("b", &b, fin());
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "another session's task woke it");
+        t.complete("a", &a, fin());
+        assert!(waiting.await.unwrap());
     }
 }

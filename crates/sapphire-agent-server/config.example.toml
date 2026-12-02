@@ -532,6 +532,8 @@ system_prompt = "You are a helpful personal assistant."
 #     tasks one session may have running, default 4. `subagent` with
 #     `background: true` returns at once and its result is delivered into
 #     the same conversation, at the next turn or between tool rounds.
+#     Over ACP the prompt is not answered until the session's background
+#     subagents and commands have finished.
 #     Background is available only from a session's main conversation.
 #     A background child never asks for permission. Calls the permission
 #     table already allows run normally; calls it would ask about run only
