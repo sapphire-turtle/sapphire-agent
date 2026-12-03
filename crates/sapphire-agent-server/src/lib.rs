@@ -627,7 +627,7 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                     let chat = chat_tunnel.clone();
                     move |router| chat.router(acp.router(router))
                 });
-            let (server, sync_runtime) = app_server::with_sync(server)?;
+            let (server, sync_runtime) = app_server::with_sync(server);
             let host = Arc::clone(server.host());
             let server_task = {
                 let shutdown = shutdown.clone();
