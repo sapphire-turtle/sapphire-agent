@@ -3,6 +3,7 @@
 pub mod board;
 pub mod clock;
 pub mod config;
+pub mod controller;
 pub mod segmenter;
 pub mod spool;
 pub mod store;
