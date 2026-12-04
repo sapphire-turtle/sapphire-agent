@@ -6,5 +6,6 @@ pub mod config;
 pub mod segmenter;
 pub mod spool;
 pub mod store;
+pub mod upload;
 pub mod vad;
 pub mod wav;
