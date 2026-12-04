@@ -31,6 +31,8 @@ pub struct Spool {
     capacity: u64,
     boot: u32,
     seq: u32,
+    /// Audio deleted for room and not yet reported to the caller.
+    pending_dropped_ms: u64,
     /// Sorted oldest-first by id.
     entries: Vec<SpoolEntry>,
 }
@@ -89,6 +91,7 @@ fn entry_from_file(path: PathBuf, id: String, started_at: StartedAt) -> io::Resu
 }
 
 impl Spool {
+    /// Meant to run once per boot: new ids continue from the highest seq on disk.
     /// Creates dirs, repairs or deletes `.part` files, indexes `.wav` files.
     pub fn open(root: &Path, capacity_bytes: u64, boot: u32) -> io::Result<Spool> {
         let dir = root.join("spool");
@@ -115,12 +118,17 @@ impl Spool {
                 continue;
             };
             let path = if is_part {
-                let repaired = {
-                    let mut f = OpenOptions::new().read(true).write(true).open(&path)?;
-                    wav::repair(&mut f)?
-                };
+                // A .part that cannot be opened or repaired is treated as
+                // unrepairable: never let one bad file stop capture at boot.
+                let repaired = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .and_then(|mut f| wav::repair(&mut f))
+                    .ok()
+                    .flatten();
                 if repaired.is_none() {
-                    fs::remove_file(&path)?;
+                    let _ = fs::remove_file(&path);
                     continue;
                 }
                 let done = dir.join(format!("{stem}.wav"));
@@ -141,6 +149,7 @@ impl Spool {
             capacity: capacity_bytes,
             boot,
             seq: max_seq.map_or(0, |m| m + 1),
+            pending_dropped_ms: 0,
             entries,
         })
     }
@@ -157,11 +166,16 @@ impl Spool {
         }
         let new_len = buf.len() as u64;
 
-        let mut dropped_ms = 0;
+        // Delete the file first so the index never loses an entry whose file
+        // survives; the drop is banked in `pending_dropped_ms` so it is
+        // reported even if this write later fails.
         while !self.entries.is_empty() && self.bytes() + new_len > self.capacity {
-            let old = self.entries.remove(0);
-            fs::remove_file(&old.path)?;
-            dropped_ms += old.duration_ms;
+            match fs::remove_file(&self.entries[0].path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            self.pending_dropped_ms += self.entries.remove(0).duration_ms;
         }
 
         let id = format!("{:08x}-{:08x}", self.boot, self.seq);
@@ -188,7 +202,14 @@ impl Spool {
             duration_ms: duration_ms(u64::from(num_samples)),
         };
         self.entries.push(entry.clone());
+        let dropped_ms = self.take_dropped_ms();
         Ok(WriteOutcome { entry, dropped_ms })
+    }
+
+    /// Drains the audio dropped for room that no successful `write` has
+    /// reported yet (drops made by a write that then failed).
+    pub fn take_dropped_ms(&mut self) -> u64 {
+        std::mem::take(&mut self.pending_dropped_ms)
     }
 
     pub fn oldest(&self) -> Option<&SpoolEntry> {
@@ -205,7 +226,12 @@ impl Spool {
     /// Deletes a queued segment (uploaded successfully).
     pub fn remove(&mut self, id: &str) -> io::Result<()> {
         let i = self.position(id)?;
-        fs::remove_file(&self.entries[i].path)?;
+        match fs::remove_file(&self.entries[i].path) {
+            Ok(()) => {}
+            // Already gone: still drop the entry or it would block the queue.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         self.entries.remove(i);
         Ok(())
     }
@@ -451,5 +477,42 @@ mod tests {
         let s2 = Spool::open(dir.path(), 1_000_000, 2).unwrap();
         assert_eq!(s2.oldest().unwrap().started_at, StartedAt::Wall(-5));
         assert_eq!(s2.oldest().unwrap().id, e.id);
+    }
+
+    #[test]
+    fn failed_write_after_overflow_still_reports_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Spool::open(dir.path(), 2 * ONE_SEC_FILE, 1).unwrap();
+        let a = s.write(StartedAt::Wall(1), &pcm(ONE_SEC)).unwrap().entry;
+        s.write(StartedAt::Wall(2), &pcm(ONE_SEC)).unwrap();
+        // A directory squatting on the next .part name makes the write fail.
+        fs::create_dir(dir.path().join("spool/00000001-00000002_w3.wav.part")).unwrap();
+        assert!(s.write(StartedAt::Wall(3), &pcm(ONE_SEC)).is_err());
+        assert!(!a.path.exists());
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.take_dropped_ms(), 1000);
+        assert_eq!(s.take_dropped_ms(), 0);
+    }
+
+    #[test]
+    fn open_survives_unopenable_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let sp = dir.path().join("spool");
+        fs::create_dir_all(sp.join("00000001-00000000_w1.wav.part")).unwrap();
+        fs::write(sp.join("00000001-00000001_w2.wav"), header(0)).unwrap();
+        let s = Spool::open(dir.path(), 1_000_000, 2).unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.oldest().unwrap().id, "00000001-00000001");
+    }
+
+    #[test]
+    fn remove_tolerates_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Spool::open(dir.path(), 1_000_000, 1).unwrap();
+        let a = s.write(StartedAt::Wall(1), &pcm(160)).unwrap().entry;
+        fs::remove_file(&a.path).unwrap();
+        s.remove(&a.id).unwrap();
+        assert_eq!(s.len(), 0);
+        assert!(s.oldest().is_none());
     }
 }
