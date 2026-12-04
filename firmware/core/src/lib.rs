@@ -3,3 +3,4 @@
 pub mod board;
 pub mod config;
 pub mod store;
+pub mod wav;
