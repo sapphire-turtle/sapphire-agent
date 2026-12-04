@@ -32,6 +32,8 @@ pub struct Config {
     pub flush_interval_ms: u64,
     pub flush_bytes: u64,
     pub talk_max_samples: usize,
+    /// A talk press shorter than this is treated as accidental and dropped.
+    pub talk_min_ms: u64,
     pub talk_connect_grace_ms: u64,
     pub live_window_ms: i64,
     pub language: Option<String>,
@@ -44,6 +46,7 @@ impl Default for Config {
             flush_interval_ms: 600_000,
             flush_bytes: 4 * 1024 * 1024,
             talk_max_samples: 480_000,
+            talk_min_ms: 500,
             talk_connect_grace_ms: 5_000,
             live_window_ms: 5_000,
             language: None,

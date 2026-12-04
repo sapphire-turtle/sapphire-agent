@@ -46,6 +46,9 @@ pub struct Controller {
     /// Release time of a talk whose send is waiting for the radio.
     pending_send: Option<u64>,
     grace_ms: u64,
+    /// Tick time of the latest TalkPressed.
+    talk_pressed_at: u64,
+    talk_min_ms: u64,
 }
 
 impl Controller {
@@ -62,6 +65,8 @@ impl Controller {
             now_ms: 0,
             pending_send: None,
             grace_ms: cfg.talk_connect_grace_ms,
+            talk_pressed_at: 0,
+            talk_min_ms: cfg.talk_min_ms,
         };
         let actions = if muted {
             vec![]
@@ -139,11 +144,18 @@ impl Controller {
         match (self.state, i) {
             (StateLabel::Capturing, InputEvent::TalkPressed) => {
                 self.state = StateLabel::RecordingTalk;
+                self.talk_pressed_at = self.now_ms;
                 vec![
                     Action::PauseCapture,
                     Action::BeginTalkRecording,
                     Action::BringRadioUp,
                 ]
+            }
+            (StateLabel::RecordingTalk, InputEvent::TalkReleased)
+                if self.now_ms.saturating_sub(self.talk_pressed_at) < self.talk_min_ms =>
+            {
+                // Too short to be meant: drop it quietly.
+                self.end_talk(vec![Action::EndTalkRecording])
             }
             (StateLabel::RecordingTalk, InputEvent::TalkReleased) => {
                 self.state = StateLabel::Thinking;
@@ -206,6 +218,13 @@ mod tests {
         c.handle(Event::Tick { now_ms })
     }
 
+    /// Releases the talk button once the minimum talk length has passed.
+    fn release(c: &mut Controller) -> Vec<Action> {
+        let t = c.now_ms + Config::default().talk_min_ms;
+        tick(c, t);
+        input(c, InputEvent::TalkReleased)
+    }
+
     #[test]
     fn boots_capturing_unless_persisted_muted() {
         let (c, a) = Controller::new(false, &Config::default());
@@ -225,10 +244,7 @@ mod tests {
             vec![PauseCapture, BeginTalkRecording, BringRadioUp]
         );
         assert_eq!(c.state(), StateLabel::RecordingTalk);
-        assert_eq!(
-            input(&mut c, InputEvent::TalkReleased),
-            vec![EndTalkRecording, SendTalk]
-        );
+        assert_eq!(release(&mut c), vec![EndTalkRecording, SendTalk]);
         assert_eq!(c.state(), StateLabel::Thinking);
         assert!(c.handle(Event::TalkAudioStarted).is_empty());
         assert_eq!(c.state(), StateLabel::Speaking);
@@ -241,10 +257,7 @@ mod tests {
         let mut c = ctl(false);
         tick(&mut c, 10_000);
         input(&mut c, InputEvent::TalkPressed);
-        assert_eq!(
-            input(&mut c, InputEvent::TalkReleased),
-            vec![EndTalkRecording]
-        );
+        assert_eq!(release(&mut c), vec![EndTalkRecording]);
         assert_eq!(c.state(), StateLabel::Thinking);
         assert!(tick(&mut c, 11_000).is_empty());
         tick(&mut c, 12_000);
@@ -260,13 +273,13 @@ mod tests {
         let mut c = ctl(false);
         tick(&mut c, 1_000);
         input(&mut c, InputEvent::TalkPressed);
-        input(&mut c, InputEvent::TalkReleased);
+        release(&mut c); // at 1_500
         assert!(
-            tick(&mut c, 6_000).is_empty(),
+            tick(&mut c, 6_500).is_empty(),
             "exactly at grace still waits"
         );
         assert_eq!(
-            tick(&mut c, 6_001),
+            tick(&mut c, 6_501),
             vec![ShowError("offline".into()), ResumeCapture]
         );
         assert_eq!(c.state(), StateLabel::Capturing);
@@ -279,7 +292,7 @@ mod tests {
         let mut c = ctl(false);
         c.handle(Event::Online);
         input(&mut c, InputEvent::TalkPressed);
-        input(&mut c, InputEvent::TalkReleased);
+        release(&mut c);
         c.handle(Event::TalkAudioStarted);
         assert_eq!(
             c.handle(Event::TalkError("boom".into())),
@@ -293,7 +306,7 @@ mod tests {
         let mut c = ctl(false);
         c.handle(Event::Online);
         input(&mut c, InputEvent::TalkPressed);
-        input(&mut c, InputEvent::TalkReleased);
+        release(&mut c);
         assert_eq!(
             c.handle(Event::TalkError("timeout".into())),
             vec![StopPlayback, ShowError("timeout".into()), ResumeCapture]
@@ -331,7 +344,7 @@ mod tests {
         c.handle(Event::Online);
         input(&mut c, InputEvent::TalkPressed);
         assert!(input(&mut c, InputEvent::MuteToggled).is_empty());
-        input(&mut c, InputEvent::TalkReleased);
+        release(&mut c);
         assert!(input(&mut c, InputEvent::MuteToggled).is_empty());
         c.handle(Event::TalkAudioStarted);
         assert!(input(&mut c, InputEvent::MuteToggled).is_empty());
@@ -347,7 +360,7 @@ mod tests {
         let mut c = ctl(false);
         c.handle(Event::Online);
         input(&mut c, InputEvent::TalkPressed);
-        input(&mut c, InputEvent::TalkReleased);
+        release(&mut c);
         assert!(input(&mut c, InputEvent::TalkPressed).is_empty());
         assert_eq!(c.state(), StateLabel::Thinking);
         c.handle(Event::TalkAudioStarted);
@@ -388,10 +401,7 @@ mod tests {
         let mut c = ctl(false);
         input(&mut c, InputEvent::TalkPressed);
         assert!(c.handle(Event::Online).is_empty());
-        assert_eq!(
-            input(&mut c, InputEvent::TalkReleased),
-            vec![EndTalkRecording, SendTalk]
-        );
+        assert_eq!(release(&mut c), vec![EndTalkRecording, SendTalk]);
     }
 
     #[test]
@@ -400,10 +410,7 @@ mod tests {
         c.handle(Event::Online);
         input(&mut c, InputEvent::TalkPressed);
         assert!(c.handle(Event::Offline).is_empty());
-        assert_eq!(
-            input(&mut c, InputEvent::TalkReleased),
-            vec![EndTalkRecording]
-        );
+        assert_eq!(release(&mut c), vec![EndTalkRecording]);
         assert_eq!(c.handle(Event::Online), vec![SendTalk]);
     }
 
@@ -414,7 +421,7 @@ mod tests {
         input(&mut c, InputEvent::TalkPressed);
         assert!(c.handle(Event::BatteryLow).is_empty());
         assert_eq!(c.state(), StateLabel::RecordingTalk);
-        input(&mut c, InputEvent::TalkReleased);
+        release(&mut c);
         assert_eq!(c.handle(Event::TalkDone), vec![StopCapture]);
         assert_eq!(c.state(), StateLabel::Muted);
         assert_eq!(c.handle(Event::BatteryOk), vec![StartCapture]);
@@ -426,7 +433,7 @@ mod tests {
         let mut c = ctl(false);
         c.handle(Event::Online);
         input(&mut c, InputEvent::TalkPressed);
-        input(&mut c, InputEvent::TalkReleased);
+        release(&mut c);
         c.handle(Event::BatteryLow);
         assert_eq!(
             c.handle(Event::TalkError("e".into())),
@@ -465,5 +472,48 @@ mod tests {
         assert_eq!(c.state(), StateLabel::Muted);
         assert_eq!(c.handle(Event::BatteryOk), vec![StartCapture]);
         assert_eq!(c.state(), StateLabel::Capturing);
+    }
+
+    #[test]
+    fn short_press_is_dropped_and_capture_resumes() {
+        let mut c = ctl(false);
+        c.handle(Event::Online);
+        tick(&mut c, 1_000);
+        input(&mut c, InputEvent::TalkPressed);
+        tick(&mut c, 1_499);
+        assert_eq!(
+            input(&mut c, InputEvent::TalkReleased),
+            vec![EndTalkRecording, ResumeCapture]
+        );
+        assert_eq!(c.state(), StateLabel::Capturing);
+        // Nothing is pending: a later Online or tick sends nothing.
+        assert!(c.handle(Event::Online).is_empty());
+        assert!(tick(&mut c, 60_000).is_empty());
+    }
+
+    #[test]
+    fn press_of_exactly_talk_min_is_sent() {
+        let mut c = ctl(false);
+        c.handle(Event::Online);
+        tick(&mut c, 1_000);
+        input(&mut c, InputEvent::TalkPressed);
+        tick(&mut c, 1_500);
+        assert_eq!(
+            input(&mut c, InputEvent::TalkReleased),
+            vec![EndTalkRecording, SendTalk]
+        );
+        assert_eq!(c.state(), StateLabel::Thinking);
+    }
+
+    #[test]
+    fn short_press_with_battery_low_ends_muted() {
+        let mut c = ctl(false);
+        input(&mut c, InputEvent::TalkPressed);
+        c.handle(Event::BatteryLow);
+        assert_eq!(
+            input(&mut c, InputEvent::TalkReleased),
+            vec![EndTalkRecording, StopCapture]
+        );
+        assert_eq!(c.state(), StateLabel::Muted);
     }
 }

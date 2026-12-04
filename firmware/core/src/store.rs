@@ -83,6 +83,7 @@ mod tests {
         assert_eq!(c.flush_interval_ms, 600_000);
         assert_eq!(c.talk_max_samples, 480_000);
         assert_eq!(c.talk_connect_grace_ms, 5_000);
+        assert_eq!(c.talk_min_ms, 500);
         assert_eq!(c.language, None);
     }
 }
