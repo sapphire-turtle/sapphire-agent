@@ -107,6 +107,7 @@ git commit -m "feat(ambient): report the key id from /audio/hello so devices can
       pub flush_interval_ms: u64,  // 600_000
       pub flush_bytes: u64,        // 4 * 1024 * 1024
       pub talk_max_samples: usize, // 480_000
+      pub talk_min_ms: u64,        // 500: shorter talk presses are dropped
       pub talk_connect_grace_ms: u64, // 5_000
       pub live_window_ms: i64,     // 5_000
       pub language: Option<String>,
@@ -138,10 +139,14 @@ git commit -m "feat(ambient): report the key id from /audio/hello so devices can
   `Board` is not `Send`-bound here; the app decides threading.
 - Produces (`store.rs`): persistent counters, NVS on device, memory in tests:
   ```rust
-  pub trait Store { fn get_u64(&self, key: &str) -> Option<u64>; fn set_u64(&mut self, key: &str, v: u64); }
-  pub struct MemStore(pub std::collections::HashMap<String, u64>); // impl Store
+  #[derive(Debug, thiserror::Error)] #[error("{0}")] pub struct StoreError(pub String);
+  pub trait Store { fn get_u64(&self, key: &str) -> Option<u64>;
+                    fn set_u64(&mut self, key: &str, v: u64) -> Result<(), StoreError>; }
+  pub struct MemStore(pub std::collections::HashMap<String, u64>); // impl Store, never fails
   pub const KEY_BOOT: &str = "boot"; pub const KEY_MUTED: &str = "muted"; pub const KEY_DROPPED_MS: &str = "dropped_ms";
-  pub fn next_boot(store: &mut dyn Store) -> u32; // reads KEY_BOOT (0 if absent), stores +1, returns the new value
+  /// Reads KEY_BOOT (0 if absent), stores +1 (saturating at u32::MAX), returns the new value;
+  /// a failed write is returned so the app can show it.
+  pub fn next_boot(store: &mut dyn Store) -> Result<u32, StoreError>;
   ```
 
 - [ ] **Step 1: Write the failing tests** (`store.rs` `#[cfg(test)]`)
@@ -149,8 +154,8 @@ git commit -m "feat(ambient): report the key id from /audio/hello so devices can
 ```rust
 #[test] fn next_boot_starts_at_one_and_increments() {
     let mut s = MemStore::default();
-    assert_eq!(next_boot(&mut s), 1);
-    assert_eq!(next_boot(&mut s), 2);
+    assert_eq!(next_boot(&mut s).unwrap(), 1);
+    assert_eq!(next_boot(&mut s).unwrap(), 2);
     assert_eq!(s.get_u64(KEY_BOOT), Some(2));
 }
 #[test] fn config_defaults_match_spec() {
@@ -219,23 +224,24 @@ git commit -m "feat(ambient): report the key id from /audio/hello so devices can
   pub const FRAME_SAMPLES: usize = 320;  // 20 ms at 16 kHz
   pub struct VadConfig { pub pre_roll_ms: u32 /*500*/, pub hangover_ms: u32 /*1500*/,
       pub max_segment_ms: u32 /*30_000*/, pub min_speech_ms: u32 /*300*/,
-      pub threshold_db_over_floor: f32 /*9.0*/, pub floor_adapt: f32 /*0.995*/ }
+      pub threshold_db_over_floor: f32 /*9.0*/, pub floor_window_ms: u32 /*8_000*/ }
+  pub const FRAME_MS: u32 = 20;
   pub struct Vad { /* noise floor tracker */ }
   impl Vad { pub fn new(cfg: &VadConfig) -> Self; pub fn is_speech(&mut self, frame: &[i16; FRAME_SAMPLES]) -> bool; }
-  pub struct Segment { pub start_sample: u64, pub pcm: Vec<i16>, pub speech_ms: u32 }
+  pub struct Segment { pub start_boot_ms: u64, pub pcm: Vec<i16>, pub speech_ms: u32 }
   pub struct Segmenter { /* Vad, pre-roll ring, current segment */ }
   impl Segmenter {
       pub fn new(cfg: &VadConfig) -> Self;
-      /// `sample_index` is the absolute index of frame[0] since capture start.
-      pub fn push(&mut self, sample_index: u64, frame: &[i16; FRAME_SAMPLES]) -> Option<Segment>;
+      /// `boot_ms` is the boot-relative capture time of frame[0].
+      pub fn push(&mut self, boot_ms: u64, frame: &[i16; FRAME_SAMPLES]) -> Option<Segment>;
       /// Close the open segment now (talk, mute, low battery). Applies min_speech.
       pub fn flush(&mut self) -> Option<Segment>;
-      /// Forget pre-roll (call after a pause so stale audio is not prepended).
+      /// Forget pre-roll and any open segment (the VAD floor is kept).
       pub fn reset(&mut self);
   }
   ```
-- VAD algorithm (builder may refine, tests pin behaviour): frame energy in dBFS; noise floor follows energy downward immediately and upward by `floor_adapt` smoothing only while not speech; speech when energy > floor + threshold. Attack is one frame (over-capture).
-- Segment rules: open on first speech frame, prepend up to `pre_roll_ms` of earlier frames (`start_sample` = first prepended sample); close after `hangover_ms` of consecutive non-speech (trailing hangover audio included); at `max_segment_ms` close and immediately open a new segment with the next frame if still in speech (no pre-roll overlap, no gap); discard on close if `speech_ms < min_speech_ms`.
+- VAD algorithm (amended after the final review): frame energy in dBFS (clamped at -90); the noise floor is the minimum frame energy over the last `floor_window_ms` (400 frames), taken over all frames including speech (monotonic queue, O(1) amortised), so a sustained noise step stops being "speech" once it fills the window; speech when energy > floor + threshold. Attack is one frame (over-capture). A continuous steady tone longer than the window is, by design, no longer speech: tests use a speech-like signal (1 kHz tone in 400 ms bursts with 100 ms gaps).
+- Segment rules: open on first speech frame, prepend up to `pre_roll_ms` of earlier frames, but only the run contiguous with the opening frame (frames 20 ms apart; a step over 40 ms is a gap and what lies before it is dropped); `start_boot_ms` = time of the first prepended frame; close after `hangover_ms` of consecutive non-speech (trailing hangover audio included); at `max_segment_ms` close and immediately continue with a new segment whose `start_boot_ms` = previous `start_boot_ms + pcm.len() / 16` (no pre-roll overlap, no gap); discard on close if `speech_ms < min_speech_ms`. The open buffer is reserved once for `max_segment_ms`.
 
 - [ ] **Step 1: Tests** (`segmenter.rs`; helpers `silence(n_frames)`, `tone(n_frames, amplitude)` generating 1 kHz sine)
 
@@ -243,17 +249,22 @@ git commit -m "feat(ambient): report the key id from /audio/hello so devices can
 #[test] fn silence_yields_nothing() { /* 10 s silence → no Segment from push or flush */ }
 #[test] fn burst_yields_segment_with_pre_roll() {
     // 2 s silence, 1 s tone, 3 s silence
-    // exactly one Segment; start_sample == 2*16_000 - 8_000; speech_ms in 980..=1020;
+    // exactly one Segment; start_boot_ms == 2_000 - 500; speech_ms in 980..=1020;
     // pcm.len() == 8_000 + 16_000 + 24_000 (pre-roll + tone + 1.5 s hangover)
 }
 #[test] fn blip_under_min_speech_is_dropped() { /* 200 ms tone between silences → none */ }
 #[test] fn long_speech_is_cut_at_30s_without_gap() {
-    // 2 s silence, 70 s tone, 3 s silence → 3 segments;
-    // seg[1].start_sample == seg[0].start_sample + seg[0].pcm.len() as u64; same for seg[2]
+    // 2 s silence, 70 s speech-like bursts, 3 s silence → 3 segments;
+    // seg[1].start_boot_ms == seg[0].start_boot_ms + seg[0].pcm.len() as u64 / 16; same for seg[2]
     // seg[0].pcm.len() == 480_000
 }
 #[test] fn flush_closes_open_segment() { /* 1 s silence, 1 s tone, flush() → Some, speech_ms ≈ 1000 */ }
 #[test] fn floor_adapts_to_steady_noise() { /* 5 s low noise (amplitude 300) then 1 s tone (8000) → one segment; noise alone → none */ }
+#[test] fn noise_step_does_not_lock_into_speech()   // quiet noise, then +20 dB steady noise 20 s → ≤ 1 segment, none starting after the first floor window, nothing left open
+#[test] fn speech_after_noise_onset_is_still_detected()
+#[test] fn pre_roll_across_a_time_gap_is_not_prepended()
+#[test] fn reset_drops_pre_roll_and_open_segment()  // tone right after reset → start_boot_ms == that frame's time
+#[test] fn speech_inside_hangover_continues_the_segment()
 ```
 
 - [ ] **Step 2: Run, expect FAIL.** `cargo test -p recorder-core segmenter`
@@ -304,19 +315,22 @@ git commit -m "feat(ambient): report the key id from /audio/hello so devices can
 - Produces:
   ```rust
   pub struct SpoolEntry { pub id: String, pub started_at: StartedAt, pub path: PathBuf, pub bytes: u64, pub duration_ms: u64 }
-  pub struct Spool { /* root/spool, root/rejected, capacity, boot, seq, entries sorted oldest-first */ }
+  pub struct Spool { /* root/spool, root/rejected, capacity, boot, boot_tag, seq, entries sorted oldest-first */ }
   pub struct WriteOutcome { pub entry: SpoolEntry, pub dropped_ms: u64 }
   impl Spool {
-      /// Creates dirs, repairs or deletes `.part` files, indexes `.wav` files.
-      pub fn open(root: &Path, capacity_bytes: u64, boot: u32) -> io::Result<Spool>;
+      /// Creates dirs, repairs or deletes `.part` files, indexes `.wav` files; a file that
+      /// cannot be listed, repaired, renamed or read is skipped (only dir errors fail).
+      /// `boot_tag` is a random word drawn each boot (`esp_random`).
+      pub fn open(root: &Path, capacity_bytes: u64, boot: u32, boot_tag: u32) -> io::Result<Spool>;
       pub fn write(&mut self, started_at: StartedAt, pcm: &[i16]) -> io::Result<WriteOutcome>;
       pub fn oldest(&self) -> Option<&SpoolEntry>;
       pub fn remove(&mut self, id: &str) -> io::Result<()>;
       pub fn reject(&mut self, id: &str) -> io::Result<()>;   // move to rejected/
+      pub fn take_dropped_ms(&mut self) -> u64; // drops made by a write that then failed
       pub fn len(&self) -> usize; pub fn bytes(&self) -> u64;
   }
   ```
-- Naming: id = `format!("{boot:08x}-{seq:08x}")`, so lexical order = chronological. File = `<id>_<t>.wav` where `t` is `w<unix_ms>` for `Wall` or `b<boot_ms>` for `Boot` (the id carries the boot). Write `<name>.part` with `header(n)` + PCM, `sync_all`, rename. Writes go through one `write_all` of a pre-built buffer (one large write per segment).
+- Naming: id = `format!("{boot:08x}-{boot_tag:08x}-{seq:08x}")` (fixed width, so lexical order = chronological across boots; the random tag keeps ids unique if the boot counter repeats, since the server answers 200 and discards a repeated id). Names in any other shape, including old two-field ids, are ignored. New seqs continue from the highest on disk with the same boot and boot_tag. File = `<id>_<t>.wav` where `t` is `w<unix_ms>` for `Wall` or `b<boot_ms>` for `Boot` (the id carries the boot). Write `<name>.part` with `header(n)` + PCM, `sync_all`, rename. Writes go through one `write_all` of a pre-built buffer (one large write per segment).
 - Overflow: before writing, delete oldest entries until `bytes() + new_len <= capacity`; sum their `duration_ms` into `dropped_ms`. A single segment larger than capacity is still written after emptying the spool.
 
 - [ ] **Step 1: Tests** (tempfile dirs)
@@ -329,6 +343,9 @@ git commit -m "feat(ambient): report the key id from /audio/hello so devices can
 #[test] fn deletes_unrepairable_part_file()
 #[test] fn overflow_drops_oldest_and_reports_duration()     // capacity for ~2 one-second segments; 3rd write → oldest gone, dropped_ms == 1000
 #[test] fn reject_moves_file_out_of_queue()
+#[test] fn same_boot_with_another_tag_never_repeats_an_id()
+#[test] fn old_two_field_names_are_ignored()
+#[test] fn open_skips_part_whose_rename_fails()
 ```
 
 - [ ] **Step 2: Run, expect FAIL.** `cargo test -p recorder-core spool`
@@ -359,14 +376,20 @@ git commit -m "feat(ambient): report the key id from /audio/hello so devices can
                   now_boot_ms: u64, live_window_ms: i64, log: &mut dyn FnMut(&str)) -> PassOutcome;
   pub struct Backoff { /* 1 s .. 300 s */ }
   impl Backoff { pub fn new() -> Self; pub fn next_delay_ms(&mut self) -> u64; pub fn reset(&mut self); }
-  pub fn flush_due(oldest_age_ms: Option<u64>, spool_bytes: u64, radio_up: bool, cfg: &Config) -> bool;
+  pub enum OldestAge { Empty, Unknown, Known(u64) }
+  /// Boot stamp from this boot → Known(now - boot_ms) even unsynced; Wall stamp with a
+  /// synced clock → Known(now_wall - ms, saturating at 0); otherwise Unknown.
+  pub fn oldest_age(spool: &Spool, clock: &WallClock, now_boot_ms: u64) -> OldestAge;
+  /// Empty → false; Unknown → true (bringing the radio up is what syncs the clock);
+  /// Known(a) → a >= flush_interval_ms || bytes > flush_bytes || radio_up.
+  pub fn flush_due(age: OldestAge, spool_bytes: u64, radio_up: bool, cfg: &Config) -> bool;
   ```
-- `run_pass` loops oldest-first: resolve `started_at` via `clock.resolve` (None → `NotSynced`, stop; resolved-with-false → call `log` with the id); `live = now_wall - started_at < live_window_ms`; status `200` → `remove`; `400 | 415` → `reject` and continue; `401 | 403` → `AuthFailed`; anything else or `Err` → `Backoff`. Empty spool → `Drained`.
+- `run_pass` loops oldest-first: resolve `started_at` via `clock.resolve` (None → `NotSynced`, stop; resolved-with-false → call `log` with the id); `live = exact && now_wall - (started_at + duration_ms) < live_window_ms` (exact start only, measured from the segment end); status `200` → `remove`; `400 | 415` → `reject` and continue; `401 | 403` → `AuthFailed`; anything else or `Err` → `Backoff`. Empty spool → `Drained`.
 
 - [ ] **Step 1: Tests** (fake transport scripted with a `VecDeque<Result<u16, TransportError>>` that records requests)
 
 ```rust
-#[test] fn query_string_is_exact()  // segment=00000001-00000002&started_at=1800000000000&rate=16000&live=0
+#[test] fn query_string_is_exact()  // segment=00000001-0000000a-00000002&started_at=1800000000000&rate=16000&live=0
 #[test] fn drains_oldest_first_and_deletes_on_200()
 #[test] fn pass_stops_on_connect_failure_and_keeps_file()
 #[test] fn bad_request_rejects_and_continues()          // [400, 200] → first rejected, second removed, Drained
@@ -375,7 +398,10 @@ git commit -m "feat(ambient): report the key id from /audio/hello so devices can
 #[test] fn live_flag_only_within_window()
 #[test] fn unsynced_boot_relative_waits()                // Boot stamp, clock unsynced → NotSynced, nothing sent
 #[test] fn backoff_doubles_to_cap()                      // 1000, 2000, 4000, … , 300_000, 300_000; reset → 1000
-#[test] fn flush_due_rules()                             // age 600_000 → true; 599_999 → false; bytes > 4 MiB → true; radio_up && non-empty → true; empty → false
+#[test] fn flush_due_rules()                             // Known(600_000) → true; Known(599_999) → false; bytes > 4 MiB → true; radio_up && Known → true; Empty → false; Unknown → true
+#[test] fn unsynced_after_reboot_is_unknown_and_due()    // Boot stamp from an older boot, clock unsynced → Unknown → due
+#[test] fn older_boot_estimate_is_never_live()
+#[test] fn live_window_is_measured_from_segment_end()   // 8 s segment ending now → live
 ```
 
 - [ ] **Step 2: Run, expect FAIL.** `cargo test -p recorder-core upload`
@@ -444,7 +470,7 @@ git commit -m "feat(ambient): report the key id from /audio/hello so devices can
   ```rust
   pub enum Event { Input(InputEvent), Online, TalkAudioStarted, TalkDone, TalkError(String),
                    BatteryLow, BatteryOk, Tick { now_ms: u64 } }
-  pub enum Action { StartCapture, StopCapture /* flush segment + mic off */, PauseCapture /* flush segment, mic stays on for talk */,
+  pub enum Action { StartCapture /* segmenter.reset(), then mic on */, StopCapture /* flush segment, segmenter.reset(), mic off */, PauseCapture /* flush segment, mic stays on for talk */,
                     ResumeCapture /* segmenter.reset() then continue */, BeginTalkRecording, EndTalkRecording,
                     BringRadioUp, SendTalk, StopPlayback, ShowError(String), PersistMuted(bool) }
   pub struct Controller { state: StateLabel, muted_by_battery: bool, released_at: Option<u64>, online: bool, now_ms: u64 }
@@ -454,7 +480,7 @@ git commit -m "feat(ambient): report the key id from /audio/hello so devices can
       pub fn handle(&mut self, ev: Event) -> Vec<Action>;
   }
   ```
-- Transitions (spec "State machine"): Capturing + TalkPressed → RecordingTalk `[PauseCapture, BeginTalkRecording, BringRadioUp]`; RecordingTalk + TalkReleased → `[EndTalkRecording]` then `SendTalk` immediately if `online`, else wait; `Online` while waiting → `[SendTalk]`, state Thinking; Tick past release + `talk_connect_grace_ms` without Online → `[ShowError("offline"), ResumeCapture]`, Capturing; Thinking + TalkAudioStarted → Speaking; TalkDone → `[ResumeCapture]`; TalkError in Thinking/Speaking → `[StopPlayback, ShowError(msg), ResumeCapture]`; MuteToggled in Capturing → Muted `[StopCapture, PersistMuted(true)]`, in Muted → `[StartCapture, PersistMuted(false)]`, ignored in talk states; TalkPressed in Muted/Thinking/Speaking ignored; `Wake` → no action (board handles backlight); BatteryLow in Capturing → `[StopCapture]` (not persisted), BatteryOk → `[StartCapture]` if it was stopped by battery. RecordingTalk auto-ends at `talk_max_samples` via the app calling `handle(Input(TalkReleased))`.
+- Transitions (spec "State machine"): Capturing + TalkPressed → RecordingTalk `[PauseCapture, BeginTalkRecording, BringRadioUp]`; RecordingTalk + TalkReleased less than `talk_min_ms` after the press (Tick time) → `[EndTalkRecording, ResumeCapture]` (or `StopCapture` if the battery went low), Capturing, nothing sent; otherwise RecordingTalk + TalkReleased → `[EndTalkRecording]` then `SendTalk` immediately if `online`, else wait; `Online` while waiting → `[SendTalk]`, state Thinking; Tick past release + `talk_connect_grace_ms` without Online → `[ShowError("offline"), ResumeCapture]`, Capturing; Thinking + TalkAudioStarted → Speaking; TalkDone → `[ResumeCapture]`; TalkError in Thinking/Speaking → `[StopPlayback, ShowError(msg), ResumeCapture]`; MuteToggled in Capturing → Muted `[StopCapture, PersistMuted(true)]`, in Muted → `[StartCapture, PersistMuted(false)]`, ignored in talk states; TalkPressed in Muted/Thinking/Speaking ignored; `Wake` → no action (board handles backlight); BatteryLow in Capturing → `[StopCapture]` (not persisted), BatteryOk → `[StartCapture]` if it was stopped by battery. RecordingTalk auto-ends at `talk_max_samples` via the app calling `handle(Input(TalkReleased))`.
 
 - [ ] **Step 1: Tests**
 
@@ -467,6 +493,7 @@ git commit -m "feat(ambient): report the key id from /audio/hello so devices can
 #[test] fn mute_toggles_and_persists()
 #[test] fn press_ignored_while_muted_or_busy()
 #[test] fn low_battery_stops_and_recovery_restarts_capture()
+#[test] fn short_press_is_dropped_and_capture_resumes()   // release < talk_min_ms after press → [EndTalkRecording, ResumeCapture]
 ```
 
 - [ ] **Step 2: Run, expect FAIL.** `cargo test -p recorder-core controller`
@@ -534,7 +561,12 @@ Verification is on device (no host tests: these are thin esp-idf wrappers over `
 - Create: `firmware/boards/cores3/src/display.rs` — ILI9342 via `mipidsi` (`ILI9342CRgb565` model, colour inversion on) over the shared SPI bus (CS G3, DC G35); `show(&Status)` draws state, spool count/bytes, dropped time, battery, online, storage fallback, error; backlight off after 8 s idle, dimmed on while RecordingTalk/Thinking/Speaking.
 - Create: `firmware/boards/cores3/src/input.rs` — FT6336 on I2C with INT armed; when backlight off, touch-down → `Wake` (and backlight on); when on, touch-down → `TalkPressed`, touch-up → `TalkReleased`; AXP short press → `MuteToggled`.
 - Modify: `firmware/boards/cores3/src/lib.rs` — `impl Board for CoreS3`.
-- Modify: `firmware/app/src/main.rs` — threads: **audio** (reads `FRAME_SAMPLES` frames → `Segmenter` → `Spool::write`, records dropped ms in the store; or into the talk buffer while RecordingTalk; enforces `talk_max_samples`), **net** (flush policy, `run_pass`, backoff, talk send and playback to `AudioOut`, emits `Online`/`TalkAudioStarted`/`TalkDone`/`TalkError`), **ui** (polls input every 20 ms, ticks the controller, `show` every 500 ms, battery low < 5 % / ok > 10 %). The controller lives behind a `Mutex`; actions are dispatched to threads over `std::sync::mpsc`.
+- Modify: `firmware/app/src/main.rs` — threads (the audio thread never blocks on storage or network):
+  - **audio**: reads `FRAME_SAMPLES` frames, stamps each with its boot-ms capture time → `Segmenter::push`; sends closed `Segment`s over a bounded channel (`sync_channel`, capacity ~4 segments, buffers in PSRAM) to the spool thread; while RecordingTalk writes into the talk buffer instead and enforces `talk_max_samples`. If the channel is full it drops the segment and adds its duration to `dropped_ms` (counted, never silent).
+  - **spool**: owns `Spool` exclusively; writes each received segment (stamped via `WallClock::stamp(start_boot_ms)`), records dropped ms in the store, and between writes applies the flush policy (`oldest_age` → `flush_due`) and runs `run_pass` with backoff, performing the uploads itself through the net service.
+  - **net/talk**: Wi-Fi up/down and SNTP (the net service), talk send and playback to `AudioOut`; emits `Online`/`Offline`/`TalkAudioStarted`/`TalkDone`/`TalkError`.
+  - **ui**: polls input every 20 ms, ticks the controller, `show` every 500 ms, battery low < 5 % / ok > 10 %.
+  The controller lives behind a `Mutex`; actions are dispatched to threads over `std::sync::mpsc`.
 - Create: `firmware/README.md` — toolchain install, `cfg.toml`, flash/monitor, server setup (from the spec's "Configuration": `api-key add … --profile`, `voice_pipeline`, `[ambient]` with models and `voices/me/`, `[serve]`), and the device checklist below.
 
 - [ ] **Step 1: Build** — `cd firmware/app && cargo build --release && cargo clippy --release -- -D warnings`; `cd firmware && cargo test -p recorder-core`.
@@ -555,3 +587,18 @@ Verification is on device (no host tests: these are thin esp-idf wrappers over `
 
 - Tasks 1–9 run entirely on the host. Tasks 10–13 need the esp toolchain (ask before installing) and the user's device for the checks; their code builds without a device, but their verification steps are the user flashing and reporting.
 - Task 1 is an independent server PR-sized change; it may ship first.
+
+## Notes for Tasks 10–13 (app obligations)
+
+Added after the final review of Tasks 1–9. The core leaves these to the app; each is required, not optional.
+
+- After any `Spool::write` error, drain `Spool::take_dropped_ms` and add the failed segment's own duration to `dropped_ms` (store `KEY_DROPPED_MS`, shown on screen).
+- Treat an SSE stream that ends without `Done` or `Error`, and any HTTP timeout, as `TalkError`.
+- Send `Tick` (every ~20 ms) before any input is processed, so the controller's clock (talk grace, `talk_min_ms`) is current.
+- Emit `TalkDone` only after playback has drained, not when the stream ends.
+- Synthesize `TalkReleased` when the talk buffer reaches `talk_max_samples`.
+- Spool capacity = budget fraction × (free space + current spool bytes), as a total budget (the spool's own files count as available room).
+- Bound `rejected/` (e.g. delete the oldest beyond 1 MiB) and surface persistent reject failures on screen.
+- Show Store (NVS) write failures on screen (`next_boot`, `PersistMuted`, `dropped_ms`).
+- Draw `boot_tag` from the hardware RNG (`esp_random`) each boot and pass it to `Spool::open`.
+- If SNTP is unreachable, the HTTP `Date` response header may be used to sync the `WallClock`.
