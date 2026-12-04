@@ -9,7 +9,8 @@ pub struct VadConfig {
     pub max_segment_ms: u32,
     pub min_speech_ms: u32,
     pub threshold_db_over_floor: f32,
-    pub floor_adapt: f32,
+    /// Span of the minimum-statistics noise floor.
+    pub floor_window_ms: u32,
 }
 
 impl Default for VadConfig {
@@ -20,7 +21,7 @@ impl Default for VadConfig {
             max_segment_ms: 30_000,
             min_speech_ms: 300,
             threshold_db_over_floor: 9.0,
-            floor_adapt: 0.995,
+            floor_window_ms: 8_000,
         }
     }
 }

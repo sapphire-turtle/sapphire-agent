@@ -3,9 +3,7 @@
 use std::collections::VecDeque;
 
 use crate::config::{SAMPLE_RATE, VadConfig};
-use crate::vad::{FRAME_SAMPLES, Vad};
-
-const FRAME_MS: u32 = (FRAME_SAMPLES as u32 * 1000) / SAMPLE_RATE;
+use crate::vad::{FRAME_MS, FRAME_SAMPLES, Vad};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Segment {
@@ -177,9 +175,26 @@ mod tests {
         assert!(s.flush().is_none());
     }
 
+    /// Speech-like signal: 400 ms tone bursts separated by 100 ms of silence.
+    /// The gaps are shorter than the hangover, so it stays one stream, and
+    /// they let the noise floor see quiet frames the way real speech does.
+    fn speech_like(n: usize) -> Vec<[i16; FRAME_SAMPLES]> {
+        speech_over(silence(n))
+    }
+
+    /// The same bursts with `background` showing through the gaps.
+    fn speech_over(background: Vec<[i16; FRAME_SAMPLES]>) -> Vec<[i16; FRAME_SAMPLES]> {
+        tone(background.len(), 8000.0)
+            .into_iter()
+            .zip(background)
+            .enumerate()
+            .map(|(i, (t, b))| if i % 25 < 20 { t } else { b })
+            .collect()
+    }
+
     #[test]
     fn long_speech_is_cut_at_30s_without_gap() {
-        let (mut s, out) = run(&[silence(100), tone(3500, 8000.0), silence(150)]);
+        let (mut s, out) = run(&[silence(100), speech_like(3500), silence(150)]);
         assert!(s.flush().is_none());
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].pcm.len(), 480_000);
@@ -207,6 +222,35 @@ mod tests {
         }
         seg.reset();
         assert!(seg.flush().is_none());
+    }
+
+    #[test]
+    fn noise_step_does_not_lock_into_speech() {
+        // 5 s of quiet noise, then a +20 dB steady noise for 20 s.
+        let step = 250u64;
+        let (mut s, out) = run(&[noise(step as usize, 30), noise(1000, 300)]);
+        assert!(out.len() <= 1, "{}", out.len());
+        let window_samples = 8_000 * 16;
+        for g in &out {
+            assert!(
+                g.start_sample < step * FRAME_SAMPLES as u64 + window_samples,
+                "segment starts after the first floor window: {}",
+                g.start_sample
+            );
+        }
+        // The floor has caught up: nothing is still open as "speech".
+        assert!(s.flush().is_none());
+    }
+
+    #[test]
+    fn speech_after_noise_onset_is_still_detected() {
+        let (mut s, out) = run(&[
+            noise(100, 300),
+            speech_over(noise(100, 300)),
+            noise(150, 300),
+        ]);
+        assert_eq!(out.len(), 1);
+        assert!(s.flush().is_none());
     }
 
     #[test]
