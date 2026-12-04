@@ -61,7 +61,7 @@ So `cargo build --workspace` links and tests on Linux, macOS and Windows; CI's `
 `cliff.toml` skips commits whose scope is in this list:
 
 ```
-desktop | rpc | core | gui | release | release-plz | fmt | ci | test | deps
+desktop | rpc | core | gui | release | release-plz | fmt | ci | test | deps | firmware
 ```
 
 - **Sibling crate scope, new addition**: extend the alternation in `cliff.toml` → `[[git.commit_parsers]] message = '^[a-z]+\\((…)\\):'` at the same time as the first commit using it. Otherwise the first such commit will pollute the agent changelog.
