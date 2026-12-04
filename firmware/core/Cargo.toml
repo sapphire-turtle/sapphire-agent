@@ -6,6 +6,8 @@ publish = false
 
 [dependencies]
 thiserror = "2"
+serde_json = "1"
+base64 = "0.22"
 
 [dev-dependencies]
 tempfile = "3"
