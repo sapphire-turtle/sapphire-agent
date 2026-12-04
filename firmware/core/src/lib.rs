@@ -1,6 +1,7 @@
 //! Host-testable core of the portable recorder firmware.
 
 pub mod board;
+pub mod clock;
 pub mod config;
 pub mod segmenter;
 pub mod store;
