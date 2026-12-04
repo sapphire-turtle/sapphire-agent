@@ -102,7 +102,11 @@ fn parse_stem(stem: &str) -> Option<ParsedName> {
 }
 
 fn entry_from_file(path: PathBuf, id: String, started_at: StartedAt) -> io::Result<SpoolEntry> {
-    let bytes = fs::metadata(&path)?.len();
+    let meta = fs::metadata(&path)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a file"));
+    }
+    let bytes = meta.len();
     let samples = bytes.saturating_sub(HEADER_LEN as u64) / 2;
     Ok(SpoolEntry {
         id,
@@ -117,6 +121,9 @@ impl Spool {
     /// Meant to run once per boot with that boot's number and random tag: new
     /// ids continue from the highest seq on disk with the same boot and tag.
     /// Creates dirs, repairs or deletes `.part` files, indexes `.wav` files.
+    /// Only the directories are required: a file that cannot be listed,
+    /// repaired, renamed or read is skipped, so one bad file never stops
+    /// capture at boot.
     pub fn open(root: &Path, capacity_bytes: u64, boot: u32, boot_tag: u32) -> io::Result<Spool> {
         let dir = root.join("spool");
         let rejected = root.join("rejected");
@@ -126,7 +133,9 @@ impl Spool {
         let mut entries = Vec::new();
         let mut max_seq: Option<u32> = None;
         for dirent in fs::read_dir(&dir)? {
-            let dirent = dirent?;
+            let Ok(dirent) = dirent else {
+                continue;
+            };
             let path = dirent.path();
             let Some(name) = dirent.file_name().to_str().map(str::to_owned) else {
                 continue;
@@ -141,9 +150,13 @@ impl Spool {
             let Some(parsed) = parse_stem(stem) else {
                 continue;
             };
+            // Count even files skipped below, so no new id names a file
+            // that is still on disk.
+            if parsed.boot == boot && parsed.boot_tag == boot_tag {
+                max_seq = Some(max_seq.map_or(parsed.seq, |m| m.max(parsed.seq)));
+            }
             let path = if is_part {
-                // A .part that cannot be opened or repaired is treated as
-                // unrepairable: never let one bad file stop capture at boot.
+                // A .part that cannot be opened or repaired is deleted.
                 let repaired = OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -156,15 +169,16 @@ impl Spool {
                     continue;
                 }
                 let done = dir.join(format!("{stem}.wav"));
-                fs::rename(&path, &done)?;
+                if fs::rename(&path, &done).is_err() {
+                    continue;
+                }
                 done
             } else {
                 path
             };
-            if parsed.boot == boot && parsed.boot_tag == boot_tag {
-                max_seq = Some(max_seq.map_or(parsed.seq, |m| m.max(parsed.seq)));
+            if let Ok(entry) = entry_from_file(path, parsed.id, parsed.started_at) {
+                entries.push(entry);
             }
-            entries.push(entry_from_file(path, parsed.id, parsed.started_at)?);
         }
         entries.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(Spool {
@@ -568,6 +582,44 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sp = dir.path().join("spool");
         fs::create_dir_all(sp.join("00000001-0000000a-00000000_w1.wav.part")).unwrap();
+        fs::write(sp.join("00000001-0000000a-00000001_w2.wav"), header(0)).unwrap();
+        let s = Spool::open(dir.path(), 1_000_000, 2, TAG).unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.oldest().unwrap().id, "00000001-0000000a-00000001");
+    }
+
+    #[test]
+    fn open_skips_part_whose_rename_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let sp = dir.path().join("spool");
+        fs::create_dir_all(&sp).unwrap();
+        let mut data = header(0).to_vec();
+        data.extend_from_slice(&[0u8; 200]);
+        fs::write(sp.join("00000001-0000000a-00000000_w1.wav.part"), &data).unwrap();
+        // A non-empty directory squats on the rename target.
+        fs::create_dir_all(sp.join("00000001-0000000a-00000000_w1.wav/x")).unwrap();
+        fs::write(sp.join("00000001-0000000a-00000001_w2.wav"), header(0)).unwrap();
+        let s = Spool::open(dir.path(), 1_000_000, 2, TAG).unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.oldest().unwrap().id, "00000001-0000000a-00000001");
+        // The skipped file still counts toward the next seq of its boot.
+        let mut s = Spool::open(dir.path(), 1_000_000, 1, TAG).unwrap();
+        let e = s.write(StartedAt::Wall(3), &pcm(160)).unwrap().entry;
+        assert_eq!(e.id, "00000001-0000000a-00000002");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_skips_unreadable_wav() {
+        let dir = tempfile::tempdir().unwrap();
+        let sp = dir.path().join("spool");
+        fs::create_dir_all(&sp).unwrap();
+        // A dangling symlink: listed, but its metadata cannot be read.
+        std::os::unix::fs::symlink(
+            dir.path().join("gone"),
+            sp.join("00000001-0000000a-00000000_w1.wav"),
+        )
+        .unwrap();
         fs::write(sp.join("00000001-0000000a-00000001_w2.wav"), header(0)).unwrap();
         let s = Spool::open(dir.path(), 1_000_000, 2, TAG).unwrap();
         assert_eq!(s.len(), 1);
