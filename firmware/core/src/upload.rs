@@ -224,7 +224,7 @@ mod tests {
 
     fn spool_with(starts: &[StartedAt]) -> (TempDir, Spool) {
         let dir = TempDir::new().unwrap();
-        let mut spool = Spool::open(dir.path(), 1 << 20, 1).unwrap();
+        let mut spool = Spool::open(dir.path(), 1 << 20, 1, 0xa).unwrap();
         for s in starts {
             spool.write(*s, &[100i16; 1600]).unwrap();
         }
@@ -244,13 +244,13 @@ mod tests {
     #[test]
     fn query_string_is_exact() {
         let req = IngestRequest {
-            segment: "00000001-00000002",
+            segment: "00000001-0000000a-00000002",
             started_at_ms: 1_800_000_000_000,
             live: false,
         };
         assert_eq!(
             req.query(),
-            "segment=00000001-00000002&started_at=1800000000000&rate=16000&live=0"
+            "segment=00000001-0000000a-00000002&started_at=1800000000000&rate=16000&live=0"
         );
         let live = IngestRequest { live: true, ..req };
         assert!(live.query().ends_with("&live=1"));
@@ -262,7 +262,7 @@ mod tests {
         let ids: Vec<String> = {
             let mut v = Vec::new();
             for i in 0..3u32 {
-                v.push(format!("00000001-{i:08x}"));
+                v.push(format!("00000001-0000000a-{i:08x}"));
             }
             v
         };
@@ -381,7 +381,7 @@ mod tests {
     fn live_window_is_measured_from_segment_end() {
         // An 8 s segment (longer than the 5 s window) that ended just now.
         let dir = TempDir::new().unwrap();
-        let mut spool = Spool::open(dir.path(), 1 << 20, 1).unwrap();
+        let mut spool = Spool::open(dir.path(), 1 << 20, 1, 0xa).unwrap();
         spool
             .write(StartedAt::Wall(T0 - 8_000), &vec![100i16; 8 * 16_000])
             .unwrap();
@@ -421,7 +421,8 @@ mod tests {
         assert_eq!(out, PassOutcome::Drained);
         assert_eq!(t.sent.len(), 1);
         assert!(
-            logs.iter().any(|m| m.contains("00000001-00000000")),
+            logs.iter()
+                .any(|m| m.contains("00000001-0000000a-00000000")),
             "{logs:?}"
         );
     }

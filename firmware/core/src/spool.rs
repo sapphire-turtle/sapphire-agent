@@ -2,8 +2,11 @@
 //!
 //! Layout: `<root>/spool/<id>_<t>.wav` for queued segments and
 //! `<root>/rejected/` for files the server refused. `id` is
-//! `<boot:08x>-<seq:08x>`, so lexical order is chronological. `t` is
-//! `w<unix_ms>` or `b<boot_ms>`.
+//! `<boot:08x>-<boot_tag:08x>-<seq:08x>`: fixed width, so lexical order is
+//! chronological across boots. `boot_tag` is a random word drawn each boot,
+//! so ids stay unique even if the boot counter repeats (the server drops a
+//! repeated id as a duplicate). `t` is `w<unix_ms>` or `b<boot_ms>`. Names in
+//! any other shape (including the old two-field ids) are ignored.
 
 use crate::clock::StartedAt;
 use crate::config::SAMPLE_RATE;
@@ -30,6 +33,7 @@ pub struct Spool {
     rejected: PathBuf,
     capacity: u64,
     boot: u32,
+    boot_tag: u32,
     seq: u32,
     /// Audio deleted for room and not yet reported to the caller.
     pending_dropped_ms: u64,
@@ -54,17 +58,30 @@ fn file_name(id: &str, started_at: StartedAt) -> String {
     }
 }
 
-/// Parses `<8 hex>-<8 hex>_<w|b><digits>` (no extension) into
-/// `(id, boot, seq, started_at)`.
-fn parse_stem(stem: &str) -> Option<(String, u32, u32, StartedAt)> {
+/// Ids parsed from a spool file name.
+struct ParsedName {
+    id: String,
+    boot: u32,
+    boot_tag: u32,
+    seq: u32,
+    started_at: StartedAt,
+}
+
+/// Parses `<8 hex>-<8 hex>-<8 hex>_<w|b><digits>` (no extension).
+fn parse_stem(stem: &str) -> Option<ParsedName> {
     let (id, t) = stem.split_once('_')?;
-    let (boot_s, seq_s) = id.split_once('-')?;
+    let mut fields = id.split('-');
+    let (boot_s, tag_s, seq_s) = (fields.next()?, fields.next()?, fields.next()?);
+    if fields.next().is_some() {
+        return None;
+    }
     let hex8 = |s: &str| {
         (s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
             .then(|| u32::from_str_radix(s, 16).ok())
             .flatten()
     };
     let boot = hex8(boot_s)?;
+    let boot_tag = hex8(tag_s)?;
     let seq = hex8(seq_s)?;
     let started_at = if let Some(d) = t.strip_prefix('w') {
         StartedAt::Wall(d.parse().ok()?)
@@ -75,7 +92,13 @@ fn parse_stem(stem: &str) -> Option<(String, u32, u32, StartedAt)> {
             boot_ms: d.parse().ok()?,
         }
     };
-    Some((id.to_owned(), boot, seq, started_at))
+    Some(ParsedName {
+        id: id.to_owned(),
+        boot,
+        boot_tag,
+        seq,
+        started_at,
+    })
 }
 
 fn entry_from_file(path: PathBuf, id: String, started_at: StartedAt) -> io::Result<SpoolEntry> {
@@ -91,9 +114,10 @@ fn entry_from_file(path: PathBuf, id: String, started_at: StartedAt) -> io::Resu
 }
 
 impl Spool {
-    /// Meant to run once per boot: new ids continue from the highest seq on disk.
+    /// Meant to run once per boot with that boot's number and random tag: new
+    /// ids continue from the highest seq on disk with the same boot and tag.
     /// Creates dirs, repairs or deletes `.part` files, indexes `.wav` files.
-    pub fn open(root: &Path, capacity_bytes: u64, boot: u32) -> io::Result<Spool> {
+    pub fn open(root: &Path, capacity_bytes: u64, boot: u32, boot_tag: u32) -> io::Result<Spool> {
         let dir = root.join("spool");
         let rejected = root.join("rejected");
         fs::create_dir_all(&dir)?;
@@ -114,7 +138,7 @@ impl Spool {
             } else {
                 continue;
             };
-            let Some((id, file_boot, seq, started_at)) = parse_stem(stem) else {
+            let Some(parsed) = parse_stem(stem) else {
                 continue;
             };
             let path = if is_part {
@@ -137,10 +161,10 @@ impl Spool {
             } else {
                 path
             };
-            if file_boot == boot {
-                max_seq = Some(max_seq.map_or(seq, |m| m.max(seq)));
+            if parsed.boot == boot && parsed.boot_tag == boot_tag {
+                max_seq = Some(max_seq.map_or(parsed.seq, |m| m.max(parsed.seq)));
             }
-            entries.push(entry_from_file(path, id, started_at)?);
+            entries.push(entry_from_file(path, parsed.id, parsed.started_at)?);
         }
         entries.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(Spool {
@@ -148,6 +172,7 @@ impl Spool {
             rejected,
             capacity: capacity_bytes,
             boot,
+            boot_tag,
             seq: max_seq.map_or(0, |m| m + 1),
             pending_dropped_ms: 0,
             entries,
@@ -178,7 +203,7 @@ impl Spool {
             self.pending_dropped_ms += self.entries.remove(0).duration_ms;
         }
 
-        let id = format!("{:08x}-{:08x}", self.boot, self.seq);
+        let id = format!("{:08x}-{:08x}-{:08x}", self.boot, self.boot_tag, self.seq);
         let name = file_name(&id, started_at);
         let path = self.dir.join(&name);
         let part = self.dir.join(format!("{name}{PART_EXT}"));
@@ -266,6 +291,8 @@ mod tests {
     use crate::wav::{HEADER_LEN, header};
     use std::fs;
 
+    /// Boot tag used by the tests (the app draws one from the hardware RNG).
+    const TAG: u32 = 0xa;
     const ONE_SEC: usize = 16_000;
     const ONE_SEC_FILE: u64 = (HEADER_LEN + ONE_SEC * 2) as u64;
 
@@ -285,7 +312,7 @@ mod tests {
     #[test]
     fn spool_opens_on_empty_root_and_reports_zero() {
         let dir = tempfile::tempdir().unwrap();
-        let s = Spool::open(dir.path(), 1_000_000, 1).unwrap();
+        let s = Spool::open(dir.path(), 1_000_000, 1, TAG).unwrap();
         assert_eq!(s.len(), 0);
         assert_eq!(s.bytes(), 0);
         assert!(s.oldest().is_none());
@@ -307,7 +334,7 @@ mod tests {
         let lens = [16_000usize, 8_000, 160];
         let mut written = Vec::new();
         {
-            let mut s = Spool::open(dir.path(), 10_000_000, 1).unwrap();
+            let mut s = Spool::open(dir.path(), 10_000_000, 1, TAG).unwrap();
             for (st, n) in stamps.iter().zip(lens) {
                 let out = s.write(*st, &pcm(n)).unwrap();
                 assert_eq!(out.dropped_ms, 0);
@@ -318,9 +345,9 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "00000001-00000000",
-                "00000001-00000001",
-                "00000001-00000002"
+                "00000001-0000000a-00000000",
+                "00000001-0000000a-00000001",
+                "00000001-0000000a-00000002"
             ]
         );
         assert_eq!(written[0].duration_ms, 1000);
@@ -328,7 +355,7 @@ mod tests {
         assert_eq!(written[2].duration_ms, 10);
         assert_eq!(written[0].bytes, ONE_SEC_FILE);
 
-        let s = Spool::open(dir.path(), 10_000_000, 2).unwrap();
+        let s = Spool::open(dir.path(), 10_000_000, 2, TAG).unwrap();
         assert_eq!(s.len(), 3);
         assert_eq!(s.bytes(), written.iter().map(|e| e.bytes).sum::<u64>());
         assert_eq!(s.oldest().unwrap(), &written[0]);
@@ -343,21 +370,59 @@ mod tests {
     #[test]
     fn ids_are_unique_across_boots() {
         let dir = tempfile::tempdir().unwrap();
-        let a = Spool::open(dir.path(), 1_000_000, 1)
+        let a = Spool::open(dir.path(), 1_000_000, 1, TAG)
             .unwrap()
             .write(StartedAt::Wall(1), &pcm(160))
             .unwrap()
             .entry;
-        let mut s2 = Spool::open(dir.path(), 1_000_000, 2).unwrap();
+        let mut s2 = Spool::open(dir.path(), 1_000_000, 2, TAG).unwrap();
         let b = s2.write(StartedAt::Wall(2), &pcm(160)).unwrap().entry;
-        assert_eq!(a.id, "00000001-00000000");
-        assert_eq!(b.id, "00000002-00000000");
+        assert_eq!(a.id, "00000001-0000000a-00000000");
+        assert_eq!(b.id, "00000002-0000000a-00000000");
         assert!(b.id > a.id);
         assert_eq!(s2.oldest().unwrap().id, a.id);
         // Reopening within the same boot never repeats an id.
-        let mut s3 = Spool::open(dir.path(), 1_000_000, 2).unwrap();
+        let mut s3 = Spool::open(dir.path(), 1_000_000, 2, TAG).unwrap();
         let c = s3.write(StartedAt::Wall(3), &pcm(160)).unwrap().entry;
-        assert_eq!(c.id, "00000002-00000001");
+        assert_eq!(c.id, "00000002-0000000a-00000001");
+    }
+
+    #[test]
+    fn same_boot_with_another_tag_never_repeats_an_id() {
+        // The boot counter failed to advance (NVS erased or write failed):
+        // the per-boot random tag still keeps ids apart.
+        let dir = tempfile::tempdir().unwrap();
+        let mut ids = Vec::new();
+        let mut s1 = Spool::open(dir.path(), 1_000_000, 1, 0x1111_1111).unwrap();
+        for i in 0..3 {
+            ids.push(s1.write(StartedAt::Wall(i), &pcm(160)).unwrap().entry.id);
+        }
+        let mut s2 = Spool::open(dir.path(), 1_000_000, 1, 0x2222_2222).unwrap();
+        for i in 0..3 {
+            ids.push(s2.write(StartedAt::Wall(i), &pcm(160)).unwrap().entry.id);
+        }
+        assert_eq!(ids[0], "00000001-11111111-00000000");
+        assert_eq!(ids[3], "00000001-22222222-00000000");
+        let mut uniq = ids.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), ids.len(), "{ids:?}");
+        assert_eq!(s2.len(), 6);
+    }
+
+    #[test]
+    fn old_two_field_names_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let sp = dir.path().join("spool");
+        fs::create_dir_all(&sp).unwrap();
+        fs::write(sp.join("00000001-00000000_w1.wav"), header(0)).unwrap();
+        fs::write(sp.join("00000001-00000001_w2.wav.part"), b"junk").unwrap();
+        let s = Spool::open(dir.path(), 1_000_000, 2, TAG).unwrap();
+        assert!(s.is_empty());
+        assert_eq!(
+            names(&sp),
+            ["00000001-00000000_w1.wav", "00000001-00000001_w2.wav.part"]
+        );
     }
 
     #[test]
@@ -367,16 +432,16 @@ mod tests {
             boot: 7,
             boot_ms: 123_456,
         };
-        let e = Spool::open(dir.path(), 1_000_000, 7)
+        let e = Spool::open(dir.path(), 1_000_000, 7, TAG)
             .unwrap()
             .write(st, &pcm(160))
             .unwrap()
             .entry;
         assert_eq!(
             e.path.file_name().unwrap().to_str().unwrap(),
-            "00000007-00000000_b123456.wav"
+            "00000007-0000000a-00000000_b123456.wav"
         );
-        let s = Spool::open(dir.path(), 1_000_000, 8).unwrap();
+        let s = Spool::open(dir.path(), 1_000_000, 8, TAG).unwrap();
         assert_eq!(s.oldest().unwrap().started_at, st);
     }
 
@@ -389,15 +454,15 @@ mod tests {
         for s in pcm(100) {
             data.extend_from_slice(&s.to_le_bytes());
         }
-        fs::write(sp.join("00000001-00000000_w1.wav.part"), &data).unwrap();
-        let s = Spool::open(dir.path(), 1_000_000, 2).unwrap();
+        fs::write(sp.join("00000001-0000000a-00000000_w1.wav.part"), &data).unwrap();
+        let s = Spool::open(dir.path(), 1_000_000, 2, TAG).unwrap();
         assert_eq!(s.len(), 1);
         let e = s.oldest().unwrap();
-        assert_eq!(e.id, "00000001-00000000");
+        assert_eq!(e.id, "00000001-0000000a-00000000");
         assert_eq!(e.started_at, StartedAt::Wall(1));
         assert_eq!(e.duration_ms, 6);
         assert_eq!(e.bytes, (HEADER_LEN + 200) as u64);
-        assert_eq!(names(&sp), ["00000001-00000000_w1.wav"]);
+        assert_eq!(names(&sp), ["00000001-0000000a-00000000_w1.wav"]);
     }
 
     #[test]
@@ -405,9 +470,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sp = dir.path().join("spool");
         fs::create_dir_all(&sp).unwrap();
-        fs::write(sp.join("00000001-00000000_w1.wav.part"), b"junk").unwrap();
+        fs::write(sp.join("00000001-0000000a-00000000_w1.wav.part"), b"junk").unwrap();
         fs::write(sp.join("notes.txt"), b"keep me").unwrap();
-        let s = Spool::open(dir.path(), 1_000_000, 2).unwrap();
+        let s = Spool::open(dir.path(), 1_000_000, 2, TAG).unwrap();
         assert_eq!(s.len(), 0);
         assert_eq!(names(&sp), ["notes.txt"]);
     }
@@ -415,7 +480,7 @@ mod tests {
     #[test]
     fn overflow_drops_oldest_and_reports_duration() {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = Spool::open(dir.path(), 2 * ONE_SEC_FILE, 1).unwrap();
+        let mut s = Spool::open(dir.path(), 2 * ONE_SEC_FILE, 1, TAG).unwrap();
         let a = s.write(StartedAt::Wall(1), &pcm(ONE_SEC)).unwrap();
         let b = s.write(StartedAt::Wall(2), &pcm(ONE_SEC)).unwrap();
         assert_eq!((a.dropped_ms, b.dropped_ms), (0, 0));
@@ -433,7 +498,7 @@ mod tests {
     #[test]
     fn oversized_segment_is_written_after_emptying() {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = Spool::open(dir.path(), ONE_SEC_FILE, 1).unwrap();
+        let mut s = Spool::open(dir.path(), ONE_SEC_FILE, 1, TAG).unwrap();
         s.write(StartedAt::Wall(1), &pcm(1600)).unwrap();
         let out = s.write(StartedAt::Wall(2), &pcm(2 * ONE_SEC)).unwrap();
         assert_eq!(out.dropped_ms, 100);
@@ -444,7 +509,7 @@ mod tests {
     #[test]
     fn reject_moves_file_out_of_queue() {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = Spool::open(dir.path(), 1_000_000, 1).unwrap();
+        let mut s = Spool::open(dir.path(), 1_000_000, 1, TAG).unwrap();
         let a = s.write(StartedAt::Wall(1), &pcm(160)).unwrap().entry;
         let b = s.write(StartedAt::Wall(2), &pcm(160)).unwrap().entry;
         s.reject(&a.id).unwrap();
@@ -454,7 +519,7 @@ mod tests {
         assert!(!a.path.exists());
         assert_eq!(
             names(&dir.path().join("rejected")),
-            ["00000001-00000000_w1.wav"]
+            ["00000001-0000000a-00000000_w1.wav"]
         );
         assert_eq!(
             s.reject("nope").unwrap_err().kind(),
@@ -465,7 +530,7 @@ mod tests {
     #[test]
     fn remove_deletes_file_and_unknown_id_is_not_found() {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = Spool::open(dir.path(), 1_000_000, 1).unwrap();
+        let mut s = Spool::open(dir.path(), 1_000_000, 1, TAG).unwrap();
         let a = s.write(StartedAt::Wall(-5), &pcm(160)).unwrap().entry;
         s.remove(&a.id).unwrap();
         assert_eq!(s.len(), 0);
@@ -474,7 +539,7 @@ mod tests {
         assert_eq!(s.remove(&a.id).unwrap_err().kind(), io::ErrorKind::NotFound);
         // negative wall stamps round-trip
         let e = s.write(StartedAt::Wall(-5), &pcm(160)).unwrap().entry;
-        let s2 = Spool::open(dir.path(), 1_000_000, 2).unwrap();
+        let s2 = Spool::open(dir.path(), 1_000_000, 2, TAG).unwrap();
         assert_eq!(s2.oldest().unwrap().started_at, StartedAt::Wall(-5));
         assert_eq!(s2.oldest().unwrap().id, e.id);
     }
@@ -482,11 +547,15 @@ mod tests {
     #[test]
     fn failed_write_after_overflow_still_reports_drop() {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = Spool::open(dir.path(), 2 * ONE_SEC_FILE, 1).unwrap();
+        let mut s = Spool::open(dir.path(), 2 * ONE_SEC_FILE, 1, TAG).unwrap();
         let a = s.write(StartedAt::Wall(1), &pcm(ONE_SEC)).unwrap().entry;
         s.write(StartedAt::Wall(2), &pcm(ONE_SEC)).unwrap();
         // A directory squatting on the next .part name makes the write fail.
-        fs::create_dir(dir.path().join("spool/00000001-00000002_w3.wav.part")).unwrap();
+        fs::create_dir(
+            dir.path()
+                .join("spool/00000001-0000000a-00000002_w3.wav.part"),
+        )
+        .unwrap();
         assert!(s.write(StartedAt::Wall(3), &pcm(ONE_SEC)).is_err());
         assert!(!a.path.exists());
         assert_eq!(s.len(), 1);
@@ -498,17 +567,17 @@ mod tests {
     fn open_survives_unopenable_part_file() {
         let dir = tempfile::tempdir().unwrap();
         let sp = dir.path().join("spool");
-        fs::create_dir_all(sp.join("00000001-00000000_w1.wav.part")).unwrap();
-        fs::write(sp.join("00000001-00000001_w2.wav"), header(0)).unwrap();
-        let s = Spool::open(dir.path(), 1_000_000, 2).unwrap();
+        fs::create_dir_all(sp.join("00000001-0000000a-00000000_w1.wav.part")).unwrap();
+        fs::write(sp.join("00000001-0000000a-00000001_w2.wav"), header(0)).unwrap();
+        let s = Spool::open(dir.path(), 1_000_000, 2, TAG).unwrap();
         assert_eq!(s.len(), 1);
-        assert_eq!(s.oldest().unwrap().id, "00000001-00000001");
+        assert_eq!(s.oldest().unwrap().id, "00000001-0000000a-00000001");
     }
 
     #[test]
     fn remove_tolerates_missing_file() {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = Spool::open(dir.path(), 1_000_000, 1).unwrap();
+        let mut s = Spool::open(dir.path(), 1_000_000, 1, TAG).unwrap();
         let a = s.write(StartedAt::Wall(1), &pcm(160)).unwrap().entry;
         fs::remove_file(&a.path).unwrap();
         s.remove(&a.id).unwrap();
