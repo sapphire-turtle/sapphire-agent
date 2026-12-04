@@ -4,6 +4,7 @@ pub mod board;
 pub mod clock;
 pub mod config;
 pub mod segmenter;
+pub mod spool;
 pub mod store;
 pub mod vad;
 pub mod wav;

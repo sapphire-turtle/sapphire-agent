@@ -1,0 +1,455 @@
+//! Bounded, crash-safe on-disk queue of speech segments awaiting upload.
+//!
+//! Layout: `<root>/spool/<id>_<t>.wav` for queued segments and
+//! `<root>/rejected/` for files the server refused. `id` is
+//! `<boot:08x>-<seq:08x>`, so lexical order is chronological. `t` is
+//! `w<unix_ms>` or `b<boot_ms>`.
+
+use crate::clock::StartedAt;
+use crate::config::SAMPLE_RATE;
+use crate::wav::{self, HEADER_LEN};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+const PART_EXT: &str = ".part";
+
+/// One queued segment on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpoolEntry {
+    pub id: String,
+    pub started_at: StartedAt,
+    pub path: PathBuf,
+    /// Whole file size, header included.
+    pub bytes: u64,
+    pub duration_ms: u64,
+}
+
+pub struct Spool {
+    dir: PathBuf,
+    rejected: PathBuf,
+    capacity: u64,
+    boot: u32,
+    seq: u32,
+    /// Sorted oldest-first by id.
+    entries: Vec<SpoolEntry>,
+}
+
+pub struct WriteOutcome {
+    pub entry: SpoolEntry,
+    /// Audio deleted from the queue to make room.
+    pub dropped_ms: u64,
+}
+
+fn duration_ms(samples: u64) -> u64 {
+    samples * 1000 / u64::from(SAMPLE_RATE)
+}
+
+fn file_name(id: &str, started_at: StartedAt) -> String {
+    match started_at {
+        StartedAt::Wall(ms) => format!("{id}_w{ms}.wav"),
+        StartedAt::Boot { boot_ms, .. } => format!("{id}_b{boot_ms}.wav"),
+    }
+}
+
+/// Parses `<8 hex>-<8 hex>_<w|b><digits>` (no extension) into
+/// `(id, boot, seq, started_at)`.
+fn parse_stem(stem: &str) -> Option<(String, u32, u32, StartedAt)> {
+    let (id, t) = stem.split_once('_')?;
+    let (boot_s, seq_s) = id.split_once('-')?;
+    let hex8 = |s: &str| {
+        (s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| u32::from_str_radix(s, 16).ok())
+            .flatten()
+    };
+    let boot = hex8(boot_s)?;
+    let seq = hex8(seq_s)?;
+    let started_at = if let Some(d) = t.strip_prefix('w') {
+        StartedAt::Wall(d.parse().ok()?)
+    } else {
+        let d = t.strip_prefix('b')?;
+        StartedAt::Boot {
+            boot,
+            boot_ms: d.parse().ok()?,
+        }
+    };
+    Some((id.to_owned(), boot, seq, started_at))
+}
+
+fn entry_from_file(path: PathBuf, id: String, started_at: StartedAt) -> io::Result<SpoolEntry> {
+    let bytes = fs::metadata(&path)?.len();
+    let samples = bytes.saturating_sub(HEADER_LEN as u64) / 2;
+    Ok(SpoolEntry {
+        id,
+        started_at,
+        path,
+        bytes,
+        duration_ms: duration_ms(samples),
+    })
+}
+
+impl Spool {
+    /// Creates dirs, repairs or deletes `.part` files, indexes `.wav` files.
+    pub fn open(root: &Path, capacity_bytes: u64, boot: u32) -> io::Result<Spool> {
+        let dir = root.join("spool");
+        let rejected = root.join("rejected");
+        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(&rejected)?;
+
+        let mut entries = Vec::new();
+        let mut max_seq: Option<u32> = None;
+        for dirent in fs::read_dir(&dir)? {
+            let dirent = dirent?;
+            let path = dirent.path();
+            let Some(name) = dirent.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let (stem, is_part) = if let Some(s) = name.strip_suffix(".wav.part") {
+                (s, true)
+            } else if let Some(s) = name.strip_suffix(".wav") {
+                (s, false)
+            } else {
+                continue;
+            };
+            let Some((id, file_boot, seq, started_at)) = parse_stem(stem) else {
+                continue;
+            };
+            let path = if is_part {
+                let repaired = {
+                    let mut f = OpenOptions::new().read(true).write(true).open(&path)?;
+                    wav::repair(&mut f)?
+                };
+                if repaired.is_none() {
+                    fs::remove_file(&path)?;
+                    continue;
+                }
+                let done = dir.join(format!("{stem}.wav"));
+                fs::rename(&path, &done)?;
+                done
+            } else {
+                path
+            };
+            if file_boot == boot {
+                max_seq = Some(max_seq.map_or(seq, |m| m.max(seq)));
+            }
+            entries.push(entry_from_file(path, id, started_at)?);
+        }
+        entries.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(Spool {
+            dir,
+            rejected,
+            capacity: capacity_bytes,
+            boot,
+            seq: max_seq.map_or(0, |m| m + 1),
+            entries,
+        })
+    }
+
+    /// Queues one segment, first dropping the oldest entries if it would
+    /// not fit. A segment larger than the capacity is still written.
+    pub fn write(&mut self, started_at: StartedAt, pcm: &[i16]) -> io::Result<WriteOutcome> {
+        let num_samples = u32::try_from(pcm.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "segment too long"))?;
+        let mut buf = Vec::with_capacity(HEADER_LEN + pcm.len() * 2);
+        buf.extend_from_slice(&wav::header(num_samples));
+        for s in pcm {
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        let new_len = buf.len() as u64;
+
+        let mut dropped_ms = 0;
+        while !self.entries.is_empty() && self.bytes() + new_len > self.capacity {
+            let old = self.entries.remove(0);
+            fs::remove_file(&old.path)?;
+            dropped_ms += old.duration_ms;
+        }
+
+        let id = format!("{:08x}-{:08x}", self.boot, self.seq);
+        let name = file_name(&id, started_at);
+        let path = self.dir.join(&name);
+        let part = self.dir.join(format!("{name}{PART_EXT}"));
+        let res = (|| -> io::Result<()> {
+            let mut f = File::create(&part)?;
+            f.write_all(&buf)?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&part, &path)
+        })();
+        if let Err(e) = res {
+            let _ = fs::remove_file(&part);
+            return Err(e);
+        }
+        self.seq += 1;
+        let entry = SpoolEntry {
+            id,
+            started_at,
+            path,
+            bytes: new_len,
+            duration_ms: duration_ms(u64::from(num_samples)),
+        };
+        self.entries.push(entry.clone());
+        Ok(WriteOutcome { entry, dropped_ms })
+    }
+
+    pub fn oldest(&self) -> Option<&SpoolEntry> {
+        self.entries.first()
+    }
+
+    fn position(&self, id: &str) -> io::Result<usize> {
+        self.entries
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no spool entry {id}")))
+    }
+
+    /// Deletes a queued segment (uploaded successfully).
+    pub fn remove(&mut self, id: &str) -> io::Result<()> {
+        let i = self.position(id)?;
+        fs::remove_file(&self.entries[i].path)?;
+        self.entries.remove(i);
+        Ok(())
+    }
+
+    /// Moves a segment the server refused into `rejected/`.
+    pub fn reject(&mut self, id: &str) -> io::Result<()> {
+        let i = self.position(id)?;
+        let path = &self.entries[i].path;
+        let name = path.file_name().expect("spool entry has a file name");
+        fs::rename(path, self.rejected.join(name))?;
+        self.entries.remove(i);
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Total size of all queued files, headers included.
+    pub fn bytes(&self) -> u64 {
+        self.entries.iter().map(|e| e.bytes).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wav::{HEADER_LEN, header};
+    use std::fs;
+
+    const ONE_SEC: usize = 16_000;
+    const ONE_SEC_FILE: u64 = (HEADER_LEN + ONE_SEC * 2) as u64;
+
+    fn pcm(n: usize) -> Vec<i16> {
+        (0..n).map(|i| (i % 100) as i16).collect()
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn spool_opens_on_empty_root_and_reports_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Spool::open(dir.path(), 1_000_000, 1).unwrap();
+        assert_eq!(s.len(), 0);
+        assert_eq!(s.bytes(), 0);
+        assert!(s.oldest().is_none());
+        assert!(dir.path().join("spool").is_dir());
+        assert!(dir.path().join("rejected").is_dir());
+    }
+
+    #[test]
+    fn write_then_reopen_preserves_order_and_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamps = [
+            StartedAt::Wall(1_760_000_000_123),
+            StartedAt::Boot {
+                boot: 1,
+                boot_ms: 5_000,
+            },
+            StartedAt::Wall(1_760_000_009_000),
+        ];
+        let lens = [16_000usize, 8_000, 160];
+        let mut written = Vec::new();
+        {
+            let mut s = Spool::open(dir.path(), 10_000_000, 1).unwrap();
+            for (st, n) in stamps.iter().zip(lens) {
+                let out = s.write(*st, &pcm(n)).unwrap();
+                assert_eq!(out.dropped_ms, 0);
+                written.push(out.entry);
+            }
+        }
+        let ids: Vec<&str> = written.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "00000001-00000000",
+                "00000001-00000001",
+                "00000001-00000002"
+            ]
+        );
+        assert_eq!(written[0].duration_ms, 1000);
+        assert_eq!(written[1].duration_ms, 500);
+        assert_eq!(written[2].duration_ms, 10);
+        assert_eq!(written[0].bytes, ONE_SEC_FILE);
+
+        let s = Spool::open(dir.path(), 10_000_000, 2).unwrap();
+        assert_eq!(s.len(), 3);
+        assert_eq!(s.bytes(), written.iter().map(|e| e.bytes).sum::<u64>());
+        assert_eq!(s.oldest().unwrap(), &written[0]);
+        for (i, e) in s.entries.iter().enumerate() {
+            assert_eq!(e, &written[i]);
+            assert_eq!(e.started_at, stamps[i]);
+            assert!(e.path.is_file());
+            assert_eq!(fs::metadata(&e.path).unwrap().len(), e.bytes);
+        }
+    }
+
+    #[test]
+    fn ids_are_unique_across_boots() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Spool::open(dir.path(), 1_000_000, 1)
+            .unwrap()
+            .write(StartedAt::Wall(1), &pcm(160))
+            .unwrap()
+            .entry;
+        let mut s2 = Spool::open(dir.path(), 1_000_000, 2).unwrap();
+        let b = s2.write(StartedAt::Wall(2), &pcm(160)).unwrap().entry;
+        assert_eq!(a.id, "00000001-00000000");
+        assert_eq!(b.id, "00000002-00000000");
+        assert!(b.id > a.id);
+        assert_eq!(s2.oldest().unwrap().id, a.id);
+        // Reopening within the same boot never repeats an id.
+        let mut s3 = Spool::open(dir.path(), 1_000_000, 2).unwrap();
+        let c = s3.write(StartedAt::Wall(3), &pcm(160)).unwrap().entry;
+        assert_eq!(c.id, "00000002-00000001");
+    }
+
+    #[test]
+    fn boot_stamp_round_trips_boot_from_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = StartedAt::Boot {
+            boot: 7,
+            boot_ms: 123_456,
+        };
+        let e = Spool::open(dir.path(), 1_000_000, 7)
+            .unwrap()
+            .write(st, &pcm(160))
+            .unwrap()
+            .entry;
+        assert_eq!(
+            e.path.file_name().unwrap().to_str().unwrap(),
+            "00000007-00000000_b123456.wav"
+        );
+        let s = Spool::open(dir.path(), 1_000_000, 8).unwrap();
+        assert_eq!(s.oldest().unwrap().started_at, st);
+    }
+
+    #[test]
+    fn recovers_part_file_with_unfinalised_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let sp = dir.path().join("spool");
+        fs::create_dir_all(&sp).unwrap();
+        let mut data = header(0).to_vec();
+        for s in pcm(100) {
+            data.extend_from_slice(&s.to_le_bytes());
+        }
+        fs::write(sp.join("00000001-00000000_w1.wav.part"), &data).unwrap();
+        let s = Spool::open(dir.path(), 1_000_000, 2).unwrap();
+        assert_eq!(s.len(), 1);
+        let e = s.oldest().unwrap();
+        assert_eq!(e.id, "00000001-00000000");
+        assert_eq!(e.started_at, StartedAt::Wall(1));
+        assert_eq!(e.duration_ms, 6);
+        assert_eq!(e.bytes, (HEADER_LEN + 200) as u64);
+        assert_eq!(names(&sp), ["00000001-00000000_w1.wav"]);
+    }
+
+    #[test]
+    fn deletes_unrepairable_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let sp = dir.path().join("spool");
+        fs::create_dir_all(&sp).unwrap();
+        fs::write(sp.join("00000001-00000000_w1.wav.part"), b"junk").unwrap();
+        fs::write(sp.join("notes.txt"), b"keep me").unwrap();
+        let s = Spool::open(dir.path(), 1_000_000, 2).unwrap();
+        assert_eq!(s.len(), 0);
+        assert_eq!(names(&sp), ["notes.txt"]);
+    }
+
+    #[test]
+    fn overflow_drops_oldest_and_reports_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Spool::open(dir.path(), 2 * ONE_SEC_FILE, 1).unwrap();
+        let a = s.write(StartedAt::Wall(1), &pcm(ONE_SEC)).unwrap();
+        let b = s.write(StartedAt::Wall(2), &pcm(ONE_SEC)).unwrap();
+        assert_eq!((a.dropped_ms, b.dropped_ms), (0, 0));
+        assert_eq!(s.bytes(), 2 * ONE_SEC_FILE);
+        let c = s.write(StartedAt::Wall(3), &pcm(ONE_SEC)).unwrap();
+        assert_eq!(c.dropped_ms, 1000);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s.oldest().unwrap().id, b.entry.id);
+        assert!(!a.entry.path.exists());
+        assert!(b.entry.path.exists());
+        assert!(c.entry.path.exists());
+        assert_eq!(s.bytes(), 2 * ONE_SEC_FILE);
+    }
+
+    #[test]
+    fn oversized_segment_is_written_after_emptying() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Spool::open(dir.path(), ONE_SEC_FILE, 1).unwrap();
+        s.write(StartedAt::Wall(1), &pcm(1600)).unwrap();
+        let out = s.write(StartedAt::Wall(2), &pcm(2 * ONE_SEC)).unwrap();
+        assert_eq!(out.dropped_ms, 100);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.oldest().unwrap().duration_ms, 2000);
+    }
+
+    #[test]
+    fn reject_moves_file_out_of_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Spool::open(dir.path(), 1_000_000, 1).unwrap();
+        let a = s.write(StartedAt::Wall(1), &pcm(160)).unwrap().entry;
+        let b = s.write(StartedAt::Wall(2), &pcm(160)).unwrap().entry;
+        s.reject(&a.id).unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.oldest().unwrap().id, b.id);
+        assert_eq!(s.bytes(), b.bytes);
+        assert!(!a.path.exists());
+        assert_eq!(
+            names(&dir.path().join("rejected")),
+            ["00000001-00000000_w1.wav"]
+        );
+        assert_eq!(
+            s.reject("nope").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn remove_deletes_file_and_unknown_id_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Spool::open(dir.path(), 1_000_000, 1).unwrap();
+        let a = s.write(StartedAt::Wall(-5), &pcm(160)).unwrap().entry;
+        s.remove(&a.id).unwrap();
+        assert_eq!(s.len(), 0);
+        assert_eq!(s.bytes(), 0);
+        assert!(names(&dir.path().join("spool")).is_empty());
+        assert_eq!(s.remove(&a.id).unwrap_err().kind(), io::ErrorKind::NotFound);
+        // negative wall stamps round-trip
+        let e = s.write(StartedAt::Wall(-5), &pcm(160)).unwrap().entry;
+        let s2 = Spool::open(dir.path(), 1_000_000, 2).unwrap();
+        assert_eq!(s2.oldest().unwrap().started_at, StartedAt::Wall(-5));
+        assert_eq!(s2.oldest().unwrap().id, e.id);
+    }
+}
