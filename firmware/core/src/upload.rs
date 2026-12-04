@@ -3,7 +3,7 @@
 //! The HTTP transport is a trait so the policy here is host-testable; the
 //! esp-idf implementation lives in the firmware crate.
 
-use crate::clock::WallClock;
+use crate::clock::{StartedAt, WallClock};
 use crate::config::{Config, SAMPLE_RATE};
 use crate::spool::Spool;
 use std::path::Path;
@@ -134,23 +134,46 @@ impl Default for Backoff {
     }
 }
 
-/// Whether to bring the radio up and upload now.
-pub fn flush_due(
-    oldest_age_ms: Option<u64>,
-    spool_bytes: u64,
-    radio_up: bool,
-    cfg: &Config,
-) -> bool {
-    let Some(age) = oldest_age_ms else {
-        return false;
+/// Age of the oldest queued segment, as far as the clock can tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OldestAge {
+    Empty,
+    /// Queued, but its age cannot be measured (clock unsynced, older boot).
+    Unknown,
+    Known(u64),
+}
+
+pub fn oldest_age(spool: &Spool, clock: &WallClock, now_boot_ms: u64) -> OldestAge {
+    let Some(entry) = spool.oldest() else {
+        return OldestAge::Empty;
     };
-    age >= cfg.flush_interval_ms || spool_bytes > cfg.flush_bytes || radio_up
+    match entry.started_at {
+        StartedAt::Boot { boot, boot_ms } if boot == clock.boot() => {
+            OldestAge::Known(now_boot_ms.saturating_sub(boot_ms))
+        }
+        StartedAt::Wall(ms) => match clock.now_wall(now_boot_ms) {
+            Some(now) => OldestAge::Known(u64::try_from(now - ms).unwrap_or(0)),
+            None => OldestAge::Unknown,
+        },
+        StartedAt::Boot { .. } => OldestAge::Unknown,
+    }
+}
+
+/// Whether to bring the radio up and upload now. An unknown age is due at
+/// once: bringing the radio up is also what syncs the clock.
+pub fn flush_due(age: OldestAge, spool_bytes: u64, radio_up: bool, cfg: &Config) -> bool {
+    match age {
+        OldestAge::Empty => false,
+        OldestAge::Unknown => true,
+        OldestAge::Known(a) => {
+            a >= cfg.flush_interval_ms || spool_bytes > cfg.flush_bytes || radio_up
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clock::StartedAt;
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use tempfile::TempDir;
@@ -421,11 +444,62 @@ mod tests {
     #[test]
     fn flush_due_rules() {
         let cfg = Config::default();
-        assert!(flush_due(Some(600_000), 0, false, &cfg));
-        assert!(!flush_due(Some(599_999), 0, false, &cfg));
-        assert!(!flush_due(Some(0), 4 << 20, false, &cfg));
-        assert!(flush_due(Some(0), (4 << 20) + 1, false, &cfg));
-        assert!(flush_due(Some(0), 10, true, &cfg));
-        assert!(!flush_due(None, 10_000_000, true, &cfg));
+        use OldestAge::*;
+        assert!(flush_due(Known(600_000), 0, false, &cfg));
+        assert!(!flush_due(Known(599_999), 0, false, &cfg));
+        assert!(!flush_due(Known(0), 4 << 20, false, &cfg));
+        assert!(flush_due(Known(0), (4 << 20) + 1, false, &cfg));
+        assert!(flush_due(Known(0), 10, true, &cfg));
+        assert!(!flush_due(Empty, 10_000_000, true, &cfg));
+        // Unknown age (clock unsynced) must still bring the radio up, or
+        // SNTP never runs and the spool never drains.
+        assert!(flush_due(Unknown, 10, false, &cfg));
+    }
+
+    #[test]
+    fn oldest_age_empty_spool() {
+        let (_d, spool) = spool_with(&[]);
+        assert_eq!(
+            oldest_age(&spool, &WallClock::new(1), 5_000),
+            OldestAge::Empty
+        );
+    }
+
+    #[test]
+    fn oldest_age_current_boot_is_known_even_unsynced() {
+        let clock = WallClock::new(1);
+        let (_d, spool) = spool_with(&[clock.stamp(1_000)]);
+        assert_eq!(oldest_age(&spool, &clock, 4_000), OldestAge::Known(3_000));
+    }
+
+    #[test]
+    fn oldest_age_wall_with_synced_clock() {
+        let (_d, spool) = spool_with(&[StartedAt::Wall(T0 - 7_000)]);
+        assert_eq!(
+            oldest_age(&spool, &synced_clock(), 10_000),
+            OldestAge::Known(7_000)
+        );
+        // A wall stamp in the future (clock stepped back) saturates at 0.
+        let (_d, spool) = spool_with(&[StartedAt::Wall(T0 + 7_000)]);
+        assert_eq!(
+            oldest_age(&spool, &synced_clock(), 10_000),
+            OldestAge::Known(0)
+        );
+    }
+
+    #[test]
+    fn unsynced_after_reboot_is_unknown_and_due() {
+        // Boot-relative segment from boot 1; now boot 2 with no clock yet.
+        let (_d, spool) = spool_with(&[StartedAt::Boot {
+            boot: 1,
+            boot_ms: 500,
+        }]);
+        let clock = WallClock::new(2);
+        let age = oldest_age(&spool, &clock, 100);
+        assert_eq!(age, OldestAge::Unknown);
+        assert!(flush_due(age, spool.bytes(), false, &Config::default()));
+        // A wall stamp with the clock unsynced is unknown too.
+        let (_d, spool) = spool_with(&[StartedAt::Wall(T0)]);
+        assert_eq!(oldest_age(&spool, &clock, 100), OldestAge::Unknown);
     }
 }

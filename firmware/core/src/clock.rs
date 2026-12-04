@@ -24,6 +24,11 @@ impl WallClock {
         }
     }
 
+    /// The boot this clock belongs to.
+    pub fn boot(&self) -> u32 {
+        self.boot
+    }
+
     pub fn is_synced(&self) -> bool {
         self.offset_ms.is_some()
     }
