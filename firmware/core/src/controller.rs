@@ -18,8 +18,10 @@ pub enum Event {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
+    /// `segmenter.reset()`, then turn the mic on, so no audio from before
+    /// the pause becomes pre-roll.
     StartCapture,
-    /// Flush the segment and turn the mic off.
+    /// Flush the segment, `segmenter.reset()`, then turn the mic off.
     StopCapture,
     /// Flush the segment; the mic stays on for the talk.
     PauseCapture,

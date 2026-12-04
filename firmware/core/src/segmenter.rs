@@ -5,15 +5,21 @@ use std::collections::VecDeque;
 use crate::config::{SAMPLE_RATE, VadConfig};
 use crate::vad::{FRAME_MS, FRAME_SAMPLES, Vad};
 
+/// Frames further apart than this are not contiguous (a stall, mute or
+/// overrun lies between them).
+const MAX_FRAME_STEP_MS: u64 = 2 * FRAME_MS as u64;
+const SAMPLES_PER_MS: u64 = SAMPLE_RATE as u64 / 1000;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Segment {
-    pub start_sample: u64,
+    /// Boot-relative capture time of the first sample.
+    pub start_boot_ms: u64,
     pub pcm: Vec<i16>,
     pub speech_ms: u32,
 }
 
 struct Open {
-    start_sample: u64,
+    start_boot_ms: u64,
     pcm: Vec<i16>,
     speech_frames: u32,
     quiet_frames: u32,
@@ -25,48 +31,70 @@ pub struct Segmenter {
     hangover_frames: u32,
     max_samples: usize,
     min_speech_ms: u32,
+    /// `(boot_ms, frame)` of the latest non-speech frames.
     pre_roll: VecDeque<(u64, [i16; FRAME_SAMPLES])>,
     open: Option<Open>,
 }
 
 impl Segmenter {
     pub fn new(cfg: &VadConfig) -> Self {
+        let pre_roll_frames = (cfg.pre_roll_ms / FRAME_MS) as usize;
         Self {
             vad: Vad::new(cfg),
-            pre_roll_frames: (cfg.pre_roll_ms / FRAME_MS) as usize,
+            pre_roll_frames,
             hangover_frames: cfg.hangover_ms / FRAME_MS,
             max_samples: (cfg.max_segment_ms as usize * SAMPLE_RATE as usize) / 1000,
             min_speech_ms: cfg.min_speech_ms,
-            pre_roll: VecDeque::new(),
+            pre_roll: VecDeque::with_capacity(pre_roll_frames),
             open: None,
         }
     }
 
-    /// `sample_index` is the absolute index of frame[0] since capture start.
-    pub fn push(&mut self, sample_index: u64, frame: &[i16; FRAME_SAMPLES]) -> Option<Segment> {
+    /// A segment buffer sized once for the longest segment, so it never
+    /// regrows while recording.
+    fn open_at(&self, start_boot_ms: u64) -> Open {
+        Open {
+            start_boot_ms,
+            pcm: Vec::with_capacity(self.max_samples),
+            speech_frames: 0,
+            quiet_frames: 0,
+        }
+    }
+
+    /// `boot_ms` is the boot-relative capture time of `frame[0]`.
+    pub fn push(&mut self, boot_ms: u64, frame: &[i16; FRAME_SAMPLES]) -> Option<Segment> {
         let speech = self.vad.is_speech(frame);
-        let Some(open) = self.open.as_mut() else {
+        if self.open.is_none() {
             if speech {
-                let start_sample = self.pre_roll.front().map_or(sample_index, |f| f.0);
-                let mut pcm = Vec::with_capacity((self.pre_roll.len() + 1) * FRAME_SAMPLES);
+                // Prepend only the pre-roll run that leads up to this frame
+                // without a gap; anything before a gap is stale.
+                let mut next = boot_ms;
+                let mut keep = 0;
+                for &(t, _) in self.pre_roll.iter().rev() {
+                    if next.saturating_sub(t) > MAX_FRAME_STEP_MS {
+                        break;
+                    }
+                    next = t;
+                    keep += 1;
+                }
+                let stale = self.pre_roll.len() - keep;
+                self.pre_roll.drain(..stale);
+                let mut open = self.open_at(next);
                 for (_, f) in self.pre_roll.drain(..) {
-                    pcm.extend_from_slice(&f);
+                    open.pcm.extend_from_slice(&f);
                 }
-                pcm.extend_from_slice(frame);
-                self.open = Some(Open {
-                    start_sample,
-                    pcm,
-                    speech_frames: 1,
-                    quiet_frames: 0,
-                });
-            } else if self.pre_roll_frames > 0 {
-                if self.pre_roll.len() == self.pre_roll_frames {
-                    self.pre_roll.pop_front();
+                self.open = Some(open);
+            } else {
+                if self.pre_roll_frames > 0 {
+                    if self.pre_roll.len() == self.pre_roll_frames {
+                        self.pre_roll.pop_front();
+                    }
+                    self.pre_roll.push_back((boot_ms, *frame));
                 }
-                self.pre_roll.push_back((sample_index, *frame));
+                return None;
             }
-            return None;
-        };
+        }
+        let open = self.open.as_mut().expect("opened above");
 
         open.pcm.extend_from_slice(frame);
         if speech {
@@ -75,8 +103,18 @@ impl Segmenter {
         } else {
             open.quiet_frames += 1;
         }
-        if open.quiet_frames >= self.hangover_frames || open.pcm.len() >= self.max_samples {
+        if open.quiet_frames >= self.hangover_frames {
             self.flush()
+        } else if open.pcm.len() >= self.max_samples {
+            // Cut without a gap: the next segment starts exactly where this
+            // one ends and keeps the hangover count.
+            let next_start = open.start_boot_ms + open.pcm.len() as u64 / SAMPLES_PER_MS;
+            let quiet_frames = open.quiet_frames;
+            let cut = self.flush();
+            let mut next = self.open_at(next_start);
+            next.quiet_frames = quiet_frames;
+            self.open = Some(next);
+            cut
         } else {
             None
         }
@@ -87,14 +125,14 @@ impl Segmenter {
         let open = self.open.take()?;
         let speech_ms = open.speech_frames * FRAME_MS;
         (speech_ms >= self.min_speech_ms).then_some(Segment {
-            start_sample: open.start_sample,
+            start_boot_ms: open.start_boot_ms,
             pcm: open.pcm,
             speech_ms,
         })
     }
 
     /// Forget pre-roll and any open segment (call after a pause so stale
-    /// audio is not prepended).
+    /// audio is not prepended). The VAD's noise floor is kept.
     pub fn reset(&mut self) {
         self.pre_roll.clear();
         self.open = None;
@@ -139,14 +177,26 @@ mod tests {
             .collect()
     }
 
+    /// Pushes contiguous frames starting at `start_ms`; returns the closed
+    /// segments and the capture time of the next frame.
+    fn push_from(
+        seg: &mut Segmenter,
+        start_ms: u64,
+        frames: &[[i16; FRAME_SAMPLES]],
+    ) -> (Vec<Segment>, u64) {
+        let mut out = Vec::new();
+        let mut t = start_ms;
+        for f in frames {
+            out.extend(seg.push(t, f));
+            t += u64::from(FRAME_MS);
+        }
+        (out, t)
+    }
+
     fn run(frames: &[Vec<[i16; FRAME_SAMPLES]>]) -> (Segmenter, Vec<Segment>) {
         let mut seg = Segmenter::new(&VadConfig::default());
-        let mut out = Vec::new();
-        let mut idx = 0u64;
-        for f in frames.iter().flatten() {
-            out.extend(seg.push(idx, f));
-            idx += FRAME_SAMPLES as u64;
-        }
+        let all: Vec<_> = frames.iter().flatten().copied().collect();
+        let (out, _) = push_from(&mut seg, 0, &all);
         (seg, out)
     }
 
@@ -163,7 +213,7 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert!(s.flush().is_none());
         let g = &out[0];
-        assert_eq!(g.start_sample, 2 * 16_000 - 8_000);
+        assert_eq!(g.start_boot_ms, 2_000 - 500);
         assert!((980..=1020).contains(&g.speech_ms), "{}", g.speech_ms);
         assert_eq!(g.pcm.len(), 8_000 + 16_000 + 24_000);
     }
@@ -199,7 +249,10 @@ mod tests {
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].pcm.len(), 480_000);
         for w in out.windows(2) {
-            assert_eq!(w[1].start_sample, w[0].start_sample + w[0].pcm.len() as u64);
+            assert_eq!(
+                w[1].start_boot_ms,
+                w[0].start_boot_ms + w[0].pcm.len() as u64 / 16
+            );
         }
     }
 
@@ -215,13 +268,44 @@ mod tests {
     #[test]
     fn reset_drops_pre_roll_and_open_segment() {
         let mut seg = Segmenter::new(&VadConfig::default());
-        let mut idx = 0u64;
-        for f in silence(50).iter().chain(tone(50, 8000.0).iter()) {
-            seg.push(idx, f);
-            idx += FRAME_SAMPLES as u64;
-        }
+        let (_, t) = push_from(&mut seg, 0, &[silence(50), tone(50, 8000.0)].concat());
         seg.reset();
         assert!(seg.flush().is_none());
+        // Pre-roll is gone too: a tone right after the reset starts at itself.
+        let (_, t) = push_from(&mut seg, t, &silence(10));
+        seg.reset();
+        let (out, _) = push_from(&mut seg, t, &[tone(50, 8000.0), silence(150)].concat());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].start_boot_ms, t);
+        assert_eq!(out[0].pcm.len(), (50 + 75) * FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn pre_roll_across_a_time_gap_is_not_prepended() {
+        let mut seg = Segmenter::new(&VadConfig::default());
+        // 200 ms of quiet, then capture stalls until 5 s (mute, overrun).
+        push_from(&mut seg, 0, &silence(10));
+        // 100 ms of quiet after the gap is the only valid pre-roll.
+        let (_, t) = push_from(&mut seg, 5_000, &silence(5));
+        assert_eq!(t, 5_100);
+        let (out, _) = push_from(&mut seg, t, &[tone(50, 8000.0), silence(150)].concat());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].start_boot_ms, 5_000);
+        assert_eq!(out[0].pcm.len(), (5 + 50 + 75) * FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn speech_inside_hangover_continues_the_segment() {
+        let (mut s, out) = run(&[
+            silence(50),
+            tone(50, 8000.0),
+            silence(50),
+            tone(50, 8000.0),
+            silence(150),
+        ]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].pcm.len(), (25 + 50 + 50 + 50 + 75) * FRAME_SAMPLES);
+        assert!(s.flush().is_none());
     }
 
     #[test]
@@ -230,12 +314,11 @@ mod tests {
         let step = 250u64;
         let (mut s, out) = run(&[noise(step as usize, 30), noise(1000, 300)]);
         assert!(out.len() <= 1, "{}", out.len());
-        let window_samples = 8_000 * 16;
         for g in &out {
             assert!(
-                g.start_sample < step * FRAME_SAMPLES as u64 + window_samples,
+                g.start_boot_ms < step * u64::from(FRAME_MS) + 8_000,
                 "segment starts after the first floor window: {}",
-                g.start_sample
+                g.start_boot_ms
             );
         }
         // The floor has caught up: nothing is still open as "speech".
