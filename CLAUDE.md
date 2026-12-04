@@ -11,6 +11,7 @@ This workspace ships six crates and uses **conventional-commit scopes** to route
 | `(desktop)` | `desktop/` (bevy GUI client, which runs the CLI too) |
 | `(gui)` | `crates/sapphire-agent-gui/` (the bevy + egui GUI shared by the desktop and a future mobile app) |
 | `(rpc)` | `crates/sapphire-agent-core/` (local IPC chat protocol + client, shared by `chat` and the desktop) |
+| `(firmware)` | `firmware/` (ESP32-S3 recorder firmware, nested workspace, not released) |
 | `(core)` | retired with `crates/sapphire-agent-client/` (#278); still skipped by `cliff.toml` |
 | unscoped, or `(agent)` / `(messages)` / `(voice)` / `(serve)` / `(channel)` / `(matrix)` / `(discord)` / `(sessions)` / `(chat)` / `(timer)` / `(heartbeat)` / `(memory)` / `(image-cache)` / `(api)` / `(tools)` / `(search)` / `(fts)` / `(mcp)` / `(features)` / `(workspace)` / `(deps)` | the agent: `crates/sapphire-agent-server/`, `crates/sapphire-agent-cli/` and `headless/`; `(cli)` / `(call)` / `(headless)` too |
 | `(release)`, `(release-plz)`, `(fmt)`, `(ci)`, `(test)` | infrastructure — workspace-wide, no semver impact intended |
@@ -29,6 +30,7 @@ The repo root is a **virtual workspace manifest** (`[workspace]` only, no `[pack
 | `crates/sapphire-agent-server/` | `sapphire-agent-server` | lib — the app server and the agent (`serve`, plus `init`, `verify`, `acp`) |
 | `crates/sapphire-agent-core/` | `sapphire-agent-core` | lib |
 | `crates/sapphire-agent-gui/` | `sapphire-agent-gui` | lib (`publish = false`) |
+| `firmware/` | — | nested workspace (ESP32-S3 recorder firmware; `recorder-core` is host-testable) |
 
 **One app, one binary** (#278): the server and its CLI are the single `sapphire-agent` binary, the way `sapphire-ledger` and the other sapphire-framework apps are. `serve` runs the server (a bare invocation prints the help); the client commands (`chat`, `acp`, and the framework's `status`, `workspace`, …) talk to the server already running on the host over the app server's IPC endpoint — never over HTTP, and they start none. The agent's own IPC methods are versioned by `APP_API` in `crates/sapphire-agent-server/src/serve/acp_tunnel.rs`; bump it when adding or changing one.
 
