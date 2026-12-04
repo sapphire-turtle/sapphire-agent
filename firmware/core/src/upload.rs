@@ -63,7 +63,12 @@ pub fn run_pass(
         let Some(entry) = spool.oldest() else {
             return PassOutcome::Drained;
         };
-        let (id, path, started_at) = (entry.id.clone(), entry.path.clone(), entry.started_at);
+        let (id, path, started_at, duration_ms) = (
+            entry.id.clone(),
+            entry.path.clone(),
+            entry.started_at,
+            entry.duration_ms,
+        );
         let Some((started_at_ms, exact)) = clock.resolve(started_at, now_boot_ms) else {
             return PassOutcome::NotSynced;
         };
@@ -72,9 +77,13 @@ pub fn run_pass(
                 "segment {id}: start time is a best estimate from an earlier boot"
             ));
         }
-        let live = clock
-            .now_wall(now_boot_ms)
-            .is_some_and(|now| now - started_at_ms < live_window_ms);
+        // Live only with a real start time, measured from the segment's end so
+        // a long segment uploaded as soon as it closes still counts.
+        let ended_at_ms = started_at_ms.saturating_add(duration_ms as i64);
+        let live = exact
+            && clock
+                .now_wall(now_boot_ms)
+                .is_some_and(|now| now - ended_at_ms < live_window_ms);
         let req = IngestRequest {
             segment: &id,
             started_at_ms,
@@ -328,6 +337,37 @@ mod tests {
         );
         assert!(!t.sent[0].live);
         assert!(t.sent[1].live);
+    }
+
+    #[test]
+    fn older_boot_estimate_is_never_live() {
+        // resolve() returns now_wall for an older boot: not a real start time.
+        let (_d, mut spool) = spool_with(&[StartedAt::Boot {
+            boot: 0,
+            boot_ms: 500,
+        }]);
+        let mut clock = WallClock::new(1);
+        assert!(clock.sync(10_000, T0));
+        let mut t = Fake::new(vec![Ok(200)]);
+        assert_eq!(pass(&mut spool, &mut t, &clock), PassOutcome::Drained);
+        assert_eq!(t.sent[0].started_at_ms, T0);
+        assert!(!t.sent[0].live);
+    }
+
+    #[test]
+    fn live_window_is_measured_from_segment_end() {
+        // An 8 s segment (longer than the 5 s window) that ended just now.
+        let dir = TempDir::new().unwrap();
+        let mut spool = Spool::open(dir.path(), 1 << 20, 1).unwrap();
+        spool
+            .write(StartedAt::Wall(T0 - 8_000), &vec![100i16; 8 * 16_000])
+            .unwrap();
+        let mut t = Fake::new(vec![Ok(200)]);
+        assert_eq!(
+            pass(&mut spool, &mut t, &synced_clock()),
+            PassOutcome::Drained
+        );
+        assert!(t.sent[0].live);
     }
 
     #[test]
