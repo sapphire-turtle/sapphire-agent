@@ -30,12 +30,11 @@ use sha2::{Digest, Sha256};
 use tracing::warn;
 
 use sapphire_framework::server::SyncRuntime;
-use sapphire_framework_bridge_client::BridgeClient;
 
 /// The directory of claim files, relative to the workspace root.
 pub const CLAIMS_DIR: &str = ".sapphire-agent/hosts";
 
-/// A device of the workgroup.
+/// A device of the workspace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
     pub id: GrainId,
@@ -58,11 +57,11 @@ pub enum Role {
     Alone,
     /// The workspace is synced with other hosts.
     Member {
-        /// This host, once the bridge has said who it is.
+        /// This host, once its node takes part in the workspace's ledger.
         me: Option<Device>,
         /// Whether this host is the workspace's primary device.
         primary: bool,
-        /// The workgroup's live devices, this host included.
+        /// The workspace's live devices, this host included.
         peers: Vec<Device>,
     },
 }
@@ -74,27 +73,7 @@ pub struct Placement {
 
 struct Synced {
     runtime: Arc<SyncRuntime>,
-    /// This host's own connection to the bridge, for who is who. Opened on
-    /// first use and again after the bridge restarts.
-    bridge: tokio::sync::Mutex<Option<Arc<BridgeClient>>>,
     root: PathBuf,
-}
-
-impl Synced {
-    /// The bridge, connecting to it when there is no live connection.
-    async fn bridge(&self) -> Option<Arc<BridgeClient>> {
-        let mut bridge = self.bridge.lock().await;
-        if let Some(live) = bridge.as_ref().filter(|b| !b.is_closed()) {
-            return Some(Arc::clone(live));
-        }
-        let connected =
-            BridgeClient::connect_running(crate::APP_CTX.app_name, crate::app_server::VERSION)
-                .await
-                .ok()
-                .map(Arc::new);
-        bridge.clone_from(&connected);
-        connected
-    }
 }
 
 impl Placement {
@@ -106,15 +85,11 @@ impl Placement {
     /// A host whose workspace `root` may be synced through `runtime`.
     pub fn synced(runtime: Arc<SyncRuntime>, root: PathBuf) -> Arc<Placement> {
         Arc::new(Placement {
-            synced: Some(Synced {
-                runtime,
-                bridge: tokio::sync::Mutex::new(None),
-                root,
-            }),
+            synced: Some(Synced { runtime, root }),
         })
     }
 
-    /// This host's role now. Asks the bridge each time: sync can be turned
+    /// This host's role now. Asks the sync runtime each time: sync can be turned
     /// on or off, and the primary re-elected, while the agent runs.
     pub async fn role(&self) -> Role {
         let Some(s) = &self.synced else {
@@ -125,36 +100,25 @@ impl Placement {
         let (true, Some(workspace_id)) = (status.enabled, status.workspace_id) else {
             return Role::Alone;
         };
-        let primary = s.runtime.is_primary(workspace_id).await;
-        let bridge = s.bridge().await;
-        let answers = match &bridge {
-            Some(bridge) => Some((bridge.status().await, bridge.peers().await)),
-            None => None,
-        };
-        let (me, peers) = match answers {
-            Some((Ok(st), Ok(p))) => {
-                let peers: Vec<Device> = p
-                    .peers
+        let primary = s.runtime.is_primary(workspace_id);
+        // The workspace's ledger, as this server's node knows it.
+        let peers: Vec<Device> = s
+            .runtime
+            .peers(workspace_id)
+            .map(|p| {
+                p.peers
                     .iter()
                     .map(|d| Device {
                         id: d.device_id,
                         name: d.name.clone(),
                     })
-                    .collect();
-                // The bridge names this host by its node id; the device list
-                // carries each device's, which is how the two meet.
-                let me = p
-                    .peers
-                    .iter()
-                    .find(|d| d.node_id == st.node_id)
-                    .map(|d| Device {
-                        id: d.device_id,
-                        name: d.name.clone(),
-                    });
-                (me, peers)
-            }
-            _ => (None, Vec::new()),
-        };
+                    .collect()
+            })
+            .unwrap_or_default();
+        let me = s
+            .runtime
+            .this_device(workspace_id)
+            .and_then(|id| peers.iter().find(|d| d.id == id).cloned());
         Role::Member { me, primary, peers }
     }
 
@@ -350,7 +314,7 @@ fn token_fingerprint(token: &str) -> String {
 
 const CLAIM_HEADER: &str = "\
 # Written by sapphire-agent: the chat channels this host serves, so the other
-# hosts of the workgroup know where a heartbeat for one of these rooms runs.
+# hosts of the workspace know where a heartbeat for one of these rooms runs.
 # Holds no credentials. Rewritten whenever this host's channels change.
 ";
 
@@ -440,7 +404,7 @@ pub fn shared_accounts<'a>(
 
 /// Keep this host's claim current, and warn once about a shared account.
 ///
-/// Runs every 30 seconds: the role is only known once the bridge answers,
+/// Runs every 30 seconds: the role is only known once the node has joined,
 /// and sync can be enabled after the agent starts.
 pub fn spawn_claim_keeper(
     placement: Arc<Placement>,
