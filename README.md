@@ -32,7 +32,7 @@ A personal AI assistant agent that works on file-based, local-first [`sapphire-f
   - `sapphire-agent acp` — ACP on stdio for an editor, relayed to the running agent over IPC
   - `sapphire-agent init [PATH]` — seed a workspace with the files the agent reads (`AGENTS.md`, `SOUL.md`, …), then print the host-local config to paste; never overwrites an existing file
   - `sapphire-agent verify` — validate config and report loaded workspace files, including the session profile each API key runs under
-  - The sapphire-framework verbs, which talk to the running server or the bridge: `status`; `service install|uninstall|status`; `workspace init|select|show|…` (the agent serves the selected workspace — `workspace_dir` in `config.toml` is only adopted on the first start, and switching restarts the agent around the new one); `api-key add|list|rotate|retire|restore` (clients that reach the agent with a bearer token: the workspace's API keys, each running under the session profile `add --profile` names — `add` and `rotate` print the token once); `config`. The workgroup, its devices and embedding are the bridge's: `sapphire-bridge workgroup|device|embedding`
+  - The sapphire-framework verbs, which talk to the running server: `status`; `service install|uninstall|status`; `workspace init|select|show|…` (the agent serves the selected workspace — `workspace_dir` in `config.toml` is only adopted on the first start, and switching restarts the agent around the new one); `api-key add|list|rotate|retire|restore` (clients that reach the agent with a bearer token: the workspace's API keys, each running under the session profile `add --profile` names — `add` and `rotate` print the token once); `config` (embedding, too: the `embed.*` settings); `device list|invite|retire` and `workspace join <ticket>`, for the workspace's devices
 
 ## Install
 
@@ -61,9 +61,7 @@ curl -fsSL https://raw.githubusercontent.com/sapphire-turtle/sapphire-agent/main
 
 This installs `sapphire-agent` into `~/.local/bin`, after checking the download against its
 SHA-256 and, when [minisign](https://jedisct1.github.io/minisign/) is on `PATH`, its signature.
-It does not install `sapphire-bridge`, which the app syncs through: on a host that syncs,
-install it with [sapphire-framework's script](https://github.com/sapphire-turtle/sapphire-framework/tree/main/install) as well. The options are the same as
-that script's.
+The options are those of [sapphire-framework's script](https://github.com/sapphire-turtle/sapphire-framework/tree/main/install).
 
 ### Headless: cargo-binstall or cargo
 
@@ -155,11 +153,11 @@ layer, since it travels between hosts.
 
 ## Several hosts (sync)
 
-The agent is a sapphire-framework app: with the host's `sapphire-bridge`
-running, `sapphire-agent workspace sync enable` syncs its workspace —
-sessions, memory, logs, definitions — with the other devices of the
-workgroup, and every device can run its own agent around its copy. Without
-a bridge, or with sync off, the agent runs alone exactly as before.
+The agent is a sapphire-framework app: `sapphire-agent workspace sync enable`
+syncs its workspace — sessions, memory, logs, definitions — with the
+workspace's other devices, each of which joins with `sapphire-agent workspace
+join <ticket>` and a ticket from `device invite`. Every device can run its own
+agent around its copy. With sync off, the agent runs alone exactly as before.
 
 Work that must happen once is placed on one host:
 
