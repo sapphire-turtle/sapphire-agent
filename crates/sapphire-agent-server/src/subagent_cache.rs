@@ -369,8 +369,12 @@ mod tests {
         // Backdate it past the cutoff — a fresh write must survive a
         // prune (it could be a `put` racing this exact scan).
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        let old_time = filetime::FileTime::from_system_time(old);
-        filetime::set_file_mtime(&tmp_path, old_time).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp_path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
 
         assert_eq!(c.prune_before(Timestamp::now()), 1);
         assert!(!tmp_path.exists());

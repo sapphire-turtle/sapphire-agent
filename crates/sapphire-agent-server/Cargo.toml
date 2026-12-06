@@ -44,7 +44,7 @@ reqwest = { workspace = true, features = ["blocking"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
 # Matrix client + E2EE
-matrix-sdk = { version = "0.19", default-features = false, features = [
+matrix-sdk = { version = "0.20", default-features = false, features = [
     "e2e-encryption",
     "rustls-aws-lc-rs",
     "sqlite",
@@ -236,7 +236,6 @@ libc = "0.2"
 # `start_paused` for tests that wait out a timeout without the wall clock.
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
-filetime = "0.2"
 tokio-tungstenite = "0.30.0"
 
 # `ServiceExt::oneshot` to drive an axum `Router` directly in tests,

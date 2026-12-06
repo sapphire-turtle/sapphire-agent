@@ -245,7 +245,9 @@ fn outbound_requests(message: &OutgoingMessage) -> Result<Vec<SendMessage>> {
         .into_iter()
         .enumerate()
         .map(|(index, chunk)| {
-            let mut request = SendMessage::new(chat, chunk).message_thread_id_option(thread);
+            let mut request = SendMessage::new(chunk)
+                .chat_id(chat)
+                .message_thread_id_option(thread);
             if index == 0
                 && let Some(reply) = reply
             {
