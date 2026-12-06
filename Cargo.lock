@@ -401,7 +401,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.60.2",
+ "windows-sys 0.59.0",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -518,9 +518,9 @@ dependencies = [
 
 [[package]]
 name = "async-executor"
-version = "1.14.0"
+version = "1.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c96bf972d85afc50bf5ab8fe2d54d1586b4e0b46c97c50a0c9e71e2f7bcd812a"
+checksum = "f426a31126c735126297bc5ea7a521263c9faff4f63ca415267ee625651c4f37"
 dependencies = [
  "async-task",
  "concurrent-queue",
@@ -1646,7 +1646,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-time",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2614,9 +2614,9 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "clipboard-win"
-version = "5.4.1"
+version = "5.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bde03770d3df201d4fb868f2c9c59e66a3e4e2bd06692a0fe701e7103c7e84d4"
+checksum = "9b76efc7832e7f5d7c01ab24ca5cd8041a47dd58e2f6054bfb53a815a2b4bf6f"
 dependencies = [
  "error-code",
 ]
@@ -2831,9 +2831,9 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "corundum-framework-fs"
-version = "0.13.0"
+version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa3bc08297a17056ecfe943bf5dd0a504956dd6a1e826d576266673c14853684"
+checksum = "cead73a741a8e54b7141c327005e7f8ceef1399aeaad82ca1167a553a3fb81fc"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -2854,9 +2854,9 @@ dependencies = [
 
 [[package]]
 name = "corundum-framework-fs-api"
-version = "0.13.0"
+version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2216e447c8c23ba260df94aef35046a649333b57c46f8502f086072c5982c415"
+checksum = "92a80506cb5b56d9b492620d2a0993d7bc7aceaec0f6e6ba8402650040d59749"
 dependencies = [
  "serde",
  "serde_json",
@@ -2888,9 +2888,9 @@ dependencies = [
 
 [[package]]
 name = "corundum-framework-journal"
-version = "0.13.0"
+version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d90e77680d91f770ba0784ba385b951da2aa1838d93f6a7c44326425145f832"
+checksum = "b7606de346242915803c69ac41470a89ea2ec14cc5d8b5ce8d5c5bad6ee45e8e"
 dependencies = [
  "grain-id",
  "serde",
@@ -2901,9 +2901,9 @@ dependencies = [
 
 [[package]]
 name = "corundum-framework-keys"
-version = "0.13.1"
+version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "456d86381bc41956c179ad59366a71f3de4f34aea9907f6687ad98467bc0aed6"
+checksum = "aeb763a555859b608dbd4b010912b951ff561157bbb69a6378fe74211f539189"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -2920,9 +2920,9 @@ dependencies = [
 
 [[package]]
 name = "corundum-framework-platform"
-version = "0.13.1"
+version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1856f828bb17967c805ad5f92d29f54ae3da383be726e67e60416092da5fbc79"
+checksum = "ef22cec36f6f74f512a9cc4a889e998e9258adfbb15c6c6e9ff39c18f33068dc"
 dependencies = [
  "dirs 7.0.0",
  "jni",
@@ -2939,9 +2939,9 @@ dependencies = [
 
 [[package]]
 name = "corundum-framework-service"
-version = "0.13.0"
+version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e88b4623ff1a4ae31cc55b04708bcd7d76f8f8179fbfbc4b8b625b05dff47ae7"
+checksum = "a274e9d98ee29225d0802c661ec10ecfafa7dfcab7e812e6498c6c2ba686c4a1"
 dependencies = [
  "clap",
  "corundum-framework-platform",
@@ -2952,9 +2952,9 @@ dependencies = [
 
 [[package]]
 name = "corundum-framework-update"
-version = "0.13.0"
+version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29ba39b47a4696e75236550a2349cff9d2768517d68d79b4ef5d21ab7b495bef"
+checksum = "8ef74c3dd0455373849935b8ceacead11e5d42f91778e93fa18f47ac65b75dee"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -3474,7 +3474,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3792,7 +3792,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3932,9 +3932,9 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "filetime"
-version = "0.2.30"
+version = "0.2.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+checksum = "5c287a33c7f0a620c38e641e7f60827713987b3c0f26e8ddc9462cc69cf75759"
 dependencies = [
  "cfg-if",
  "libc",
@@ -5250,7 +5250,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20fd6de4ccfcc187e38bc21cfa543cb5a302cb86a8b114eb7f0bf0dc9f8ac00f"
 dependencies = [
  "io-lifetimes 3.0.1",
- "windows-sys 0.60.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6509,7 +6509,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6991,7 +6991,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7471,7 +7471,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -7580,7 +7580,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.60.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8450,7 +8450,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8533,7 +8533,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8756,9 +8756,9 @@ dependencies = [
 
 [[package]]
 name = "sapphire-framework-backend"
-version = "0.29.1"
+version = "0.29.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "742318c5caa2135cbc3383f0d41b927134f9604e0dfe7a661993ac8cfdd5dc6d"
+checksum = "5a88767c67b1b18bfd734774f1c6de80cbc51df1ad61f0934851c1f8a1379473"
 dependencies = [
  "async-trait",
  "grain-id",
@@ -8789,9 +8789,9 @@ dependencies = [
 
 [[package]]
 name = "sapphire-framework-bridge-client"
-version = "0.29.1"
+version = "0.29.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc4f14bd56a78bd5e5dc41706c54e5abc484b7f5fd831701639a9a967834bf5b"
+checksum = "e56e8b7f2f3a2ad7cb9d9b30a36792d2f908025eb517efc827fc1d7748261cf9"
 dependencies = [
  "sapphire-framework-bridge-api",
  "sapphire-framework-ipc",
@@ -8838,9 +8838,9 @@ dependencies = [
 
 [[package]]
 name = "sapphire-framework-ipc"
-version = "0.29.1"
+version = "0.29.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "660c52e36485f819d05570fb8da7932405d177c62c44a20e452817c26699c17a"
+checksum = "4b41d8b64f4a0b26ef04609c22cf8335688e9c652c43281fd84508b6c2a00323"
 dependencies = [
  "corundum-framework-platform",
  "libc",
@@ -8855,9 +8855,9 @@ dependencies = [
 
 [[package]]
 name = "sapphire-framework-keys"
-version = "0.29.1"
+version = "0.29.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8590dccdf9015058a6cb49bc47aa044dfe3607de353d31e05404a0a78814975"
+checksum = "d568c60ac88d661fd596be889e9ebcc174ab3ed6a7b60e64e152079b6c0b74ce"
 dependencies = [
  "async-trait",
  "axum",
@@ -8899,9 +8899,9 @@ dependencies = [
 
 [[package]]
 name = "sapphire-framework-server"
-version = "0.29.1"
+version = "0.29.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4365e5ea7dc94adc244c16df3a810a033e8968564568cb308362070f8d94728"
+checksum = "bcab33bca2b02cb0fbc132b2bd410ee4aa95285348e40fd1da40b31ee7dd9db7"
 dependencies = [
  "async-trait",
  "clap",
@@ -9003,18 +9003,18 @@ dependencies = [
 
 [[package]]
 name = "sapphire-framework-update"
-version = "0.29.1"
+version = "0.29.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f9e2a393fd1f44a9803606291e75eedb9670d38adf9e4eb743f26924815e638"
+checksum = "a499ecb0f0cb0a445230a55586e0708463729fe23e254ca194dcb88865d64518"
 dependencies = [
  "corundum-framework-update",
 ]
 
 [[package]]
 name = "sapphire-framework-workspace"
-version = "0.29.1"
+version = "0.29.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca77a7e9002eb002d40f37344582b219ca0dcc04a0dbff439bfd3cf69f6d247b"
+checksum = "13c038caa999063f42878e6aa66b0f3bd34f111cfc14f25c4d818b5afe582975"
 dependencies = [
  "clap",
  "corundum-framework-platform",
@@ -10306,7 +10306,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -11813,7 +11813,7 @@ dependencies = [
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "once_cell",
- "ordered-float 5.3.0",
+ "ordered-float 3.9.2",
  "parking_lot",
  "portable-atomic",
  "portable-atomic-util",
@@ -11923,7 +11923,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

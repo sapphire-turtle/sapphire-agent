@@ -39,7 +39,7 @@ tokio = { workspace = true, features = [
 # HTTP client (Anthropic API + tool HTTP calls)
 reqwest = { workspace = true, features = ["blocking"] }
 # Only to install the process-wide crypto provider (see `main`): matrix-sdk
-# 0.19 brings rustls's aws-lc-rs backend beside the ring one everything else
+# (0.19 on) brings rustls's aws-lc-rs backend beside the ring one everything else
 # uses, and with two compiled in rustls has no default of its own.
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
