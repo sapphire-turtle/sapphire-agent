@@ -11,6 +11,7 @@ This workspace ships six crates and uses **conventional-commit scopes** to route
 | `(desktop)` | `desktop/` (bevy GUI client, which runs the CLI too) |
 | `(gui)` | `crates/sapphire-agent-gui/` (the bevy + egui GUI shared by the desktop and a future mobile app) |
 | `(rpc)` | `crates/sapphire-agent-core/` (local IPC chat protocol + client, shared by `chat` and the desktop) |
+| `(firmware)` | `firmware/` (ESP32-S3 recorder firmware, nested workspace, not released) |
 | `(core)` | retired with `crates/sapphire-agent-client/` (#278); still skipped by `cliff.toml` |
 | unscoped, or `(agent)` / `(messages)` / `(voice)` / `(serve)` / `(channel)` / `(matrix)` / `(discord)` / `(sessions)` / `(chat)` / `(timer)` / `(heartbeat)` / `(memory)` / `(image-cache)` / `(api)` / `(tools)` / `(search)` / `(fts)` / `(mcp)` / `(features)` / `(workspace)` / `(deps)` | the agent: `crates/sapphire-agent-server/`, `crates/sapphire-agent-cli/` and `headless/`; `(cli)` / `(call)` / `(headless)` too |
 | `(release)`, `(release-plz)`, `(fmt)`, `(ci)`, `(test)` | infrastructure — workspace-wide, no semver impact intended |
@@ -29,6 +30,7 @@ The repo root is a **virtual workspace manifest** (`[workspace]` only, no `[pack
 | `crates/sapphire-agent-server/` | `sapphire-agent-server` | lib — the app server and the agent (`serve`, plus `init`, `verify`, `acp`) |
 | `crates/sapphire-agent-core/` | `sapphire-agent-core` | lib |
 | `crates/sapphire-agent-gui/` | `sapphire-agent-gui` | lib (`publish = false`) |
+| `firmware/` | — | nested workspace (ESP32-S3 recorder firmware; `recorder-core` is host-testable) |
 
 **One app, one binary** (#278): the server and its CLI are the single `sapphire-agent` binary, the way `sapphire-ledger` and the other sapphire-framework apps are. `serve` runs the server (a bare invocation prints the help); the client commands (`chat`, `acp`, and the framework's `status`, `workspace`, …) talk to the server already running on the host over the app server's IPC endpoint — never over HTTP, and they start none. The agent's own IPC methods are versioned by `APP_API` in `crates/sapphire-agent-server/src/serve/acp_tunnel.rs`; bump it when adding or changing one.
 
@@ -36,7 +38,7 @@ The repo root is a **virtual workspace manifest** (`[workspace]` only, no `[pack
 
 `crates/sapphire-agent-server/` carries the agent's `templates/` and `config.example.toml` (it embeds the templates via `include_str!` and its tests read `config.example.toml` via `CARGO_MANIFEST_DIR`); `headless/` carries the agent's `CHANGELOG.md`. `default-members = ["headless"]` keeps a bare `cargo build` at the root scoped to the agent and away from bevy; run the tests with `--workspace` (or `-p sapphire-agent-server`).
 
-Note the crates.io packages for the libraries retain their pre-rename names until republished: the core lib as `sapphire-agent-rpc` (see the crates.io publish-plan in the tracking issue). The headless edition publishes as `sapphire-agent-headless` from 0.12.0 (up to 0.11.2 as `sapphire-agent`); `sapphire-agent-cli` and `sapphire-agent-server`, binaries up to 0.8.0, resume as its libraries at 0.12.0. A future ESP32-S3 client firmware would live in a separate nested workspace (its own `Cargo.lock` / `rust-toolchain.toml` / `.cargo/config.toml`), added to `[workspace] exclude`, not as a member.
+Note the crates.io packages for the libraries retain their pre-rename names until republished: the core lib as `sapphire-agent-rpc` (see the crates.io publish-plan in the tracking issue). The headless edition publishes as `sapphire-agent-headless` from 0.12.0 (up to 0.11.2 as `sapphire-agent`); `sapphire-agent-cli` and `sapphire-agent-server`, binaries up to 0.8.0, resume as its libraries at 0.12.0. The ESP32-S3 recorder firmware lives in `firmware/`, a nested workspace with its own `Cargo.lock`, listed in the root `[workspace] exclude` rather than as a member; its host-testable `recorder-core` builds with the repo's pinned toolchain (`cargo test -p recorder-core` from `firmware/`), while the esp toolchain and target config (`rust-toolchain.toml` / `.cargo/config.toml`) live in `firmware/app/`, added by the app task.
 
 ### Two ONNX Runtimes cannot share a binary — keep `ort` out of the default build
 
@@ -61,7 +63,7 @@ So `cargo build --workspace` links and tests on Linux, macOS and Windows; CI's `
 `cliff.toml` skips commits whose scope is in this list:
 
 ```
-desktop | rpc | core | gui | release | release-plz | fmt | ci | test | deps
+desktop | rpc | core | gui | release | release-plz | fmt | ci | test | deps | firmware
 ```
 
 - **Sibling crate scope, new addition**: extend the alternation in `cliff.toml` → `[[git.commit_parsers]] message = '^[a-z]+\\((…)\\):'` at the same time as the first commit using it. Otherwise the first such commit will pollute the agent changelog.

@@ -157,6 +157,9 @@ pub struct ServeState {
     /// aborting startup — a resumed subagent falls back to one-shot
     /// rather than the process failing to start.
     pub(crate) subagent_cache: Option<Arc<SubagentCache>>,
+    /// The ACP turn that may hold for background tasks, per session id:
+    /// the newest prompt's, on whichever connection.
+    pub(crate) acp_holds: acp::Holds,
     /// Background tasks started by sessions and their undelivered results.
     pub(crate) background: Arc<crate::background::BackgroundTasks>,
     /// Background shell commands still running, for peeking at their
@@ -235,6 +238,7 @@ impl ServeState {
             acp_session_store,
             acp_sessions: tokio::sync::Mutex::new(HashSet::new()),
             subagent_cache,
+            acp_holds: Default::default(),
             background,
             shell_runs: Arc::new(crate::tools::background_shell::ShellRuns::new()),
             acp_terminals: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -2139,6 +2143,20 @@ pub(crate) trait TurnHost: Send + Sync {
         let _ = text;
     }
 
+    /// Whether the main turn stays open while its session has background
+    /// subagents or commands running, resuming the model as each one ends.
+    ///
+    /// The token releases the hold: once cancelled, the turn ends at its
+    /// next reply, or at once if it is already waiting. The tasks carry on
+    /// either way, and report into a later turn.
+    ///
+    /// `None` by default: a turn ends with the model's reply, and
+    /// completions wait for the next one. ACP holds, because it has no way
+    /// to start a turn of its own once the prompt has been answered.
+    fn hold_for_background(&self) -> Option<tokio_util::sync::CancellationToken> {
+        None
+    }
+
     /// The host a background task keeps after the request that started
     /// it has ended.
     ///
@@ -2766,6 +2784,12 @@ impl TurnLoop<'_> {
             .tool_rounds
             .limit(progress.round_budget());
         let mut round = 0usize;
+        // Only a session's own loop holds: completions are delivered into
+        // its history, and a nested loop has neither.
+        let hold = self
+            .persistence
+            .filter(|_| self.subagent_depth == 0)
+            .zip(progress.hold_for_background());
         let (final_text, stop) = loop {
             if round_limit.is_some_and(|max| round >= max) {
                 warn!("Reached max tool rounds ({round})");
@@ -2845,14 +2869,26 @@ impl TurnLoop<'_> {
                 }
                 Ok(resp) if !resp.has_tool_calls() => {
                     let text = resp.text.unwrap_or_default();
-                    let msg = ChatMessage::assistant(&text);
-                    history.push(msg.clone());
-                    if let Some(p) = self.persistence {
-                        p.append_message(&msg);
+                    // A holding turn may call the provider again after this
+                    // reply, and providers reject a blank message that is
+                    // not the last one.
+                    let blank = text.is_empty() || (hold.is_some() && text.trim().is_empty());
+                    if hold.is_none() || !blank {
+                        let msg = ChatMessage::assistant(&text);
+                        history.push(msg.clone());
+                        if let Some(p) = self.persistence {
+                            p.append_message(&msg);
+                        }
                     }
-                    if !text.is_empty() {
+                    if !blank {
                         progress.message_chunk(&text).await;
                         accumulated_text.push(text);
+                    }
+                    if let Some((p, release)) = &hold
+                        && let Some(msg) = held_completions(state, p, release).await
+                    {
+                        history.push(msg);
+                        continue;
                     }
                     break (Some(accumulated_text.join("\n\n")), TurnStop::Replied);
                 }
@@ -2952,7 +2988,7 @@ impl TurnLoop<'_> {
                     // memory tool writes under `memory/<namespace>/...`.
                     let tools = Arc::clone(&self.state.tools);
                     let session_tools = session_tools.clone();
-                    let ns = self.state.config.resolve_namespace_chain(&namespace);
+                    let ns = self.state.config.resolve_namespace_access(&namespace);
                     let timer_origin = self.timer_origin.clone();
                     let session_profile = self.session_profile.clone();
                     // Read once per turn, same as `timer_origin`: `None` on
@@ -3168,6 +3204,42 @@ fn place_completions(
     true
 }
 
+/// Hold a turn that has replied until a background task of its session
+/// ends, and return the saved message carrying the result. `None` when the
+/// turn should end: nothing is left to wait for, `release` fired, or the
+/// result could not be saved (it goes back to the inbox, and waiting again
+/// would only find it there).
+///
+/// Nothing is drained before an await, so dropping this loses nothing.
+async fn held_completions(
+    state: &ServeState,
+    persistence: &TurnPersistence,
+    release: &tokio_util::sync::CancellationToken,
+) -> Option<ChatMessage> {
+    let session_id = &persistence.session_id;
+    loop {
+        let more = tokio::select! {
+            biased;
+            () = release.cancelled() => false,
+            more = state.background.wait_for_completion(session_id) => more,
+        };
+        if !more {
+            return None;
+        }
+        let mut msg = ChatMessage::tool_results_with_images(Vec::new(), Vec::new());
+        // Another turn on this session may have taken them first.
+        if !deliver_into(state, session_id, &mut msg) {
+            continue;
+        }
+        if !persistence.append_message_paired(&msg) {
+            state.background.rollback_delivery(session_id);
+            return None;
+        }
+        state.background.commit_delivery(session_id);
+        return Some(msg);
+    }
+}
+
 /// Append completions to a tool-results message (between rounds).
 fn deliver_into(state: &ServeState, session_id: &str, msg: &mut ChatMessage) -> bool {
     place_completions(state, session_id, msg, Placement::Back)
@@ -3320,7 +3392,7 @@ pub(crate) async fn run_llm_turn(
         .config
         .namespace_for_session_profile(&session_profile)
         .to_string();
-    let namespace_chain = state.config.resolve_namespace_chain(&namespace);
+    let namespace_chain = state.config.resolve_namespace_access(&namespace);
 
     // 2b. Ensure JSONL file exists. If this session was deferred at initialize
     //     time, commit it now using the reserved public_id.
@@ -3465,12 +3537,16 @@ pub(crate) async fn run_llm_turn(
     let permission = crate::tools::policy::ResolvedPermission::resolve(&state.config, origin);
     let entries = state.tools.entries().await;
     tool_specs.retain(|spec| {
-        entries
-            .iter()
-            .find(|(name, _)| name == &spec.name)
-            .is_some_and(|(_, entry)| {
-                crate::tools::policy::allow(&permission, entry) != crate::tools::policy::Allow::Deny
-            })
+        crate::tools::turn_offers(
+            &state.config,
+            &permission,
+            &session_profile,
+            entries
+                .iter()
+                .find(|(name, _)| name == &spec.name)
+                .map(|(_, entry)| entry),
+            &spec.name,
+        )
     });
     crate::tools::avatar_tools::specialize_specs(
         &mut tool_specs,
@@ -4454,6 +4530,7 @@ rooms    = []
             acp_session_store,
             acp_sessions: Default::default(),
             subagent_cache,
+            acp_holds: Default::default(),
             background: crate::background::BackgroundTasks::in_memory(4),
             shell_runs: Default::default(),
             acp_terminals: Default::default(),
@@ -5643,6 +5720,208 @@ type = "mock"
         assert!(
             state.background.has_inbox(&sid),
             "the completion stays for the session's own loop"
+        );
+    }
+
+    /// A host whose turn holds, and which records the prose it was sent.
+    struct HoldingHost {
+        release: tokio_util::sync::CancellationToken,
+        chunks: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl HoldingHost {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                release: tokio_util::sync::CancellationToken::new(),
+                chunks: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        /// Wait until `n` pieces of prose have arrived.
+        async fn wait_for_chunks(&self, n: usize) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while self.chunks.lock().unwrap().len() < n {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the turn never got that far");
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TurnHost for HoldingHost {
+        async fn tool_start(&self, _id: &str, _name: &str, _input: &Value) {}
+        async fn tool_end(&self, _id: &str, _name: &str) {}
+        async fn turn_error(&self, _message: &str) {}
+        async fn message_chunk(&self, text: &str) {
+            self.chunks.lock().unwrap().push(text.to_string());
+        }
+        fn hold_for_background(&self) -> Option<tokio_util::sync::CancellationToken> {
+            Some(self.release.clone())
+        }
+    }
+
+    fn spawn_turn(
+        state: &Arc<ServeState>,
+        sid: &str,
+        host: Arc<dyn TurnHost>,
+    ) -> tokio::task::JoinHandle<LlmTurnOutcome> {
+        tokio::spawn(run_llm_turn(
+            Arc::clone(state),
+            sid.to_string(),
+            ChatMessage::user("go"),
+            host,
+            None,
+        ))
+    }
+
+    async fn finished(turn: tokio::task::JoinHandle<LlmTurnOutcome>) -> LlmTurnOutcome {
+        tokio::time::timeout(std::time::Duration::from_secs(5), turn)
+            .await
+            .expect("the turn never ended")
+            .unwrap()
+    }
+
+    /// Long enough for a turn that does not hold to have ended.
+    async fn assert_held(turn: &tokio::task::JoinHandle<LlmTurnOutcome>) {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!turn.is_finished(), "the turn ended with a task running");
+    }
+
+    #[tokio::test]
+    async fn a_holding_turn_resumes_when_a_task_finishes() {
+        let state = ServeState::for_test_scripted(
+            true,
+            vec![final_round("started"), final_round("all done")],
+        );
+        let sid = "hold-resume";
+        let id = finished_task_pending(&state, sid, "scout");
+        let host = HoldingHost::new();
+        let turn = spawn_turn(&state, sid, host.clone());
+        host.wait_for_chunks(1).await;
+        assert_held(&turn).await;
+
+        complete_task(&state, sid, &id, "found it");
+        let outcome = finished(turn).await;
+
+        assert_eq!(outcome.text.as_deref(), Some("started\n\nall done"));
+        let msgs = persisted(&state, sid).await;
+        let roles: Vec<_> = msgs.iter().map(|m| m.role.clone()).collect();
+        use crate::provider::Role;
+        assert_eq!(
+            roles,
+            [Role::User, Role::Assistant, Role::User, Role::Assistant]
+        );
+        let texts = texts_of(&msgs[2]);
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].contains("found it"), "{texts:?}");
+        assert!(!state.background.has_pending_or_inbox(sid));
+    }
+
+    #[tokio::test]
+    async fn a_holding_turn_waits_for_every_task() {
+        let state = ServeState::for_test_scripted(
+            true,
+            vec![final_round("one"), final_round("two"), final_round("three")],
+        );
+        let sid = "hold-all";
+        let a = finished_task_pending(&state, sid, "a");
+        let b = finished_task_pending(&state, sid, "b");
+        let host = HoldingHost::new();
+        let turn = spawn_turn(&state, sid, host.clone());
+        host.wait_for_chunks(1).await;
+        complete_task(&state, sid, &a, "from a");
+        host.wait_for_chunks(2).await;
+        assert_held(&turn).await;
+        complete_task(&state, sid, &b, "from b");
+        finished(turn).await;
+        assert_eq!(*host.chunks.lock().unwrap(), ["one", "two", "three"]);
+    }
+
+    #[tokio::test]
+    async fn a_released_hold_ends_the_turn_and_keeps_the_task() {
+        let state = ServeState::for_test_scripted(true, vec![final_round("started")]);
+        let sid = "hold-release";
+        finished_task_pending(&state, sid, "scout");
+        let host = HoldingHost::new();
+        let turn = spawn_turn(&state, sid, host.clone());
+        host.wait_for_chunks(1).await;
+        assert_held(&turn).await;
+        host.release.cancel();
+        let outcome = finished(turn).await;
+        assert_eq!(outcome.text.as_deref(), Some("started"));
+        assert!(matches!(outcome.stop, TurnStop::Replied));
+        assert_eq!(state.background.pending(sid).len(), 1);
+    }
+
+    /// The token stays cancelled, so a turn released while its model was
+    /// still talking does not start to hold afterwards. The undelivered
+    /// completion is the newer turn's to pick up.
+    #[tokio::test]
+    async fn an_already_released_turn_does_not_hold() {
+        let state =
+            ServeState::for_test_scripted(true, vec![tool_round("call-1"), final_round("done")]);
+        let sid = "hold-released";
+        let host = HoldingHost::new();
+        host.release.cancel();
+        finished_task_pending(&state, sid, "scout");
+        let outcome = finished(spawn_turn(&state, sid, host)).await;
+        assert_eq!(outcome.text.as_deref(), Some("done"));
+        assert_eq!(state.background.pending(sid).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_does_not_hold_returns_at_once() {
+        let state = ServeState::for_test_scripted(true, vec![final_round("started")]);
+        let sid = "no-hold";
+        finished_task_pending(&state, sid, "scout");
+        let outcome = finished(spawn_turn(&state, sid, Arc::new(NullProgress))).await;
+        assert_eq!(outcome.text.as_deref(), Some("started"));
+        assert_eq!(state.background.pending(sid).len(), 1);
+    }
+
+    /// Waiting again would be woken at once by the same undeliverable
+    /// completion, forever.
+    #[tokio::test]
+    async fn a_held_completion_that_cannot_be_saved_ends_the_turn() {
+        let state = ServeState::for_test_scripted(true, vec![final_round("started")]);
+        let sid = "acp-hold-unsaved";
+        state.acp_sessions.lock().await.insert(sid.to_string());
+        let id = finished_task_pending(&state, sid, "scout");
+        let host = HoldingHost::new();
+        let turn = spawn_turn(&state, sid, host.clone());
+        host.wait_for_chunks(1).await;
+        assert_held(&turn).await;
+        complete_task(&state, sid, &id, "found it");
+        let outcome = finished(turn).await;
+        assert_eq!(outcome.text.as_deref(), Some("started"));
+        assert!(state.background.has_inbox(sid));
+    }
+
+    /// A model that says nothing after dispatching must not have a blank
+    /// assistant message sent back on the resume: providers reject those.
+    #[tokio::test]
+    async fn a_silent_reply_is_not_sent_back_when_the_hold_resumes() {
+        let (state, log) = ServeState::for_test_scripted_with_log(
+            true,
+            vec![final_round(" \n"), final_round("all done")],
+        );
+        let sid = "hold-silent";
+        let id = finished_task_pending(&state, sid, "scout");
+        let host = HoldingHost::new();
+        let turn = spawn_turn(&state, sid, host);
+        assert_held(&turn).await;
+        complete_task(&state, sid, &id, "found it");
+        let outcome = finished(turn).await;
+        assert_eq!(outcome.text.as_deref(), Some("all done"));
+        let calls = log.messages();
+        assert!(
+            calls[1]
+                .iter()
+                .all(|m| texts_of(m).iter().all(|t| !t.trim().is_empty())),
+            "a blank message was sent: {:?}",
+            calls[1]
         );
     }
 
