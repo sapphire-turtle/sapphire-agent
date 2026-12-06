@@ -129,7 +129,7 @@ pub fn routes(state: Arc<AmbientState>) -> Router {
         .with_state(state)
 }
 
-/// Resolve the bearer to a device name, or the error response to return.
+/// Resolve the bearer to a device, or the error response to return.
 ///
 /// Every refusal `DeviceAuth::resolve` can give (unknown token, retired
 /// key, key from before profiles that no room profile lists) collapses to
@@ -144,13 +144,16 @@ pub fn routes(state: Arc<AmbientState>) -> Router {
 /// 404 rather than 401 so that case stays indistinguishable from the
 /// unmounted one — a device probing for the feature must never be told its
 /// key is wrong.
-async fn authenticate(state: &AmbientState, headers: &HeaderMap) -> Result<String, StatusCode> {
+async fn authenticate(
+    state: &AmbientState,
+    headers: &HeaderMap,
+) -> Result<crate::device_auth::Resolved, StatusCode> {
     if !state.config.enabled {
         return Err(StatusCode::NOT_FOUND);
     }
     let token = crate::serve::extract_bearer(headers).ok_or(StatusCode::UNAUTHORIZED)?;
     match state.devices.resolve(&token).await {
-        Ok(r) => Ok(r.device.name),
+        Ok(r) => Ok(r),
         Err(crate::device_auth::AuthError::Forbidden) => Err(StatusCode::FORBIDDEN),
         Err(crate::device_auth::AuthError::Refused) => {
             debug!("ambient: rejected bearer (unknown, retired, or bound to no room profile)");
@@ -166,7 +169,7 @@ async fn handle_ingest(
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
     let device = match authenticate(&state, &headers).await {
-        Ok(d) => d,
+        Ok(r) => r.device.name,
         Err(status) => return status.into_response(),
     };
 
@@ -250,11 +253,13 @@ async fn handle_hello(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let device = match authenticate(&state, &headers).await {
-        Ok(d) => d,
+        Ok(r) => r,
         Err(status) => return status.into_response(),
     };
     Json(json!({
-        "device": device,
+        "device": device.device.name,
+        // The key id: what `voice/pipeline_run` expects as `params.device_id`.
+        "device_id": device.device.id.to_string(),
         "sample_rate": PIPELINE_SAMPLE_RATE,
         "accepts": ["audio/L16", "audio/wav"],
         // Reserved as GET /audio/events for S4; not implemented.
@@ -344,7 +349,14 @@ mod tests {
     }
 
     fn harness_with(depth: usize, enabled: bool) -> (Router, mpsc::Receiver<Segment>) {
-        let device_auth = device_auth_fixture();
+        harness_with_auth(device_auth_fixture(), depth, enabled)
+    }
+
+    fn harness_with_auth(
+        device_auth: Arc<crate::device_auth::DeviceAuth>,
+        depth: usize,
+        enabled: bool,
+    ) -> (Router, mpsc::Receiver<Segment>) {
         let (tx, rx) = mpsc::channel(depth);
         let cfg = AmbientConfig {
             enabled,
@@ -745,5 +757,30 @@ mod tests {
         assert_eq!(v["sample_rate"], 16000);
         assert_eq!(v["accepts"][0], "audio/L16");
         assert_eq!(v["downlink"], false, "reserved for S4, not implemented");
+        let id = v["device_id"].as_str().expect("device_id is a string");
+        assert!(!id.is_empty());
+        assert_ne!(id, "pendant", "device_id is the key id, not its name");
+    }
+
+    #[tokio::test]
+    async fn hello_device_id_is_what_rpc_authenticates_as() {
+        let auth = device_auth_fixture();
+        let resolved = auth.resolve("sa-dev-good").await.unwrap();
+        let (app, _rx) = harness_with_auth(auth, 16, true);
+        let res = app
+            .oneshot(
+                Request::post("/audio/hello")
+                    .header("authorization", "Bearer sa-dev-good")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["device_id"], resolved.device.id.to_string());
     }
 }
