@@ -10,6 +10,60 @@ Changes up to `0.8.0`, when this crate was a binary of its own, are recorded in
 
 ## [Unreleased]
 
+## [0.15.0](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-server-v0.14.0...sapphire-agent-server-v0.15.0) - 2026-12-06
+
+### Added
+
+- *(workspace)* Per-session-profile prompt files merged over the root ones
+- *(agent)* Load session-profile prompt files in chat and RPC turns
+- *(memory)* Memory tools reach namespaces in the include chain
+- *(memory)* Describe the include chain's namespaces in the prompt
+- *(memory)* Read-only namespace import
+- *(config)* Remote agents, with admin refused and other risks warned
+- *(tools)* Per-profile outbound tool switch and a2a_send visibility
+- *(a2a)* A2a_send tool for talking to configured remote agents
+- *(agent)* Wait on a session's background tasks
+- *(serve)* Hold a turn until its background tasks finish
+- *(acp)* Do not end a prompt while background tasks run
+- [**breaking**] *(workspace)* Sync and embed without the Sapphire Bridge
+- *(ambient)* Report the key id from /audio/hello so devices can talk
+
+### Changed
+
+- *(tools)* One turn_offers check for both turn paths' spec filters
+
+### Documentation
+
+- Liaison between agent instances over A2A
+- Fix liaison room key and qualify the residual-risk claim
+- Say a liaison's imports are visible to the remote agent
+- *(memory)* Say read-only namespaces cannot be written; reattach a doc comment
+- *(tools)* Point never-ending commands at shell_start over ACP
+
+### Fixed
+
+- *(tools)* Workspace_search and workspace_sync need the fs group
+- *(workspace)* Confine profile prompt paths and fail closed on unknown merge
+- *(memory)* Refuse a non-string namespace argument instead of using the own one
+- *(workspace)* Warn once per unknown merge value; slash paths in verify
+- *(workspace)* Note that the example reviewer's file tools need [tools.fs]
+- *(a2a)* Label remote text echoed in a2a_send errors as untrusted
+- *(tools)* Hide ambient tools from session profiles with remote agents
+- *(memory)* Leave read-only namespaces untouched on memory_read
+- *(a2a)* Harden a2a_send against a hostile peer
+- *(a2a)* Cap the response body a remote agent may send
+- *(cli)* Verify lists remote agents before the keys that warn about them
+- *(acp)* One holder per session, a break between held replies, no blank ones
+
+### Testing
+
+- *(memory)* Background subagents scope the whole include chain
+- *(memory)* Cover the import upgrade-and-rewalk path
+- *(config)* Workspace layer cannot give an admin profile remote agents
+- *(config)* Fold the liaison test helpers into one
+
+
+
 ## [0.14.0](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-server-v0.13.1...sapphire-agent-server-v0.14.0) - 2026-11-20
 
 ### Added
