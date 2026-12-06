@@ -1,0 +1,10 @@
+# Copy to cfg.toml (gitignored) and fill in. Read at build time by build.rs.
+wifi_ssid = "my-hotspot"
+wifi_psk = "secret"
+# Base URL of the agent's HTTP listener ([serve] in its config).
+server_url = "http://192.168.1.10:8080"
+# Bearer token from `sapphire-agent api-key add <name> --profile <profile>`.
+token = "sk-..."
+device_label = "recorder"
+# STT language hint for Talk; empty to let the server decide.
+language = ""

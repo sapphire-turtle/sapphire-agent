@@ -1,0 +1,28 @@
+[package]
+name = "recorder-app"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "recorder-app"
+# No test harness on the device; keeps rust-analyzer quiet too.
+harness = false
+
+[dependencies]
+recorder-core = { path = "../core" }
+esp-idf-svc = "0.54"
+log = "0.4"
+anyhow = "1"
+
+[build-dependencies]
+embuild = "0.33.7"
+toml = "0.9"
+
+# Espressif's codec driver (ES7210 in, AW88298 out on CoreS3), built by
+# esp-idf-sys through the component manager; bindings land in
+# `esp_idf_svc::sys::codec`.
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = { name = "espressif/esp_codec_dev", version = "^1.6" }
+bindings_header = "components/bindings.h"
+bindings_module = "codec"

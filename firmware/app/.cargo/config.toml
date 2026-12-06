@@ -1,0 +1,25 @@
+[build]
+target = "xtensa-esp32s3-espidf"
+
+[target.xtensa-esp32s3-espidf]
+linker = "ldproxy"
+# The partition table is applied at flash time (esp-idf-sys ignores a custom
+# one in sdkconfig.defaults); espflash.toml names it.
+runner = "espflash flash --monitor"
+rustflags = ["--cfg", "espidf_time64"]
+
+[unstable]
+build-std = ["std", "panic_abort"]
+
+[env]
+MCU = "esp32s3"
+# The release esp-idf-svc 0.54 builds against (esp-idf-template's default).
+ESP_IDF_VERSION = "v5.5.5"
+# One ESP-IDF install in ~/.espressif shared by every checkout, which also keeps
+# its paths short (Windows' 260-character limit bites deep CMake trees).
+ESP_IDF_TOOLS_INSTALL_DIR = "global"
+# This directory, not `firmware/`, is the esp-idf-sys workspace: the root crate,
+# sdkconfig.defaults and the component lock live here. Needed as well when
+# CARGO_TARGET_DIR moves `target/` elsewhere.
+CARGO_WORKSPACE_DIR = { value = "", relative = true }
+ESP_IDF_SYS_ROOT_CRATE = "recorder-app"

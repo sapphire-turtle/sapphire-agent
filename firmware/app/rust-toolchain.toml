@@ -1,0 +1,5 @@
+# The Xtensa ESP32-S3 needs Espressif's toolchain (`espup install`). Only this
+# directory uses it: `recorder-core` is built and tested from `firmware/` with
+# the repository's pinned stable toolchain.
+[toolchain]
+channel = "esp"

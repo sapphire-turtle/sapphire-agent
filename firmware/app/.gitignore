@@ -1,0 +1,5 @@
+# Per-device secrets.
+cfg.toml
+# esp-idf-sys build state.
+/.embuild
+sdkconfig
