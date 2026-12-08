@@ -735,6 +735,11 @@ impl Agent {
         // and the check runs before compaction, so nothing could ever trim
         // it back.
         let mut round = 0usize;
+        // The text this turn last sent, trimmed. A model can copy its own
+        // earlier reply into every later round — beside a new tool call
+        // each time — and every copy would reach the room; a round whose
+        // text matches the one just sent sends nothing instead.
+        let mut last_sent: Option<String> = None;
         // Matrix and Discord have no way to cancel a turn in flight, so
         // they are judged `unattended` — the same budget every route
         // without an interrupt gets. See `[tools.tool_rounds]`.
@@ -847,7 +852,7 @@ impl Agent {
                         .push(msg.clone());
                     let _ = self.persist(&session_id, &msg);
                     typing_keepalive.stop().await;
-                    if !text.is_empty() {
+                    if !text.is_empty() && !repeats_last_sent(&last_sent, &text) {
                         // Turn's last send: nothing follows, so don't
                         // restart typing.
                         self.send_turn_message(&incoming, &text, false).await;
@@ -857,10 +862,13 @@ impl Agent {
                 Ok(resp) => {
                     round += 1;
                     let tool_calls = resp.tool_calls.clone();
-                    if let Some(t) = resp.text.as_ref().filter(|s| !s.is_empty()) {
+                    if let Some(t) = resp.text.as_ref().filter(|s| !s.is_empty())
+                        && !repeats_last_sent(&last_sent, t)
+                    {
                         // Another round is still ahead: restart typing
                         // so it doesn't lapse while that round runs.
                         self.send_turn_message(&incoming, t, true).await;
+                        last_sent = Some(t.trim().to_string());
                     }
                     let msg =
                         ChatMessage::assistant_with_tools(resp.text.clone(), tool_calls.clone());
@@ -1085,6 +1093,12 @@ fn build_user_message(text: &str, attachments: &[Attachment]) -> ChatMessage {
         .iter()
         .map(|a| (a.media_type.clone(), STANDARD.encode(&a.data)));
     ChatMessage::user_with_images(text, images)
+}
+
+/// Whether `text` is, whitespace at either end aside, the text the turn
+/// last sent — see `last_sent` in `handle_message_with_origin`.
+fn repeats_last_sent(last_sent: &Option<String>, text: &str) -> bool {
+    last_sent.as_deref() == Some(text.trim())
 }
 
 #[cfg(test)]
@@ -2897,6 +2911,59 @@ profile = "chat"
             .map(|m| m.content.clone())
             .collect();
         assert_eq!(bodies, vec!["最後".to_string()], "後続は届く");
+    }
+
+    /// A model can copy its own earlier reply into every later round of a
+    /// turn — on 2026-12-08 one repeated a full answer beside each of ~20
+    /// tool calls, and each copy went to the room. A round whose text is
+    /// the same as the one just sent sends nothing; the final answer is
+    /// held to the same rule.
+    #[tokio::test]
+    async fn a_round_repeating_the_last_sent_text_is_not_sent_again() {
+        let tool_round = |id: &str, text: &str| crate::provider::ChatResponse {
+            prompt_usage: None,
+            text: Some(text.to_string()),
+            tool_calls: vec![crate::provider::ToolCall {
+                id: id.to_string(),
+                name: "echo".to_string(),
+                input: serde_json::json!({ "text": "ping" }),
+            }],
+            stop_reason: None,
+        };
+        let (agent, sent, _typing) = agent_with_scripted_provider(vec![
+            tool_round("call-1", "回答です"),
+            // Same text, trailing whitespace aside: still a repeat.
+            tool_round("call-2", "回答です\n"),
+            tool_round("call-3", "調べます"),
+            tool_round("call-4", "回答です"),
+            crate::provider::ChatResponse {
+                prompt_usage: None,
+                text: Some("回答です".to_string()),
+                tool_calls: Vec::new(),
+                stop_reason: None,
+            },
+        ]);
+
+        agent
+            .handle_message(incoming("どうしたらいい？"))
+            .await
+            .unwrap();
+
+        let bodies: Vec<String> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|m| m.content.clone())
+            .collect();
+        assert_eq!(
+            bodies,
+            vec![
+                "回答です".to_string(),
+                "調べます".to_string(),
+                "回答です".to_string(),
+            ],
+            "直前に送った文と同じものだけを省く"
+        );
     }
 
     /// FIX 2: typing restarts after a mid-turn send (more of the turn is
