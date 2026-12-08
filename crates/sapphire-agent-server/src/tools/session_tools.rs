@@ -107,6 +107,11 @@ pub fn scope_reset_request<F: std::future::Future>(
 ///
 /// The reset waits for the turn to end. Done mid-turn, the rest of the turn
 /// would carry on writing to the session it had just closed.
+///
+/// Every chat room needs a way out of a loop, so this stays ungrouped and
+/// out of the outbound and private-read lists: no permission or session
+/// profile can take it from a room (`session_reset_is_offered_in_every_chat_room`).
+/// A stopgap until a reset command that does not go through the model.
 pub struct SessionResetTool {
     spec: ToolSpec,
 }
