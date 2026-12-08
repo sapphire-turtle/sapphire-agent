@@ -3011,10 +3011,12 @@ profile = "chat"
         let mut second = incoming("second");
         second.id = "m2".to_string();
 
-        tokio::join!(
+        let (first, second) = tokio::join!(
             Arc::clone(&agent).handle_message(incoming("first")),
             Arc::clone(&agent).handle_message(second),
         );
+        first.unwrap();
+        second.unwrap();
 
         let calls = log.messages();
         let mentions = |messages: &[ChatMessage], needle: &str| {
