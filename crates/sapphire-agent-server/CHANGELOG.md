@@ -10,6 +10,24 @@ Changes up to `0.8.0`, when this crate was a binary of its own, are recorded in
 
 ## [Unreleased]
 
+## [0.15.2](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-server-v0.15.1...sapphire-agent-server-v0.15.2) - 2026-12-08
+
+### Added
+
+- *(tools)* Session_reset starts a chat room's conversation over
+
+### Fixed
+
+- *(agent)* Keep the newest context and the turn's request through compaction
+- *(agent)* Run one turn at a time per conversation
+
+### Testing
+
+- *(agent)* Use both turns' results in the one-turn-per-room test
+- *(tools)* Pin session_reset as offered in every chat room
+
+
+
 ## [0.15.1](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-server-v0.15.0...sapphire-agent-server-v0.15.1) - 2026-12-08
 
 ### Fixed
