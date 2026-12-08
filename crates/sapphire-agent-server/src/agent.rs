@@ -112,6 +112,11 @@ pub struct Agent {
     /// Prevents re-firing within the same day for policies that don't rotate
     /// the session file (Compact, None).
     boundary_handled: Mutex<HashMap<ConversationKey, Date>>,
+    /// One lock per conversation, held for the whole of a turn, so a
+    /// message that arrives mid-turn waits for the turn to end instead of
+    /// running beside it on the same history. Tokio's mutex is fair, so
+    /// waiting messages run in the order they arrived.
+    turn_locks: Mutex<HashMap<ConversationKey, Arc<Mutex<()>>>>,
     /// The consult room, set once at startup when one is configured. A
     /// message in that room is an answer, never chat.
     consult: std::sync::OnceLock<Arc<crate::consult::Consult>>,
@@ -181,6 +186,7 @@ impl Agent {
             snapshots: Mutex::new(HashMap::new()),
             prefetch_cache: Mutex::new(HashMap::new()),
             boundary_handled: Mutex::new(HashMap::new()),
+            turn_locks: Mutex::new(HashMap::new()),
             consult: std::sync::OnceLock::new(),
         }
     }
@@ -621,6 +627,10 @@ impl Agent {
         info!("Message from {}: {}", incoming.sender, incoming.content);
 
         let key: ConversationKey = (incoming.room_id.clone(), incoming.thread_id.clone());
+
+        // Held to the end of the turn: see `turn_locks`.
+        let turn_lock = Arc::clone(self.turn_locks.lock().await.entry(key.clone()).or_default());
+        let _turn = turn_lock.lock().await;
 
         // Check for day boundary → dispatch configured session policy
         self.maybe_handle_day_boundary(&key, &profile_name).await;
@@ -2963,6 +2973,65 @@ profile = "chat"
                 "回答です".to_string(),
             ],
             "直前に送った文と同じものだけを省く"
+        );
+    }
+
+    /// A message that arrives while a turn is running in the same room
+    /// waits for that turn to end. Both used to run at once on the one
+    /// shared history: on 2026-12-08 two turns interleaved their tool
+    /// rounds, compacted the same history twice, and answered twice.
+    #[tokio::test]
+    async fn a_second_message_in_the_room_waits_for_the_turn_in_progress() {
+        use crate::provider::{ChatMessage, ContentPart};
+
+        let reply = |text: &str| crate::provider::ChatResponse {
+            prompt_usage: None,
+            text: Some(text.to_string()),
+            tool_calls: Vec::new(),
+            stop_reason: None,
+        };
+        let ((agent, _sent, _typing), log) = build_test_agent_with_tools(
+            vec![
+                crate::provider::ChatResponse {
+                    prompt_usage: None,
+                    text: None,
+                    tool_calls: vec![crate::provider::ToolCall {
+                        id: "call-1".to_string(),
+                        name: "echo".to_string(),
+                        input: serde_json::json!({ "text": "ping" }),
+                    }],
+                    stop_reason: None,
+                },
+                reply("first done"),
+                reply("second done"),
+            ],
+            false,
+            None,
+        );
+        let mut second = incoming("second");
+        second.id = "m2".to_string();
+
+        tokio::join!(
+            Arc::clone(&agent).handle_message(incoming("first")),
+            Arc::clone(&agent).handle_message(second),
+        );
+
+        let calls = log.messages();
+        let mentions = |messages: &[ChatMessage], needle: &str| {
+            messages.iter().any(|m| {
+                m.parts
+                    .iter()
+                    .any(|p| matches!(p, ContentPart::Text(t) if t.contains(needle)))
+            })
+        };
+        assert_eq!(calls.len(), 3);
+        assert!(
+            !mentions(&calls[1], "second"),
+            "the first turn's second round does not see the other message"
+        );
+        assert!(
+            mentions(&calls[2], "first done"),
+            "the second turn starts after the first one answered"
         );
     }
 
