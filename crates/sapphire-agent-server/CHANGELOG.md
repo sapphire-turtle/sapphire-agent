@@ -10,6 +10,15 @@ Changes up to `0.8.0`, when this crate was a binary of its own, are recorded in
 
 ## [Unreleased]
 
+## [0.15.1](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-server-v0.15.0...sapphire-agent-server-v0.15.1) - 2026-12-08
+
+### Fixed
+
+- *(channel)* Keep the typing indicator up while the agent holds the turn
+- *(channel)* Don't resend a round's text when it repeats the last one sent
+
+
+
 ## [0.15.0](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-server-v0.14.0...sapphire-agent-server-v0.15.0) - 2026-12-06
 
 ### Added
