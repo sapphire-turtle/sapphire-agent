@@ -336,13 +336,14 @@ pub async fn default_tool_set(
     use attachment_tools::ImageReadTool;
     use builtin_tools::*;
     use client_tools::*;
-    use session_tools::CurrentTimeTool;
+    use session_tools::{CurrentTimeTool, SessionResetTool};
     use workspace_tools::*;
 
     let workspace_root = state.workspace.root.clone();
 
     let mut tools: Vec<Box<dyn Tool>> = vec![
         Box::new(CurrentTimeTool::new(day_boundary_hour)),
+        Box::new(SessionResetTool::new()),
         Box::new(MemoryAddTool::new(Arc::clone(&state))),
         Box::new(MemoryReadTool::new(Arc::clone(&state))),
         Box::new(MemoryAppendTool::new(Arc::clone(&state))),
@@ -533,6 +534,7 @@ mod tests {
     /// among those the default set and `lib.rs` register.
     const LOCAL_UNGROUPED_TOOLS: &[&str] = &[
         "current_time",
+        "session_reset",
         "memory_add",
         "memory_read",
         "memory_append",
@@ -590,6 +592,37 @@ mod tests {
             assert!(profile_offers(&cfg, "missing", t), "{t}");
         }
         assert!(profile_offers(&cfg, "liaison", "memory_read"));
+    }
+
+    /// `session_reset` is how a room gets out of a loop its own history
+    /// keeps feeding, so every chat room has it, however its profiles are
+    /// set: an empty permission profile, outbound tools off, remote agents,
+    /// or no profile at all. It stays ungrouped and is not an outbound or
+    /// private-read tool, which is what keeps it there. A stopgap until a
+    /// reset command that skips the model.
+    #[test]
+    fn session_reset_is_offered_in_every_chat_room() {
+        let cfg = Config::parse_for_test(
+            "[remote_agent.peer]\nendpoint = \"https://peer.example/a2a\"\ntoken_env = \"PEER_TOKEN\"\n\
+             [permission_profile.nothing]\ntools = []\n\
+             [session_profile.locked]\nprofile = \"default\"\npermission = \"nothing\"\n\
+             outbound_tools = false\n\
+             [session_profile.liaison]\nprofile = \"default\"\nremote_agents = [\"peer\"]\n",
+        );
+        let reset = session_tools::SessionResetTool::new();
+        let entry = policy::ToolEntry::from_spec(reset.spec(), &cfg);
+        for profile in ["default", "locked", "liaison", "missing"] {
+            let permission = policy::ResolvedPermission::resolve(
+                &cfg,
+                policy::Origin::Channel {
+                    session_profile: profile.to_string(),
+                },
+            );
+            assert!(
+                turn_offers(&cfg, &permission, profile, Some(&entry), "session_reset"),
+                "session_reset is offered to `{profile}`"
+            );
+        }
     }
 
     #[tokio::test]
@@ -897,6 +930,7 @@ mod tests {
             ("memory_read", ToolKind::Read),
             ("memory_remove", ToolKind::Delete),
             ("memory_update", ToolKind::Edit),
+            ("session_reset", ToolKind::Edit),
             ("shell", ToolKind::Execute),
             ("shell_kill", ToolKind::Execute),
             ("shell_output", ToolKind::Read),

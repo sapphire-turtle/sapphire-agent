@@ -83,6 +83,94 @@ impl Tool for CurrentTimeTool {
 }
 
 // ---------------------------------------------------------------------------
+// session_reset
+// ---------------------------------------------------------------------------
+
+tokio::task_local! {
+    static RESET_REQUEST_TL: Arc<std::sync::atomic::AtomicBool>;
+}
+
+/// Run `fut` with `flag` as the turn's reset request: `session_reset`
+/// raises it, and the chat turn reads it once it has answered. Scoped by
+/// the channel turn's tool loop, the only path that can act on it.
+pub fn scope_reset_request<F: std::future::Future>(
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    fut: F,
+) -> impl std::future::Future<Output = F::Output> {
+    RESET_REQUEST_TL.scope(flag, fut)
+}
+
+/// Starts a chat room's conversation over, for when its history is doing
+/// harm — a loop's repeated replies left in it prime the next turn into the
+/// same loop, and a restart does not help because history is reloaded from
+/// disk.
+///
+/// The reset waits for the turn to end. Done mid-turn, the rest of the turn
+/// would carry on writing to the session it had just closed.
+///
+/// Every chat room needs a way out of a loop, so this stays ungrouped and
+/// out of the outbound and private-read lists: no permission or session
+/// profile can take it from a room (`session_reset_is_offered_in_every_chat_room`).
+/// A stopgap until a reset command that does not go through the model.
+pub struct SessionResetTool {
+    spec: ToolSpec,
+}
+
+impl SessionResetTool {
+    pub fn new() -> Self {
+        Self {
+            spec: ToolSpec {
+                kind: ToolKind::Edit,
+                group: None,
+                name: "session_reset".into(),
+                description: "Start this chat room's conversation over in a fresh session. \
+                    Call it when the user asks you to reset or clear the session. \
+                    The reset takes effect once you have replied: finish the turn with a short \
+                    reply confirming it, and the next message begins a new session with none \
+                    of the current history. The old session is closed, not deleted \
+                    (`session_list` / `session_read` still reach it), and memory is untouched. \
+                    Only works in a chat-room conversation (Matrix, Discord, Telegram)."
+                    .into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+        }
+    }
+}
+
+impl Default for SessionResetTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl Tool for SessionResetTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    async fn execute(&self, _input: &serde_json::Value) -> Result<String> {
+        RESET_REQUEST_TL
+            .try_with(|flag| flag.store(true, std::sync::atomic::Ordering::SeqCst))
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "session_reset only works in a chat-room conversation \
+                     (Matrix, Discord, Telegram); this one cannot be reset from here"
+                )
+            })?;
+        Ok(
+            "The session will be reset once you reply. Confirm it briefly; \
+            the next message starts a new session."
+                .into(),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Shared session sources
 // ---------------------------------------------------------------------------
 
