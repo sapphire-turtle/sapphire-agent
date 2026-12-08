@@ -418,15 +418,7 @@ impl Agent {
         match policy {
             SessionPolicy::Reset => {
                 info!("Day boundary crossed for {key:?}; resetting session");
-
-                if let Err(e) = self.session_store.close_session(&session_id) {
-                    warn!("Failed to close session {session_id}: {e}");
-                }
-
-                self.history.lock().await.remove(key);
-                self.active_sessions.lock().await.remove(key);
-                self.snapshots.lock().await.remove(key);
-                self.prefetch_cache.lock().await.remove(key);
+                self.reset_conversation(key, &session_id).await;
                 // Reset rotates the session file, so no need to mark handled;
                 // the new session will have today's created_at.
             }
@@ -440,6 +432,21 @@ impl Agent {
             }
             SessionPolicy::None => unreachable!(),
         }
+    }
+
+    /// Close `session_id` and forget everything held for `key`, so the
+    /// conversation's next message opens a new session with no history.
+    /// The day-boundary `Reset` policy and the `session_reset` tool both
+    /// end up here.
+    async fn reset_conversation(&self, key: &ConversationKey, session_id: &str) {
+        if let Err(e) = self.session_store.close_session(session_id) {
+            warn!("Failed to close session {session_id}: {e}");
+        }
+
+        self.history.lock().await.remove(key);
+        self.active_sessions.lock().await.remove(key);
+        self.snapshots.lock().await.remove(key);
+        self.prefetch_cache.lock().await.remove(key);
     }
 
     /// Force-summarize the current in-memory history for `key` and replace
@@ -745,6 +752,8 @@ impl Agent {
         // and the check runs before compaction, so nothing could ever trim
         // it back.
         let mut round = 0usize;
+        // Raised by `session_reset`; acted on once the turn has answered.
+        let reset_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // The text this turn last sent, trimmed. A model can copy its own
         // earlier reply into every later round — beside a new tool call
         // each time — and every copy would reach the room; a round whose
@@ -974,7 +983,10 @@ impl Agent {
                         let origin = crate::timer::TimerOrigin::Chat {
                             room_id: room_id_for_timer.clone(),
                         };
+                        let reset_requested = Arc::clone(&reset_requested);
                         handles.push(tokio::spawn(
+                            crate::tools::session_tools::scope_reset_request(
+                                reset_requested,
                             crate::tools::attachment_tools::scope_attachment_owner(
                                 owner,
                                 crate::tools::workspace_tools::scope_memory_namespace(
@@ -1000,6 +1012,7 @@ impl Agent {
                                         ),
                                     ),
                                 ),
+                            ),
                             ),
                         ));
                     }
@@ -1057,6 +1070,15 @@ impl Agent {
 
         typing_keepalive.stop().await;
         let _ = self.channels.stop_typing(&incoming.room_id).await;
+
+        // The turn has answered, so nothing more will be written to this
+        // session: the reset `session_reset` asked for can happen now. The
+        // prefetch below would only prime a cache the reset just cleared.
+        if reset_requested.load(std::sync::atomic::Ordering::SeqCst) {
+            info!("Resetting session {session_id} for {key:?} at the model's request");
+            self.reset_conversation(&key, &session_id).await;
+            return Ok(());
+        }
 
         // Spawn background prefetch for next turn. This turn's prose was
         // already sent round by round via `send_turn_message` above, so
@@ -3034,6 +3056,97 @@ profile = "chat"
         assert!(
             mentions(&calls[2], "first done"),
             "the second turn starts after the first one answered"
+        );
+    }
+
+    /// `session_reset` starts the room over once the turn that called it
+    /// has answered: the next message is the first of a new session, with
+    /// none of the old history behind it. Asked for after a loop left
+    /// twenty copies of one reply in a room's history, where they primed
+    /// the next turn into the same loop across a restart.
+    #[tokio::test]
+    async fn session_reset_starts_the_room_over_after_the_turn() {
+        use crate::provider::{ChatMessage, ContentPart};
+
+        let reply = |text: &str| crate::provider::ChatResponse {
+            prompt_usage: None,
+            text: Some(text.to_string()),
+            tool_calls: Vec::new(),
+            stop_reason: None,
+        };
+        let config = crate::config::Config::parse_for_test(
+            r#"
+[anthropic]
+api_key = "test"
+"#,
+        );
+        let tools = Arc::new(crate::tools::ToolSet::new(
+            vec![Box::new(
+                crate::tools::session_tools::SessionResetTool::new(),
+            )],
+            Vec::new(),
+            &crate::config::Config::for_test(),
+        ));
+        let ((agent, sent, _typing), log) = build_test_agent_with_tools(
+            vec![
+                reply("an old answer"),
+                crate::provider::ChatResponse {
+                    prompt_usage: None,
+                    text: None,
+                    tool_calls: vec![crate::provider::ToolCall {
+                        id: "call-1".to_string(),
+                        name: "session_reset".to_string(),
+                        input: serde_json::json!({}),
+                    }],
+                    stop_reason: None,
+                },
+                reply("reset done"),
+                reply("hello again"),
+            ],
+            false,
+            Some((config, tools)),
+        );
+
+        Arc::clone(&agent)
+            .handle_message(incoming("old topic"))
+            .await
+            .unwrap();
+        Arc::clone(&agent)
+            .handle_message(incoming("please reset"))
+            .await
+            .unwrap();
+        Arc::clone(&agent)
+            .handle_message(incoming("new topic"))
+            .await
+            .unwrap();
+
+        let calls = log.messages();
+        let mentions = |messages: &[ChatMessage], needle: &str| {
+            messages.iter().any(|m| {
+                m.parts
+                    .iter()
+                    .any(|p| matches!(p, ContentPart::Text(t) if t.contains(needle)))
+            })
+        };
+        assert_eq!(calls.len(), 4);
+        assert!(
+            mentions(&calls[2], "old topic"),
+            "the turn that asked for the reset still has its history"
+        );
+        assert!(mentions(&calls[3], "new topic"));
+        assert!(
+            !mentions(&calls[3], "old topic") && !mentions(&calls[3], "please reset"),
+            "the next turn starts with none of the old session"
+        );
+        let bodies: Vec<String> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|m| m.content.clone())
+            .collect();
+        assert!(
+            bodies.contains(&"reset done".to_string()),
+            "the turn that reset still answers"
         );
     }
 

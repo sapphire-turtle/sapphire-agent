@@ -336,13 +336,14 @@ pub async fn default_tool_set(
     use attachment_tools::ImageReadTool;
     use builtin_tools::*;
     use client_tools::*;
-    use session_tools::CurrentTimeTool;
+    use session_tools::{CurrentTimeTool, SessionResetTool};
     use workspace_tools::*;
 
     let workspace_root = state.workspace.root.clone();
 
     let mut tools: Vec<Box<dyn Tool>> = vec![
         Box::new(CurrentTimeTool::new(day_boundary_hour)),
+        Box::new(SessionResetTool::new()),
         Box::new(MemoryAddTool::new(Arc::clone(&state))),
         Box::new(MemoryReadTool::new(Arc::clone(&state))),
         Box::new(MemoryAppendTool::new(Arc::clone(&state))),
@@ -533,6 +534,7 @@ mod tests {
     /// among those the default set and `lib.rs` register.
     const LOCAL_UNGROUPED_TOOLS: &[&str] = &[
         "current_time",
+        "session_reset",
         "memory_add",
         "memory_read",
         "memory_append",
@@ -897,6 +899,7 @@ mod tests {
             ("memory_read", ToolKind::Read),
             ("memory_remove", ToolKind::Delete),
             ("memory_update", ToolKind::Edit),
+            ("session_reset", ToolKind::Edit),
             ("shell", ToolKind::Execute),
             ("shell_kill", ToolKind::Execute),
             ("shell_output", ToolKind::Read),
