@@ -13,6 +13,10 @@ use matrix_sdk::{
     media::{MediaFormat, MediaRequestParameters},
     ruma::{
         OwnedEventId, OwnedRoomId, OwnedUserId,
+        api::client::typing::create_typing_event::{
+            self,
+            v3::{Typing, TypingInfo},
+        },
         events::relation::{InReplyTo, Reply, Thread},
         events::room::MediaSource,
         events::room::message::{
@@ -362,20 +366,27 @@ impl Channel for MatrixChannel {
         }
     }
 
+    /// Sent directly rather than through `Room::typing_notice`, which
+    /// asks for a fixed four-second timeout and skips a resend within
+    /// three seconds of the last: a keepalive would have to land in that
+    /// one-second window every time. Asking for `MATRIX_TYPING_TIMEOUT`
+    /// leaves the keepalive (`typing_refresh`) plenty of slack.
     async fn start_typing(&self, room_id: &str) -> Result<()> {
         let room = self.get_room(room_id).await?;
-        room.typing_notice(true)
+        send_typing(&room, Typing::Yes(TypingInfo::new(MATRIX_TYPING_TIMEOUT)))
             .await
-            .context("Failed to send typing notice")?;
-        Ok(())
+            .context("Failed to send typing notice")
     }
 
     async fn stop_typing(&self, room_id: &str) -> Result<()> {
         let room = self.get_room(room_id).await?;
-        room.typing_notice(false)
+        send_typing(&room, Typing::No)
             .await
-            .context("Failed to stop typing notice")?;
-        Ok(())
+            .context("Failed to stop typing notice")
+    }
+
+    fn typing_refresh(&self) -> Option<std::time::Duration> {
+        Some(MATRIX_TYPING_REFRESH)
     }
 
     async fn room_info(&self, room_id: &str) -> Option<RoomInfo> {
@@ -388,6 +399,26 @@ impl Channel for MatrixChannel {
             kind: "matrix".to_string(),
         })
     }
+}
+
+/// The timeout a typing notice asks the homeserver for. A turn that
+/// dies without `stop_typing` (a crash) leaves the indicator up for at
+/// most this long.
+const MATRIX_TYPING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How often a turn renews its typing notice; well inside
+/// `MATRIX_TYPING_TIMEOUT`, so one slow or failed request doesn't let it
+/// lapse.
+const MATRIX_TYPING_REFRESH: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn send_typing(room: &matrix_sdk::Room, typing: Typing) -> matrix_sdk::Result<()> {
+    let request = create_typing_event::v3::Request::new(
+        room.own_user_id().to_owned(),
+        room.room_id().to_owned(),
+        typing,
+    );
+    room.client().send(request).await?;
+    Ok(())
 }
 
 /// The event ID a message replies to, if it is a reply. A thread message

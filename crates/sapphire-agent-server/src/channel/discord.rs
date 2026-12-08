@@ -259,6 +259,11 @@ impl Channel for DiscordChannel {
 
     // stop_typing is a no-op: Discord typing expires automatically.
 
+    /// `broadcast_typing` lasts about ten seconds.
+    fn typing_refresh(&self) -> Option<std::time::Duration> {
+        Some(std::time::Duration::from_secs(8))
+    }
+
     async fn room_info(&self, room_id: &str) -> Option<RoomInfo> {
         use serenity::all::{Channel as SerenityChannel, ChannelType};
         let channel_id: u64 = room_id.parse().ok()?;

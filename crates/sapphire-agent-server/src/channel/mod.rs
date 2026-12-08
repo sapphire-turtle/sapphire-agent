@@ -360,6 +360,16 @@ pub trait Channel: Send + Sync {
         Ok(())
     }
 
+    /// How often a turn re-sends `start_typing` to keep the indicator up
+    /// while the agent holds the turn. Every platform's indicator expires
+    /// on its own (Matrix after the timeout we send, Discord after about
+    /// ten seconds, Telegram after five), so a single `start_typing` at
+    /// the start of a turn lapses long before a tool-heavy turn ends.
+    /// `None`, the default, sends no keepalive.
+    fn typing_refresh(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Display metadata for `room_id`, when the channel can look it up
     /// cheaply (Matrix room state, Discord channel cache). Default: `None`.
     async fn room_info(&self, _room_id: &str) -> Option<RoomInfo> {
@@ -474,6 +484,14 @@ impl Channels {
     pub async fn room_info(&self, room_id: &str) -> Option<RoomInfo> {
         let ch = self.channel_for_room_or_first(room_id).await?;
         ch.room_info(room_id).await
+    }
+
+    /// The keepalive interval of the channel serving `room_id`; see
+    /// [`Channel::typing_refresh`].
+    pub async fn typing_refresh(&self, room_id: &str) -> Option<std::time::Duration> {
+        self.channel_for_room_or_first(room_id)
+            .await?
+            .typing_refresh()
     }
 
     pub async fn stop_typing(&self, room_id: &str) -> Result<()> {
