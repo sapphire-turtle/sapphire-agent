@@ -195,6 +195,11 @@ impl Channel for TelegramChannel {
 
     // stop_typing is a no-op: Telegram typing expires automatically.
 
+    /// A chat action shows for five seconds, or until a message lands.
+    fn typing_refresh(&self) -> Option<std::time::Duration> {
+        Some(std::time::Duration::from_secs(4))
+    }
+
     async fn room_info(&self, room_id: &str) -> Option<RoomInfo> {
         let block = self.rooms.iter().find(|r| r.room_id == room_id);
         let description = block.and_then(|block| block.description.clone());

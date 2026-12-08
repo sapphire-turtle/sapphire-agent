@@ -30,6 +30,55 @@ impl Agent {
 // System prompt snapshot (frozen per ConversationKey, refreshed daily)
 // ---------------------------------------------------------------------------
 
+/// Re-sends a room's typing indicator every
+/// [`Channel::typing_refresh`](crate::channel::Channel::typing_refresh)
+/// while a turn runs, so it stays up until the agent hands the turn back
+/// rather than lapsing a few seconds after the user's message.
+///
+/// `stop` waits for a renewal already in flight, so none can land after
+/// the caller's own `stop_typing` or final send. Dropping it without
+/// `stop` (an early return, a panic) still ends the loop, just without
+/// that wait.
+struct TypingKeepalive {
+    cancel: tokio_util::sync::CancellationToken,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl TypingKeepalive {
+    async fn start(channels: Arc<Channels>, room_id: &str) -> Self {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = channels.typing_refresh(room_id).await.map(|every| {
+            let cancel = cancel.clone();
+            let room_id = room_id.to_string();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(every) => {}
+                    }
+                    if let Err(e) = channels.start_typing(&room_id).await {
+                        debug!("Typing keepalive failed: {e:#}");
+                    }
+                }
+            })
+        });
+        Self { cancel, task }
+    }
+
+    async fn stop(&mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for TypingKeepalive {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 struct SystemSnapshot {
     system_prompt: String,
     date: Date,
@@ -602,6 +651,11 @@ impl Agent {
             let _ = self.persist(&session_id, &msg);
         }
         let _ = self.channels.start_typing(&incoming.room_id).await;
+        // Keeps the indicator up for as long as the agent holds the
+        // turn; stopped before the turn's last send (see
+        // `send_turn_message` on why nothing may restart it after that).
+        let mut typing_keepalive =
+            TypingKeepalive::start(Arc::clone(&self.channels), &incoming.room_id).await;
 
         // Refresh MCP tools if any server signalled a change.
         if let Some(tools) = &self.tools {
@@ -771,6 +825,7 @@ impl Agent {
             match response {
                 Err(e) => {
                     error!("Provider error: {e:#}");
+                    typing_keepalive.stop().await;
                     let _ = self.channels.stop_typing(&incoming.room_id).await;
                     let _ = self
                         .channels
@@ -791,6 +846,7 @@ impl Agent {
                         .or_default()
                         .push(msg.clone());
                     let _ = self.persist(&session_id, &msg);
+                    typing_keepalive.stop().await;
                     if !text.is_empty() {
                         // Turn's last send: nothing follows, so don't
                         // restart typing.
@@ -981,6 +1037,7 @@ impl Agent {
             }
         }
 
+        typing_keepalive.stop().await;
         let _ = self.channels.stop_typing(&incoming.room_id).await;
 
         // Spawn background prefetch for next turn. This turn's prose was
@@ -1369,6 +1426,62 @@ mod tests {
         ) -> anyhow::Result<()> {
             Ok(())
         }
+    }
+
+    /// A channel whose indicator needs renewing every second, counting
+    /// the renewals; for `typing_keepalive_renews_until_stopped`.
+    struct RefreshingChannel {
+        typing: Arc<Mutex<usize>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::channel::Channel for RefreshingChannel {
+        fn name(&self) -> &str {
+            "test"
+        }
+
+        async fn send(
+            &self,
+            _message: &crate::channel::OutgoingMessage,
+        ) -> anyhow::Result<Vec<String>> {
+            Ok(vec![])
+        }
+
+        async fn start_typing(&self, _room_id: &str) -> anyhow::Result<()> {
+            *self.typing.lock().unwrap() += 1;
+            Ok(())
+        }
+
+        fn typing_refresh(&self) -> Option<std::time::Duration> {
+            Some(std::time::Duration::from_secs(1))
+        }
+
+        async fn listen(
+            &self,
+            _tx: tokio::sync::mpsc::Sender<crate::channel::IncomingMessage>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The indicator is renewed for as long as the turn runs, not only
+    /// at its start, and not once after `stop`.
+    #[tokio::test(start_paused = true)]
+    async fn typing_keepalive_renews_until_stopped() {
+        let typing = Arc::new(Mutex::new(0));
+        let channel: Arc<dyn crate::channel::Channel> = Arc::new(RefreshingChannel {
+            typing: Arc::clone(&typing),
+        });
+        let channels = Arc::new(crate::channel::Channels::new(
+            vec![("test".to_string(), channel)],
+            std::collections::HashMap::new(),
+        ));
+        let mut keepalive = super::TypingKeepalive::start(channels, "room").await;
+        tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+        keepalive.stop().await;
+        assert_eq!(*typing.lock().unwrap(), 3);
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        assert_eq!(*typing.lock().unwrap(), 3);
     }
 
     /// What a test gets back from `build_test_agent` and its wrappers: the
