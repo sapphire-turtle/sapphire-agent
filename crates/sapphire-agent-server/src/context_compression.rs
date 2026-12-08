@@ -464,12 +464,23 @@ fn trim_to_budget(system: Option<&str>, messages: &mut [ChatMessage], budget: us
 /// but if the boundary lands between a tool-use assistant message and
 /// its corresponding tool-result user message, we move the boundary
 /// earlier to keep the pair together.
+///
+/// Nor does the split reach past the request that opened the turn in
+/// progress (the last user message that is not tool results). A long
+/// turn's tool rounds outnumber `preserve_recent` quickly, and once its
+/// request was summarized away the model went on working with no record
+/// of what it had been asked. What the turn itself adds beyond the budget
+/// is `trim_to_budget`'s to cut.
 fn find_safe_split_point(messages: &[ChatMessage], preserve_recent: usize) -> usize {
     if messages.len() <= preserve_recent {
         return 0;
     }
 
     let mut split = messages.len() - preserve_recent;
+
+    if let Some(turn_start) = messages.iter().rposition(opens_a_turn) {
+        split = split.min(turn_start);
+    }
 
     // If the message at `split` is a tool-result (user message with ToolResult parts),
     // move split back to include the preceding assistant tool-use message.
@@ -503,6 +514,18 @@ fn find_safe_split_point(messages: &[ChatMessage], preserve_recent: usize) -> us
     }
 
     split
+}
+
+/// A user message that is not a round's tool results: what the person (or
+/// a heartbeat standing in for them) said to start a turn.
+fn opens_a_turn(msg: &ChatMessage) -> bool {
+    msg.role == Role::User
+        && !msg.parts.iter().any(|p| {
+            matches!(
+                p,
+                ContentPart::ToolResult { .. } | ContentPart::ToolResultRef { .. }
+            )
+        })
 }
 
 /// Generate a concise summary of a sequence of messages using the LLM.
@@ -564,12 +587,18 @@ pub async fn generate_summary(
     }
 
     // Cap the transcript to avoid exceeding context on the summary call itself.
-    // The cap is a byte index, so it needs the same `floor_char_boundary` as
-    // the tool-result cutoff above: `truncate` panics inside a character.
+    // What goes is the oldest part: the newest is what the conversation is
+    // about now, and a summary cut off before it hands the model a history
+    // that ends hours before the request it is working on. The cut is a
+    // byte index, so it needs `ceil_char_boundary`: slicing inside a
+    // character panics.
     let max_transcript_chars = 50_000;
     if transcript.len() > max_transcript_chars {
-        transcript.truncate(transcript.floor_char_boundary(max_transcript_chars));
-        transcript.push_str("\n... (transcript truncated for summarization)");
+        let start = transcript.ceil_char_boundary(transcript.len() - max_transcript_chars);
+        transcript = format!(
+            "... (earlier transcript omitted for summarization)\n\n{}",
+            &transcript[start..]
+        );
     }
 
     let prompt = format!(
@@ -734,6 +763,96 @@ mod tests {
 
         let summary = generate_summary(&StubProvider, &messages).await.unwrap();
         assert_eq!(summary, "a summary");
+    }
+
+    /// Records the prompt `generate_summary` sends, so a test can see what
+    /// the summarizer was given rather than only what it returned.
+    struct CapturingProvider(std::sync::Mutex<Option<String>>);
+
+    #[async_trait::async_trait]
+    impl Provider for CapturingProvider {
+        fn name(&self) -> &str {
+            "capturing"
+        }
+
+        async fn chat(
+            &self,
+            _system: Option<&str>,
+            messages: &[ChatMessage],
+            _tools: Option<&[crate::provider::ToolSpec]>,
+        ) -> anyhow::Result<crate::provider::ChatResponse> {
+            let prompt = messages
+                .iter()
+                .flat_map(|m| &m.parts)
+                .filter_map(|p| match p {
+                    ContentPart::Text(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect::<String>();
+            *self.0.lock().unwrap() = Some(prompt);
+            Ok(crate::provider::ChatResponse::text_only(
+                "a summary".to_string(),
+            ))
+        }
+    }
+
+    /// A transcript over the cap loses its oldest part, not its newest.
+    /// Cutting the tail away left a 2026-12-08 summary ending hours before
+    /// the request the turn was working on, and the model carried on with
+    /// no idea what it had been asked.
+    #[tokio::test]
+    async fn an_oversized_transcript_keeps_its_newest_part() {
+        let messages = vec![
+            ChatMessage::user(format!("OLDEST {}", "古".repeat(20_000))),
+            ChatMessage::assistant("filler"),
+            ChatMessage::user(format!("{} NEWEST", "新".repeat(20_000))),
+        ];
+        let provider = CapturingProvider(std::sync::Mutex::new(None));
+
+        generate_summary(&provider, &messages).await.unwrap();
+
+        let prompt = provider.0.lock().unwrap().clone().unwrap();
+        assert!(
+            prompt.contains("NEWEST"),
+            "the newest text reaches the summarizer"
+        );
+        assert!(
+            !prompt.contains("OLDEST"),
+            "the oldest text is what gets cut"
+        );
+    }
+
+    /// The turn in progress is never summarized: its request stays
+    /// verbatim however many tool rounds follow it, so a compaction in the
+    /// middle of a long turn cannot take away what the turn is for.
+    #[test]
+    fn the_split_never_reaches_into_the_turn_in_progress() {
+        use serde_json::json;
+
+        let mut messages = vec![
+            ChatMessage::user("an earlier request"),
+            ChatMessage::assistant("an earlier answer"),
+            ChatMessage::user("the request in progress"),
+        ];
+        for i in 0..10 {
+            let id = format!("t{i}");
+            messages.push(ChatMessage::assistant_with_tools(
+                None,
+                vec![crate::provider::ToolCall {
+                    id: id.clone(),
+                    name: "shell".into(),
+                    input: json!({}),
+                }],
+            ));
+            messages.push(ChatMessage::tool_results_with_images(
+                vec![(id, "output".into())],
+                vec![],
+            ));
+        }
+
+        let split = find_safe_split_point(&messages, 4);
+
+        assert_eq!(split, 2, "only the earlier turn is summarized");
     }
 
     /// A stub that answers to a caller-chosen name, so a test can own its
