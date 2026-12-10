@@ -17,7 +17,7 @@
 #![allow(dead_code)] // Tasks 3-7 wire this into the agent.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
@@ -220,6 +220,13 @@ impl BackgroundTasks {
             sessions: Mutex::new(HashMap::new()),
             changed: tokio::sync::Notify::new(),
         })
+    }
+
+    /// Where state is persisted; `None` for the in-memory registry. Host-local
+    /// and keyed by session id, so other host-local per-session records
+    /// (the autonomous loop's run record) live under it.
+    pub(crate) fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
     }
 
     /// `~/.cache/sapphire-agent/background`, beside the subagent cache.
