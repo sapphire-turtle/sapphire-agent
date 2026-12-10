@@ -1065,6 +1065,25 @@ pub struct AdminToolsConfig {
     pub legacy_rooms: Vec<String>,
 }
 
+/// How a `[tools.<sub>]` fragment is read when it is deserialized on its own.
+///
+/// A document's root table *is* the struct being deserialized, so a root key
+/// names one of its fields and nothing above it has to exist. `[subagent]`
+/// parsed into this struct reads the `subagent` field. `[tools.subagent]`
+/// parsed into it does not: `tools` is not a field of `ToolsConfig`, so serde
+/// takes the whole-struct default path and every nested field keeps its
+/// default — no error, the section simply looks absent. The same document
+/// into [`Config`] reads it, because `tools` *is* a field of `Config`.
+///
+/// The rule: **a fragment is read by the struct it was written for, and it is
+/// given the fragment's body, not the table header.** Parse the inner struct
+/// (`SubagentConfig` for `[subagent]`) with the keys underneath it, or parse
+/// the owner with the parent table present. The config tests pin both shapes
+/// (`a_single_level_fragment_is_read_by_the_struct_it_names` and
+/// `a_two_level_fragment_is_read_by_the_owner_and_dropped_by_the_nested`), so
+/// the difference lives in the tree rather than in an issue. This bit #447
+/// while landing #445.
+///
 /// Configuration for built-in tools.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct ToolsConfig {
@@ -2930,6 +2949,67 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #447: how deep a nested `[tools.<sub>]` fragment is read. A document's
+    // root table *is* the struct being deserialized, so a root key names one
+    // of its fields and nothing above it has to exist. `[subagent]` into
+    // `ToolsConfig` works that way. `[tools.subagent]` into it does not: the
+    // root key names a table `ToolsConfig` has no field for, so serde takes
+    // the whole-struct default path and every nested field keeps its default
+    // — no error, the section simply looks absent. The same document into the
+    // full `Config` reads it, because `tools` *is* a field of `Config`. Both
+    // shapes are pinned below so the rule lives in the tree rather than in
+    // the issue.
+    // ---------------------------------------------------------------------
+
+    /// One level down the root key is read. `[subagent]` into `ToolsConfig`
+    /// names the `subagent` field directly: the root table *is* the struct
+    /// being deserialized, so no intermediate table has to exist. A test that
+    /// parses a fragment this way is reading what it wrote.
+    #[test]
+    fn a_single_level_fragment_is_read_by_the_struct_it_names() {
+        let tools: crate::config::ToolsConfig =
+            toml::from_str("[subagent]\nmax_depth = 3\n").unwrap();
+        assert_eq!(tools.subagent.max_depth, 3);
+    }
+
+    /// Two levels down the shape is read by the struct that owns the field
+    /// and dropped by the struct one level below it.
+    ///
+    /// `[tools.subagent]` into `Config` works: `tools` is a field of `Config`,
+    /// so the root key names it and the nested table is found under it.
+    /// The same document into `ToolsConfig` does not — `tools` is not a field
+    /// of `ToolsConfig`, so serde takes the whole-struct default path and
+    /// every nested field keeps its default (`max_depth` 2,
+    /// `turn_timeout_secs` 3600). No error either way; the section simply
+    /// looks absent. That asymmetry is #447: a test written the natural way
+    /// against the parent struct asserts a default and passes for the wrong
+    /// reason.
+    #[test]
+    fn a_two_level_fragment_is_read_by_the_owner_and_dropped_by_the_nested() {
+        // The owner reads it.
+        let whole: crate::config::Config =
+            toml::from_str("[tools]\n[tools.subagent]\nmax_depth = 3\n").unwrap();
+        assert_eq!(whole.tools.subagent.max_depth, 3);
+
+        // The struct one level down does not.
+        let fragment: crate::config::ToolsConfig =
+            toml::from_str("[tools.subagent]\nmax_depth = 3\n").unwrap();
+        assert_eq!(
+            fragment.subagent,
+            crate::config::SubagentConfig::default(),
+            "`tools` is not a field of `ToolsConfig`, so the section reads as absent"
+        );
+        assert_eq!(fragment.subagent.turn_timeout_secs, 3600);
+
+        // The rule to follow when testing a nested section: parse the struct
+        // the fragment was written for, and give it the fragment's *body*,
+        // not the table header — a root key `[subagent]` names a table the
+        // struct has no field for, exactly as `[tools.subagent]` does one
+        // level up.
+        let inner: crate::config::SubagentConfig = toml::from_str("max_depth = 3\n").unwrap();
+        assert_eq!(inner.max_depth, 3);
+    }
 
     /// A room block declares the profile without changing the subscription.
     #[test]
