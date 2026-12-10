@@ -1042,7 +1042,9 @@ pub(crate) async fn register_admin_tools(
 pub(crate) fn test_workspace() -> (tempfile::TempDir, PathBuf, Arc<WorkspaceState>) {
     use sapphire_framework::workspace::{AppContext, Workspace};
     static TEST_CTX: AppContext = AppContext::new("sapphire-agent").allow_external_paths();
-    TEST_CTX.set_cache_dir(std::env::temp_dir().join("sapphire-agent-config-tools-test-cache"));
+    TEST_CTX.set_cache_dir(crate::test_support::test_cache_dir(
+        "sapphire-agent-config-tools-test-cache",
+    ));
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     std::fs::create_dir_all(root.join(".sapphire-agent")).unwrap();
@@ -1281,7 +1283,9 @@ mod tests {
         let spelling = format!("~/{}", expanded_rel.display());
         static CTX: sapphire_framework::workspace::AppContext =
             sapphire_framework::workspace::AppContext::new("sapphire-agent").allow_external_paths();
-        CTX.set_cache_dir(std::env::temp_dir().join("sapphire-agent-config-tilde-test-cache"));
+        CTX.set_cache_dir(crate::test_support::test_cache_dir(
+            "sapphire-agent-config-tilde-test-cache",
+        ));
         let state = Arc::new(
             WorkspaceState::open(
                 sapphire_framework::workspace::Workspace::from_root(&CTX, root).unwrap(),

@@ -510,6 +510,7 @@ pub(crate) fn truncate_output(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::test_cache_dir;
     use sapphire_framework::workspace::{AppContext, Workspace, WorkspaceState};
 
     static TEST_CTX: AppContext = AppContext::new("sapphire-agent").allow_external_paths();
@@ -521,7 +522,7 @@ mod tests {
         // silently ignores later calls, so it is safe to call on every
         // invocation of this helper (matches sapphire-framework's own
         // workspace_state.rs test pattern).
-        TEST_CTX.set_cache_dir(std::env::temp_dir().join("sapphire-agent-tools-test-cache"));
+        TEST_CTX.set_cache_dir(test_cache_dir("sapphire-agent-tools-test-cache"));
         // Leaked on purpose: this is a test binary and the OS reclaims
         // the directory when it exits.
         let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
