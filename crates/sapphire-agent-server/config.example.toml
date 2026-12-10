@@ -141,6 +141,9 @@ profile = "default"
 # [permission_profile.chat]
 # tools = []      # no workspace tools: not even workspace_search / workspace_sync,
 #                 # which are in the `fs` group (a hit names any file's path)
+# [permission_profile.dev]
+# tools = ["fs", "mcp", "skills"]  # `skills`: the skill tools, for sessions that
+#                                  # name `permission = "dev"` (off in `default`)
 # [tools.fs]
 # enabled = false
 # [tools.shell]

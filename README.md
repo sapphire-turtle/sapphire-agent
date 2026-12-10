@@ -1043,8 +1043,11 @@ enabled = true
 A group is registered only when its host-local `[tools.<group>].enabled` switch
 is true and at least one effective permission profile lists it. Each turn may use
 only the groups listed by its resolved permission profile. The built-in `default`
-permission profile lists `fs` and `mcp`, not `admin`; the built-in `admin` preset
-lists every group. An operator-defined section overrides the preset of that name.
+permission profile lists `fs` and `mcp`, not `admin` or `skills`; the built-in
+`admin` preset lists every group. An operator-defined section overrides the preset
+of that name. `skills` is the one group whose `[tools.<group>]` host switch is
+on by default, so listing it in a permission profile is enough unless the host
+turns it off (see [Enabling skills](#enabling-skills)).
 
 Channel rooms bind a session profile in their `[[discord.rooms]]`, `[[matrix.rooms]]`, or
 `[[telegram.rooms]]` declaration; API keys pin one for ACP, RPC and A2A. Tasks may
@@ -1152,14 +1155,14 @@ tools (which take `~/…`), and those need `[tools] host_access`.
 
 **What this exposes.** With no editor, `skill` reads that directory itself,
 not through the host file tools, so `[tools] host_access = false` does not
-turn it off. On a memory namespace with `skills = true`, everyone who can
-reach a conversation in that namespace without an editor — every member of
-a chat room bound to it, and every A2A peer — can list the skills there
-and read each `SKILL.md` in full, along with its path under `~/`. It reads
-nothing else: only `<dir>/*/SKILL.md` and `<dir>/*/skills/*/SKILL.md`, by
-name from that index. Keep nothing in that directory you would not show
-those people, or leave `skills` off for namespaces that public rooms or
-peers use.
+turn it off. Under a permission profile that lists `skills`, everyone who
+can reach such a session without an editor — every member of a chat room
+bound to it, and every A2A peer — can list the skills there and read each
+`SKILL.md` in full, along with its path under `~/`. It reads nothing else:
+only `<dir>/*/SKILL.md` and `<dir>/*/skills/*/SKILL.md`, by name from that
+index. Keep nothing in that directory you would not show those people, or
+leave `skills` out of the permission profiles that public rooms or peers
+use.
 
 `skill_install`/`skill_update`/`skill_uninstall` resolve the directory
 through a second script rather than this read-only one, because they are
@@ -1174,18 +1177,44 @@ one instead of finding it; they are kept in sync now, on purpose.
 
 ### Enabling skills
 
-Off by default, per memory namespace — the same discipline `using-superpowers`
-imposes (check for a relevant skill before answering *at all*) is right for
-development work and wrong for an everyday conversation:
+Off by default, granted per permission profile like any other tool group —
+the same discipline `using-superpowers` imposes (check for a relevant skill
+before answering *at all*) is right for development work and wrong for an
+everyday conversation. Because it follows the session's permission profile
+rather than its memory namespace, an editor session and a chat room can share
+one namespace's memory while only the editor loads skills:
 
 ```toml
-[memory_namespace.dev]
-skills = true   # default false
+[session_profile.zed]
+profile = "default"
+permission = "dev"          # the editor: skills on
+
+[session_profile.room]
+profile = "default"         # same `default` namespace, `default` permission: no skills
+
+[permission_profile.dev]
+tools = ["fs", "mcp", "skills"]
 ```
 
-Over ACP, two gates, both required: this flag, and a client that declared
-terminal support. With no editor, the flag alone (and a skills directory on the
-server). When the tools are missing over ACP, the connection log says which gate is shut
+The built-in `admin` preset lists `skills`; `default` and `chat` do not.
+`[memory_namespace.<n>].skills`, where the switch used to live, now refuses
+startup with a pointer here.
+
+Each host can veto the grant in its own config, whatever a permission profile
+says:
+
+```toml
+[tools.skills]
+enabled = false   # default true
+```
+
+Like every `[tools.<group>]` switch it is host-only: a synced workspace config
+cannot set it, so a permission profile synced from elsewhere cannot expose this
+host's skills directory to its rooms once the host has turned it off.
+
+Over ACP, two gates, both required: the grant (with the host switch on), and a
+client that declared terminal support. With no editor, the grant alone. When the tools are missing
+over ACP, the connection log says which gate is shut
 — every `initialize` records what the client can do:
 
 ```
@@ -1193,10 +1222,10 @@ INFO ACP: connection accepted for session profile 'dev'
 INFO ACP: Zed 0.209.3 initialized: fs.read=true fs.write=true terminal=true
 ```
 
-A client with `terminal=false` will never be offered them however the namespace
-is configured; with `terminal=true` and no tools in sight, the namespace flag is
-the one to check — and misspelling it or putting it under `[session_profile.<name>]`
-now warns at startup (see [Keys nothing reads](#keys-nothing-reads)).
+A client with `terminal=false` will never be offered them however the permission
+profile is configured; with `terminal=true` and no tools in sight, the session's
+permission profile is the one to check — and an old `skills = true` under
+`[session_profile.<name>]` warns at startup (see [Keys nothing reads](#keys-nothing-reads)).
 
 ### The four tools
 

@@ -216,6 +216,8 @@ pub enum ToolGroup {
     Shell,
     Mcp,
     Admin,
+    /// The skill tools. Its `[tools.skills]` host switch is on by default.
+    Skills,
 }
 
 impl ToolGroup {
@@ -226,6 +228,7 @@ impl ToolGroup {
             Self::Shell => "shell",
             Self::Mcp => "mcp",
             Self::Admin => "admin",
+            Self::Skills => "skills",
         }
     }
 }
@@ -249,7 +252,9 @@ impl PermissionProfileConfig {
 /// The built-in permission profiles: the fallback under an operator section
 /// of the same name. The `default` preset is what a session profile names when
 /// it writes no `permission`, and it lists `fs` and `mcp` — never `shell`,
-/// never `admin` (decision 3).
+/// never `admin` (decision 3), and never `skills`: `using-superpowers` asks
+/// the model to check for a skill before answering at all, which is right
+/// for development and wrong for an ordinary conversation.
 const BUILT_IN_PERMISSION_PROFILES: &[(&str, &[ToolGroup])] = &[
     (
         "admin",
@@ -258,6 +263,7 @@ const BUILT_IN_PERMISSION_PROFILES: &[(&str, &[ToolGroup])] = &[
             ToolGroup::Shell,
             ToolGroup::Mcp,
             ToolGroup::Admin,
+            ToolGroup::Skills,
         ],
     ),
     ("default", &[ToolGroup::Fs, ToolGroup::Mcp]),
@@ -739,17 +745,10 @@ pub struct MemoryNamespaceConfig {
     ///   3. plain Anthropic
     #[serde(default)]
     pub background_profile: Option<String>,
-    /// Whether conversations under this namespace are offered the
-    /// skill tools. Off by default: `using-superpowers` asks the model
-    /// to check for a relevant skill before answering at all, which is
-    /// right for development and wrong for an ordinary conversation.
-    ///
-    /// With no editor (chat rooms, A2A peers, autonomous and heartbeat
-    /// turns) `skill` reads the server's own skills directory, whatever
-    /// `[tools] host_access` says: everyone who reaches this namespace
-    /// that way can list it and read each `SKILL.md` there.
+    /// The old skills switch, now `skills` in a permission profile's
+    /// `tools`. Capture-only: the sole reader is `Config::migration_errors`.
     #[serde(default)]
-    pub skills: bool,
+    pub skills: Option<bool>,
     /// What this namespace holds, in the operator's words. Shown to the
     /// model next to the namespace's name in the `# Memory` block so it can
     /// choose where a fact belongs.
@@ -1081,6 +1080,9 @@ pub struct ToolsConfig {
     pub shell: ToolGroupConfig,
     #[serde(default)]
     pub mcp: ToolGroupConfig,
+    /// Host-level switch for the skill tools. See [`SkillsToolConfig`].
+    #[serde(default)]
+    pub skills: SkillsToolConfig,
     /// How many tool rounds one turn may spend. See [`ToolRounds`].
     #[serde(default)]
     pub tool_rounds: ToolRounds,
@@ -1185,6 +1187,25 @@ impl Default for SubagentConfig {
 pub struct ToolGroupConfig {
     #[serde(default)]
     pub enabled: bool,
+}
+
+/// Host-level enable switch for the skill tools (`[tools.skills]`).
+///
+/// Enabled by default, unlike the other groups, because a skill grant
+/// already needs `"skills"` in a permission profile. The switch is the
+/// host's veto: `[tools.<group>]` is host-only, so a synced workspace
+/// config that lists `skills` in a permission profile cannot turn them on
+/// where this host's own config set `enabled = false`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SkillsToolConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for SkillsToolConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 /// How many tool rounds a single turn may spend, per route.
@@ -2155,6 +2176,21 @@ api_key = "test"
             errors.push("[tools.admin].room_profiles is gone; move the grant to permission_profile.<name>.tools".to_string());
         }
 
+        let mut names: Vec<&String> = self
+            .memory_namespaces
+            .iter()
+            .filter(|(_, ns)| ns.skills.is_some())
+            .map(|(n, _)| n)
+            .collect();
+        names.sort();
+        for name in names {
+            errors.push(format!(
+                "[memory_namespace.{name}].skills is gone; list \"skills\" in the `tools` of \
+                 the permission profile of each session profile that should load skills \
+                 (permission_profile.<name>.tools)"
+            ));
+        }
+
         if !self.tools.admin.legacy_rooms.is_empty() {
             errors.push(
                 "[tools.admin].rooms is gone. Bind each room to its session profile in its \
@@ -2334,6 +2370,13 @@ api_key = "test"
                         group.as_str()
                     ));
                 }
+                if group == ToolGroup::Skills {
+                    out.push(format!(
+                        "session_profile '{name}' talks to remote agents and lists 'skills': \
+                         text from a remote agent can read this host's skills and install, \
+                         update or remove an editor's"
+                    ));
+                }
             }
             if self
                 .acp
@@ -2493,12 +2536,18 @@ api_key = "test"
             .unwrap_or(DEFAULT_NAMESPACE_NAME)
     }
 
-    /// Whether conversations under `namespace` are offered the skill
-    /// tools (`[memory_namespace.<n>].skills`, default false).
-    pub fn skills_enabled(&self, namespace: &str) -> bool {
-        self.memory_namespaces
-            .get(namespace)
-            .is_some_and(|ns| ns.skills)
+    /// Whether turns under session profile `session_profile` are offered
+    /// the skill tools: its permission profile lists `skills`.
+    ///
+    /// With no editor (chat rooms, A2A peers, autonomous and heartbeat
+    /// turns) `skill` reads the server's own skills directory, whatever
+    /// `[tools] host_access` says: everyone who reaches such a session can
+    /// list it and read each `SKILL.md` there.
+    pub fn skills_allowed(&self, session_profile: &str) -> bool {
+        self.group_enabled(ToolGroup::Skills)
+            && self
+                .permission_profile(&self.permission_profile_name_for_session(session_profile))
+                .lists(ToolGroup::Skills)
     }
 
     /// Resolve the memory namespace through a room's declared session-profile
@@ -2572,6 +2621,7 @@ api_key = "test"
             ToolGroup::Shell => self.tools.shell.enabled,
             ToolGroup::Mcp => self.tools.mcp.enabled,
             ToolGroup::Admin => self.tools.admin.enabled,
+            ToolGroup::Skills => self.tools.skills.enabled,
         }
     }
 
@@ -2654,8 +2704,8 @@ pub struct LoadedConfig {
     /// field consumed, sorted and deduplicated.
     ///
     /// A typo (`skils = true`) and a setting written under the wrong
-    /// table (`skills = true` under `[session_profile.<n>]`, where the flag
-    /// the agent reads is `[memory_namespace.<n>].skills`) are both
+    /// table (`skills = true` under `[session_profile.<n>]`, where the grant
+    /// the agent reads is `"skills"` in a permission profile's `tools`) are both
     /// silent otherwise: serde drops the key without a word, so the file
     /// reads as configured to the person who wrote it and as unset to
     /// the agent — the exact shape of a bug report that costs an hour.
@@ -4509,8 +4559,9 @@ reasoning_effort = "low"
         );
     }
 
-    /// The bug this check exists for. `skills` is a `[memory_namespace.<n>]`
-    /// key; written under `[session_profile.<n>]` instead, it deserializes
+    /// The bug this check exists for. Skills are granted by `"skills"` in a
+    /// permission profile's `tools`; `skills = true` written under
+    /// `[session_profile.<n>]` instead deserializes
     /// cleanly, reads as configured to whoever wrote it, and does nothing —
     /// the skill tools stay hidden and the only symptom is a model that
     /// insists it can see them.
@@ -5039,7 +5090,8 @@ model = "m"
                 ToolGroup::Fs,
                 ToolGroup::Shell,
                 ToolGroup::Mcp,
-                ToolGroup::Admin
+                ToolGroup::Admin,
+                ToolGroup::Skills
             ]
         );
         // R3: `default` is fs + mcp — deliberately not `shell` (decision 3: a shell
@@ -5051,6 +5103,52 @@ model = "m"
         assert!(cfg.permission_profile("chat").tools.is_empty());
         assert!(!cfg.permission_profile("default").lists(ToolGroup::Shell));
         assert!(cfg.permission_profile("default").lists(ToolGroup::Mcp));
+    }
+
+    /// Skills follow the session's permission profile, not its memory
+    /// namespace: two sessions sharing a namespace can differ.
+    #[test]
+    fn skills_are_granted_by_the_permission_profile() {
+        let cfg = Config::parse_for_test(
+            "[anthropic]\napi_key = \"test\"\n\
+             [permission_profile.dev]\ntools = [\"fs\", \"skills\"]\n\
+             [session_profile.zed]\nprofile = \"default\"\npermission = \"dev\"\n\
+             [session_profile.room]\nprofile = \"default\"\n\
+             [session_profile.ops]\nprofile = \"default\"\npermission = \"admin\"\n",
+        );
+        assert!(cfg.skills_allowed("zed"));
+        assert!(
+            !cfg.skills_allowed("room"),
+            "default preset grants no skills"
+        );
+        assert!(cfg.skills_allowed("ops"), "admin preset grants skills");
+        assert!(!cfg.skills_allowed("default"));
+    }
+
+    /// `[tools.skills] enabled = false` is the host's veto over any grant.
+    #[test]
+    fn the_host_switch_vetoes_a_skills_grant() {
+        let base =
+            "[anthropic]\napi_key = \"test\"\n[permission_profile.default]\ntools = [\"skills\"]\n";
+        assert!(Config::parse_for_test(base).skills_allowed("default"));
+        let off = Config::parse_for_test(&format!("{base}[tools.skills]\nenabled = false\n"));
+        assert!(!off.skills_allowed("default"));
+    }
+
+    /// The old namespace switch refuses startup with where it went.
+    #[test]
+    fn the_namespace_skills_switch_is_a_migration_error() {
+        let cfg = Config::parse_for_test(
+            "[anthropic]\napi_key = \"test\"\n[memory_namespace.dev]\nskills = true\n",
+        );
+        let errors = cfg.migration_errors();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("[memory_namespace.dev].skills")
+                    && e.contains("permission_profile")),
+            "got: {errors:?}"
+        );
     }
 
     /// Decision 3: an operator-written section wins over the built-in preset of the same
@@ -5302,7 +5400,7 @@ remote_agents = ["nope"]
 
     #[test]
     fn remote_agent_warnings_cover_each_cause() {
-        for group in ["fs", "shell", "mcp"] {
+        for group in ["fs", "shell", "mcp", "skills"] {
             let cfg = liaison_with(&format!("\"{group}\""), "outbound_tools = false", NS);
             let w = cfg.remote_agent_warnings();
             assert_eq!(w.len(), 1, "{group}: {w:?}");
