@@ -8,6 +8,10 @@
 //! interpolated into it — the candidate directories are environment
 //! expansions the client's own shell performs), the parser for its output,
 //! and the validators used by `skill_install`/`skill_uninstall`.
+//!
+//! A session with no editor reads the server's own skills directory
+//! instead: one fixed directory (`host_skills_dir`), created when missing
+//! and indexed natively with the same parser (`open_host_index`).
 
 use anyhow::{Context, Result, bail};
 
@@ -203,6 +207,109 @@ pub fn parse_index(stdout: &str) -> Result<SkillIndex> {
     Ok(SkillIndex { dir, skills })
 }
 
+/// The skills directory a turn with no editor reads, on the server's own
+/// machine: `<data dir>/sapphire-agent/skills`, beside the agent's other
+/// data (`~/.local/share/sapphire-agent/skills` on Linux).
+///
+/// One fixed place, unlike `RESOLVE_AND_INDEX_SH`'s candidates: that
+/// script runs on an editor's machine and cannot tell which platform it
+/// is on, so it tries each one's convention in turn. The server knows its
+/// own. `None` only on a host with no home directory.
+pub fn host_skills_dir() -> Option<std::path::PathBuf> {
+    directories::BaseDirs::new().map(|b| b.data_dir().join(crate::APP_CTX.app_name).join("skills"))
+}
+
+/// Index `dir` on this machine: `RESOLVE_AND_INDEX_SH`'s `emit`, in Rust.
+///
+/// It finds the same two layouts (`<dir>/*/SKILL.md`, then
+/// `<dir>/*/skills/*/SKILL.md`, each sorted — the script's two globs, in
+/// its order, skipping dot-names as `*` does) and takes the same
+/// frontmatter (a first line of `---`, up to the next, line endings
+/// stripped), then renders the script's output format and hands it to
+/// `parse_index`, so the two paths cannot come to disagree on what a skill
+/// is, or on which of two skills sharing a name is loaded (the first
+/// listed). Native rather than the script itself because the server may
+/// run on Windows, which has no POSIX shell to run it in.
+pub fn index_host_dir(dir: &std::path::Path) -> Result<SkillIndex> {
+    std::fs::read_dir(dir).with_context(|| format!("cannot read {}", shown(dir)))?;
+    let tops = visible_entries(dir);
+    let mut files: Vec<std::path::PathBuf> = tops.iter().map(|t| t.join("SKILL.md")).collect();
+    for top in &tops {
+        files.extend(
+            visible_entries(&top.join("skills"))
+                .into_iter()
+                .map(|n| n.join("SKILL.md")),
+        );
+    }
+    files.retain(|f| f.is_file());
+
+    let mut out = format!("SKILLS_DIR\t{}\n", dir.display());
+    for file in files {
+        // The index carries paths as strings, and the body is read back
+        // from that string: a path that is not UTF-8 would be listed and
+        // then not found.
+        let Some(path) = file.to_str() else {
+            tracing::warn!("skill at {} is not a UTF-8 path; skipping", file.display());
+            continue;
+        };
+        // One record per line: a name with a line break in it would be
+        // read as two.
+        if path.contains(['\n', '\r']) {
+            continue;
+        }
+        out.push_str(&format!("SKILL\t{path}\n"));
+        // Unreadable: no frontmatter, so `parse_index` skips it with a
+        // warning, as it does a file the script could not read.
+        let raw = std::fs::read_to_string(&file).unwrap_or_default();
+        let mut lines = raw.lines();
+        if lines.next() == Some("---") {
+            for line in lines.take_while(|l| *l != "---") {
+                out.push_str(&format!("FM\t{line}\n"));
+            }
+        }
+    }
+    parse_index(&out)
+}
+
+/// `dir`'s entries a shell `*` matches (no dot-names), sorted.
+fn visible_entries(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| !e.file_name().as_encoded_bytes().starts_with(b"."))
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// A path on this machine as a session with no editor is shown it: under
+/// the home directory, as `~/…`, so a chat room is not told the server
+/// account's name or layout. The host file tools take `~/…`, so a skill's
+/// sibling files stay reachable through what is shown.
+pub fn shown(path: &std::path::Path) -> String {
+    let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+    shown_with_home(path, home.as_deref())
+}
+
+fn shown_with_home(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    match home.and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        // `/`-joined: what the file tools' `~/` expansion takes, on
+        // Windows too.
+        Some(rest) => format!("~/{}", crate::workspace::slash_path(rest)),
+        None => path.display().to_string(),
+    }
+}
+
+/// Index `dir`, creating it (empty) first if it is not there yet, so a
+/// server that has never had a skill lists none rather than failing.
+pub fn open_host_index(dir: &std::path::Path) -> Result<SkillIndex> {
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", shown(dir)))?;
+    index_host_dir(dir)
+}
+
 /// Parse the output of [`RESOLVE_OR_CREATE_SH`]: a single
 /// `SKILLS_DIR\t<path>` line. Errors if that line is absent.
 pub fn parse_resolved_dir(stdout: &str) -> Result<String> {
@@ -309,6 +416,154 @@ pub fn validate_entry_name(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- The host's own skills directory (no editor) ----
+
+    fn write_skill(path: &std::path::Path, front: &str, body: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("---\n{front}\n---\n{body}")).unwrap();
+    }
+
+    #[test]
+    fn the_host_index_finds_both_layouts_like_the_editor_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_skill(
+            &root.join("local-thing/SKILL.md"),
+            "name: local-thing\ndescription: a hand-written one",
+            "Local body.\n",
+        );
+        write_skill(
+            &root.join("superpowers/skills/brainstorming/SKILL.md"),
+            "name: brainstorming\ndescription: \"You MUST use this before any creative work\"",
+            "Brainstorm body.\n",
+        );
+        // CRLF, as a checkout made on Windows has it.
+        std::fs::create_dir_all(root.join("crlf")).unwrap();
+        std::fs::write(
+            root.join("crlf/SKILL.md"),
+            "---\r\nname: crlf\r\ndescription: windows\r\n---\r\nBody.\r\n",
+        )
+        .unwrap();
+        // Not a skill: deeper than either layout, and a stray file.
+        write_skill(&root.join("a/b/c/SKILL.md"), "name: too-deep", "");
+        std::fs::write(root.join("README.md"), "hi").unwrap();
+
+        let idx = index_host_dir(root).unwrap();
+        let names: Vec<&str> = idx.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["brainstorming", "crlf", "local-thing"]);
+        assert_eq!(
+            idx.skills[0].description,
+            "You MUST use this before any creative work"
+        );
+        assert_eq!(idx.skills[1].description, "windows");
+        assert_eq!(
+            std::path::Path::new(&idx.skills[2].path),
+            root.join("local-thing/SKILL.md")
+        );
+        assert_eq!(std::path::Path::new(&idx.dir), root);
+    }
+
+    /// The script's `*` globs skip names starting with a dot, at both
+    /// levels; renaming a folder `.wip` hides it there, so here too.
+    #[test]
+    fn the_host_index_skips_dot_directories_like_the_glob() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_skill(&root.join(".archive/SKILL.md"), "name: archived", "");
+        write_skill(&root.join("src/skills/.wip/SKILL.md"), "name: wip", "");
+        write_skill(&root.join("src/skills/kept/SKILL.md"), "name: kept", "");
+        let idx = index_host_dir(root).unwrap();
+        let names: Vec<&str> = idx.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["kept"]);
+    }
+
+    /// Two skills of one name: the script lists the flat layout before
+    /// the nested one, and the first listed is the one loaded. The host
+    /// index must pick the same one an editor would.
+    #[test]
+    fn a_duplicate_name_resolves_as_the_editor_script_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_skill(
+            &root.join("aa/skills/brainstorming/SKILL.md"),
+            "name: brainstorming",
+            "",
+        );
+        write_skill(&root.join("zz-local/SKILL.md"), "name: brainstorming", "");
+        let idx = index_host_dir(root).unwrap();
+        let first = idx
+            .skills
+            .iter()
+            .find(|s| s.name == "brainstorming")
+            .unwrap();
+        assert_eq!(
+            std::path::Path::new(&first.path),
+            root.join("zz-local").join("SKILL.md")
+        );
+    }
+
+    /// A path that is not UTF-8 cannot round-trip through the index's
+    /// strings, so it is skipped rather than listed and then unloadable.
+    #[cfg(unix)]
+    #[test]
+    fn a_skill_whose_path_is_not_utf8_is_skipped() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bad = root.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        // Some file systems (APFS on macOS) refuse a name that is not
+        // UTF-8: there such a path cannot exist, so there is nothing to
+        // skip.
+        if std::fs::create_dir(&bad).is_err() {
+            return;
+        }
+        write_skill(&bad.join("SKILL.md"), "name: latin1", "");
+        write_skill(&root.join("ok/SKILL.md"), "name: ok", "");
+        let idx = index_host_dir(root).unwrap();
+        let names: Vec<&str> = idx.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["ok"]);
+    }
+
+    /// Paths shown to a chat room are shortened to `~/…` under the home
+    /// directory, so they do not name the server's account. The host file
+    /// tools accept `~/…`, so a skill's sibling files stay reachable.
+    #[test]
+    fn host_paths_are_shown_relative_to_home() {
+        let home = std::path::Path::new("/home/someone");
+        assert_eq!(
+            shown_with_home(
+                &home.join(".local").join("share").join("skills"),
+                Some(home)
+            ),
+            "~/.local/share/skills"
+        );
+        assert_eq!(shown_with_home(home, Some(home)), "~");
+        let elsewhere = std::path::Path::new("/srv/skills");
+        assert_eq!(
+            shown_with_home(elsewhere, Some(home)),
+            elsewhere.display().to_string()
+        );
+        assert_eq!(
+            shown_with_home(elsewhere, None),
+            elsewhere.display().to_string()
+        );
+    }
+
+    #[test]
+    fn the_host_directory_is_created_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("a").join("skills");
+        let idx = open_host_index(&missing).unwrap();
+        assert!(missing.is_dir());
+        assert!(idx.skills.is_empty());
+    }
+
+    #[test]
+    fn the_host_directory_is_under_the_agents_data_dir() {
+        let Some(d) = host_skills_dir() else { return };
+        assert!(d.ends_with(std::path::Path::new("sapphire-agent").join("skills")));
+    }
 
     #[test]
     fn the_index_parses_a_directory_and_both_layouts() {

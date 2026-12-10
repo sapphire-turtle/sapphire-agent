@@ -776,8 +776,9 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
 
             // ── Skills ────────────────────────────────────────────────────
             // Registered unconditionally: unlike subagents there is
-            // nothing to load at startup, because the directory lives
-            // on the editor's machine and is resolved per session.
+            // nothing to load at startup, because the directory is
+            // resolved per call — on the editor's machine over ACP, or
+            // on this one for a turn with no editor.
             // `visible_tool_predicate` plus the namespace switch decide
             // whether it is ever offered.
             //

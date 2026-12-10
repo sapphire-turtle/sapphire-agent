@@ -682,17 +682,22 @@ impl Agent {
         // specs (see `visible_tool_predicate`'s doc): a Matrix/Discord
         // turn has no ACP client, so every client-capability flag is
         // forced `false` here. That hides the names with no agent-side
-        // body — the lifecycle trio and the skill tools, which could
-        // otherwise only ever answer "no editor is connected" — while
-        // `host_access_enabled` remains the sole gate on the eight
-        // host tools (`file_read`, `file_write`, `file_append`,
-        // `file_delete`, `dir_list`, `dir_walk`, `shell`, `image_read`), whose
-        // agent-side bodies are what this transport runs.
+        // body — the lifecycle trio and the three skill tools that change
+        // the editor's directory — while `host_access_enabled` remains
+        // the sole gate on the eight host tools (`file_read`, `file_write`,
+        // `file_append`, `file_delete`, `dir_list`, `dir_walk`, `shell`,
+        // `image_read`), whose agent-side bodies are what this transport
+        // runs. `skill` itself reads the server's own skills directory
+        // here, and like on every other path only where the room's memory
+        // namespace turned skills on.
         let fs_enabled = self.config.group_registered(crate::config::ToolGroup::Fs);
         let shell_enabled = self
             .config
             .group_registered(crate::config::ToolGroup::Shell);
         let can_save = fs_enabled && incoming.attachment_owner.is_some();
+        let skills_enabled = self
+            .config
+            .skills_enabled(self.config.namespace_for_session_profile(&profile_name));
         let base = crate::serve::visible_tool_predicate(
             fs_enabled,
             shell_enabled,
@@ -721,6 +726,8 @@ impl Agent {
                 t.specs_filtered(|name| {
                     if name == "attachment_save" {
                         can_save
+                    } else if crate::serve::is_skill_tool(name) {
+                        skills_enabled && base(name)
                     } else {
                         base(name)
                     }
@@ -2682,6 +2689,48 @@ profile = "chat"
             );
             assert!(!state.workspace.root.join("saved").exists());
         }
+    }
+
+    /// The tool names a channel turn in `test-room` offers under `cfg`,
+    /// with the real `skill` tool registered.
+    async fn channel_tool_names(cfg: &str) -> Vec<String> {
+        let cfg = crate::config::Config::parse_for_test(cfg);
+        let tools = Arc::new(crate::tools::ToolSet::new(
+            vec![Box::new(crate::tools::skill_tools::SkillTool::new())],
+            Vec::new(),
+            &cfg,
+        ));
+        let ((agent, _, _), log) = build_test_agent_with_tools(
+            vec![crate::provider::ChatResponse {
+                prompt_usage: None,
+                text: Some("ok".into()),
+                tool_calls: vec![],
+                stop_reason: None,
+            }],
+            false,
+            Some((cfg, tools)),
+        );
+        agent.handle_message(incoming("hi")).await.unwrap();
+        log.calls()[0].1.clone()
+    }
+
+    /// With no editor a channel can load skills now — but only where the
+    /// room's memory namespace turned them on, as on every other path.
+    #[tokio::test]
+    async fn a_channel_offers_skill_only_where_its_namespace_enables_skills() {
+        let off = channel_tool_names("[anthropic]\napi_key = \"test\"\n").await;
+        assert!(
+            !off.contains(&"skill".to_string()),
+            "offered with skills off: {off:?}"
+        );
+        let on = channel_tool_names(
+            "[anthropic]\napi_key = \"test\"\n[memory_namespace.default]\nskills = true\n",
+        )
+        .await;
+        assert!(
+            on.contains(&"skill".to_string()),
+            "hidden with skills on: {on:?}"
+        );
     }
 
     #[tokio::test]
