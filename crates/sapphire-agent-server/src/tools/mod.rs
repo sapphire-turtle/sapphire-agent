@@ -10,6 +10,7 @@ pub mod builtin_tools;
 pub mod client_exec;
 pub mod client_tools;
 pub mod config_tools;
+pub mod page_tools;
 pub mod policy;
 pub mod session_tools;
 pub mod skill_tools;
@@ -374,6 +375,17 @@ pub async fn default_tool_set(
         tools.push(Box::new(ShellTool::new(workspace_root.clone())));
     }
 
+    // `page_fetch` (#266): ungrouped like `web_search`, `ToolKind::Fetch`
+    // — the permission gate already treats it as safe. Registered where
+    // the `fs` group is, because it is the read-permission alternative to
+    // `curl`. Its SSRF guards (scheme allowlist, address pinning, private
+    // ranges) live in `page_tools`.
+    if config.group_enabled(ToolGroup::Fs) {
+        tools.push(Box::new(page_tools::PageFetchTool::new(
+            config.tools.page_fetch.clone(),
+        )));
+    }
+
     if let Some(key) = tavily_api_key {
         tools.push(Box::new(WebSearchTool::new(key)));
     }
@@ -411,8 +423,13 @@ pub async fn default_tool_set(
 
 /// Tools that reach out to the internet. Offered unless the session
 /// profile sets `outbound_tools = false`.
-pub(crate) const OUTBOUND_TOOLS: &[&str] =
-    &["web_search", "weather", "skill_install", "skill_update"];
+pub(crate) const OUTBOUND_TOOLS: &[&str] = &[
+    "web_search",
+    "weather",
+    "page_fetch",
+    "skill_install",
+    "skill_update",
+];
 
 /// The tool that talks to a configured remote agent.
 pub(crate) const A2A_SEND_TOOL: &str = "a2a_send";
@@ -931,6 +948,7 @@ mod tests {
             ("memory_read", ToolKind::Read),
             ("memory_remove", ToolKind::Delete),
             ("memory_update", ToolKind::Edit),
+            ("page_fetch", ToolKind::Fetch),
             ("session_reset", ToolKind::Edit),
             ("shell", ToolKind::Execute),
             ("shell_kill", ToolKind::Execute),

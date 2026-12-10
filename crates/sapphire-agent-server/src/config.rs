@@ -1102,6 +1102,9 @@ pub struct ToolsConfig {
     /// Host-level switch for the skill tools. See [`SkillsToolConfig`].
     #[serde(default)]
     pub skills: SkillsToolConfig,
+    /// Knobs for the `page_fetch` tool. See [`PageFetchConfig`].
+    #[serde(default)]
+    pub page_fetch: PageFetchConfig,
     /// How many tool rounds one turn may spend. See [`ToolRounds`].
     #[serde(default)]
     pub tool_rounds: ToolRounds,
@@ -1206,6 +1209,44 @@ impl Default for SubagentConfig {
 pub struct ToolGroupConfig {
     #[serde(default)]
     pub enabled: bool,
+}
+
+/// `[tools.page_fetch]` — knobs for the `page_fetch` tool (issue #266).
+///
+/// The tool itself is ungrouped and `ToolKind::Fetch` — the permission
+/// gate already treats that kind as safe — so these are not access
+/// controls, only the fetch's own bounds. Whether the tool is registered
+/// at all follows the `fs` group's host switch: it is the read-permission
+/// alternative to `curl`, so it belongs where reading does.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct PageFetchConfig {
+    /// Body bytes read from the response before the tool stops. The
+    /// tool result is capped again at the shared `OUTPUT_CAP_BYTES`;
+    /// this bounds what the network read itself costs.
+    pub max_bytes: usize,
+    /// Request timeout for the whole fetch, redirects included.
+    pub timeout_secs: u64,
+    /// User-Agent sent with the request.
+    pub user_agent: String,
+    /// Allow fetching addresses that are private (LAN, CGNAT, ULA) —
+    /// for self-hosted dashboards and local docs. Off by default, so
+    /// the tool cannot scan the agent's own network through a public
+    /// hostname. Loopback and link-local stay refused either way:
+    /// nothing legitimate on the web serves from the agent's own
+    /// machine.
+    pub allow_private: bool,
+}
+
+impl Default for PageFetchConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: 512 * 1024,
+            timeout_secs: 30,
+            user_agent: "sapphire-agent/page_fetch".to_string(),
+            allow_private: false,
+        }
+    }
 }
 
 /// Host-level enable switch for the skill tools (`[tools.skills]`).
@@ -5183,6 +5224,23 @@ model = "m"
         assert!(cfg.permission_profile("chat").tools.is_empty());
         assert!(!cfg.permission_profile("default").lists(ToolGroup::Shell));
         assert!(cfg.permission_profile("default").lists(ToolGroup::Mcp));
+    }
+
+    /// `[tools.page_fetch]` reads from TOML, and an absent section falls
+    /// back to the defaults: 512 KiB, 30 s, private ranges refused.
+    #[test]
+    fn page_fetch_config_defaults_and_toml() {
+        let tools: crate::config::ToolsConfig = toml::from_str("[tools]").unwrap();
+        assert_eq!(tools.page_fetch.max_bytes, 512 * 1024);
+        assert_eq!(tools.page_fetch.timeout_secs, 30);
+        assert!(!tools.page_fetch.allow_private);
+
+        let page_fetch: crate::config::PageFetchConfig =
+            toml::from_str("max_bytes = 4096\nallow_private = true\n").unwrap();
+        assert_eq!(page_fetch.max_bytes, 4096);
+        assert!(page_fetch.allow_private);
+        // Untouched fields keep their defaults.
+        assert_eq!(page_fetch.timeout_secs, 30);
     }
 
     /// Skills follow the session's permission profile, not its memory
