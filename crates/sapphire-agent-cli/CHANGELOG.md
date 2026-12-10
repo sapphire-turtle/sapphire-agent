@@ -10,6 +10,10 @@ Changes up to `0.8.0`, when this crate was a binary of its own, are recorded in
 
 ## [Unreleased]
 
+## [0.15.3](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-cli-v0.15.2...sapphire-agent-cli-v0.15.3) - 2026-12-10
+
+
+
 ## [0.15.2](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-cli-v0.15.1...sapphire-agent-cli-v0.15.2) - 2026-12-08
 
 

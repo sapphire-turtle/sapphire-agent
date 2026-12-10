@@ -10,6 +10,22 @@ Changes up to `0.8.0`, when this crate was a binary of its own, are recorded in
 
 ## [Unreleased]
 
+## [0.15.3](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-server-v0.15.2...sapphire-agent-server-v0.15.3) - 2026-12-10
+
+### Added
+
+- *(tools)* Skill loads from the server's skills directory without an editor
+- *(autonomous)* Resume a run a restart cut off mid-turn
+
+### Fixed
+
+- *(tools)* Gate channel skill on the namespace and match the editor index
+- *(tools)* Try the editor script's skills candidates on the server too
+- *(autonomous)* Tidy edge cases in resuming a stopped run
+- *(tools)* Read one fixed skills directory on the server, created on first use
+
+
+
 ## [0.15.2](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-server-v0.15.1...sapphire-agent-server-v0.15.2) - 2026-12-08
 
 ### Added
