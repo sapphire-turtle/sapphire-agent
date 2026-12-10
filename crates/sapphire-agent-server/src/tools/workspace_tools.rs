@@ -695,7 +695,9 @@ mod tests {
     static TEST_CTX: AppContext = AppContext::new("sapphire-agent").allow_external_paths();
 
     fn test_state() -> Arc<WorkspaceState> {
-        TEST_CTX.set_cache_dir(std::env::temp_dir().join("sapphire-agent-tools-test-cache"));
+        TEST_CTX.set_cache_dir(crate::test_support::test_cache_dir(
+            "sapphire-agent-tools-test-cache",
+        ));
         let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
         std::fs::create_dir_all(dir.path().join(".sapphire-agent")).unwrap();
         let ws = Workspace::from_root(&TEST_CTX, dir.path()).unwrap();
