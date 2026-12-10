@@ -8,6 +8,10 @@
 //! interpolated into it — the candidate directories are environment
 //! expansions the client's own shell performs), the parser for its output,
 //! and the validators used by `skill_install`/`skill_uninstall`.
+//!
+//! A session with no editor reads the server's own skills directory
+//! instead: `host_skills_dirs` and `resolve_host_index`, the same
+//! candidates and the same parser, run natively on this machine.
 
 use anyhow::{Context, Result, bail};
 
@@ -203,6 +207,98 @@ pub fn parse_index(stdout: &str) -> Result<SkillIndex> {
     Ok(SkillIndex { dir, skills })
 }
 
+/// The skills directories a turn with no editor looks in, on the server's
+/// own machine, in order: `$SAPPHIRE_AGENT_SKILLS_DIR`, then
+/// `<data dir>/sapphire-agent/skills`.
+///
+/// The same candidates `RESOLVE_AND_INDEX_SH` tries on an editor's
+/// machine: `directories`' data dir *is* `%APPDATA%` on Windows,
+/// `~/Library/Application Support` on macOS and
+/// `${XDG_DATA_HOME:-~/.local/share}` elsewhere — the three the script
+/// tries in turn, since it cannot ask which platform it is on. An empty
+/// override is skipped, as the script skips it.
+pub fn host_skills_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(d) = std::env::var_os("SAPPHIRE_AGENT_SKILLS_DIR").filter(|v| !v.is_empty()) {
+        dirs.push(d.into());
+    }
+    if let Some(base) = directories::BaseDirs::new() {
+        dirs.push(base.data_dir().join("sapphire-agent").join("skills"));
+    }
+    dirs
+}
+
+/// Index `dir` on this machine: `RESOLVE_AND_INDEX_SH`'s `emit`, in Rust.
+///
+/// It finds the same two layouts (`<dir>/*/SKILL.md` and
+/// `<dir>/*/skills/*/SKILL.md`) and takes the same frontmatter (a first
+/// line of `---`, up to the next, line endings stripped), then renders the
+/// script's output format and hands it to `parse_index`, so the two paths
+/// cannot come to disagree on what a skill is. Native rather than the
+/// script itself because the server may run on Windows, which has no
+/// POSIX shell to run it in.
+pub fn index_host_dir(dir: &std::path::Path) -> Result<SkillIndex> {
+    let mut files = Vec::new();
+    let entries =
+        std::fs::read_dir(dir).with_context(|| format!("cannot read {}", dir.display()))?;
+    for entry in entries.flatten() {
+        let sub = entry.path();
+        files.push(sub.join("SKILL.md"));
+        for nested in std::fs::read_dir(sub.join("skills"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            files.push(nested.path().join("SKILL.md"));
+        }
+    }
+    files.retain(|f| f.is_file());
+    files.sort();
+
+    let mut out = format!("SKILLS_DIR\t{}\n", dir.display());
+    for file in files {
+        let path = file.display().to_string();
+        // One record per line: a name with a line break in it would be
+        // read as two.
+        if path.contains(['\n', '\r']) {
+            continue;
+        }
+        out.push_str(&format!("SKILL\t{path}\n"));
+        // Unreadable: no frontmatter, so `parse_index` skips it with a
+        // warning, as it does a file the script could not read.
+        let raw = std::fs::read_to_string(&file).unwrap_or_default();
+        let mut lines = raw.lines();
+        if lines.next() == Some("---") {
+            for line in lines.take_while(|l| *l != "---") {
+                out.push_str(&format!("FM\t{line}\n"));
+            }
+        }
+    }
+    parse_index(&out)
+}
+
+/// Index the first of `candidates` that is a directory.
+pub fn resolve_host_index(candidates: &[std::path::PathBuf]) -> Result<SkillIndex> {
+    match candidates.iter().find(|d| d.is_dir()) {
+        Some(dir) => index_host_dir(dir),
+        None => {
+            let tried: Vec<String> = candidates.iter().map(|d| d.display().to_string()).collect();
+            bail!(
+                "no skills directory found on the server's machine (this session has no \
+                 editor, so skills come from the server). Tried: {}. Create one there, \
+                 one subdirectory per skill with a SKILL.md in it (or a checkout of a skill \
+                 source), or set SAPPHIRE_AGENT_SKILLS_DIR for the server to an existing \
+                 checkout.",
+                if tried.is_empty() {
+                    "nothing (no data directory on this host)".to_string()
+                } else {
+                    tried.join(", ")
+                }
+            )
+        }
+    }
+}
+
 /// Parse the output of [`RESOLVE_OR_CREATE_SH`]: a single
 /// `SKILLS_DIR\t<path>` line. Errors if that line is absent.
 pub fn parse_resolved_dir(stdout: &str) -> Result<String> {
@@ -309,6 +405,80 @@ pub fn validate_entry_name(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- The host's own skills directory (no editor) ----
+
+    fn write_skill(path: &std::path::Path, front: &str, body: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("---\n{front}\n---\n{body}")).unwrap();
+    }
+
+    #[test]
+    fn the_host_index_finds_both_layouts_like_the_editor_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_skill(
+            &root.join("local-thing/SKILL.md"),
+            "name: local-thing\ndescription: a hand-written one",
+            "Local body.\n",
+        );
+        write_skill(
+            &root.join("superpowers/skills/brainstorming/SKILL.md"),
+            "name: brainstorming\ndescription: \"You MUST use this before any creative work\"",
+            "Brainstorm body.\n",
+        );
+        // CRLF, as a checkout made on Windows has it.
+        std::fs::create_dir_all(root.join("crlf")).unwrap();
+        std::fs::write(
+            root.join("crlf/SKILL.md"),
+            "---\r\nname: crlf\r\ndescription: windows\r\n---\r\nBody.\r\n",
+        )
+        .unwrap();
+        // Not a skill: deeper than either layout, and a stray file.
+        write_skill(&root.join("a/b/c/SKILL.md"), "name: too-deep", "");
+        std::fs::write(root.join("README.md"), "hi").unwrap();
+
+        let idx = index_host_dir(root).unwrap();
+        let names: Vec<&str> = idx.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["brainstorming", "crlf", "local-thing"]);
+        assert_eq!(
+            idx.skills[0].description,
+            "You MUST use this before any creative work"
+        );
+        assert_eq!(idx.skills[1].description, "windows");
+        assert_eq!(
+            std::path::Path::new(&idx.skills[2].path),
+            root.join("local-thing/SKILL.md")
+        );
+        assert_eq!(std::path::Path::new(&idx.dir), root);
+    }
+
+    #[test]
+    fn the_host_index_takes_the_first_candidate_that_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let second = dir.path().join("second");
+        write_skill(&second.join("x/SKILL.md"), "name: x", "");
+        let first_missing = dir.path().join("missing");
+
+        let idx = resolve_host_index(&[first_missing, second.clone()]).unwrap();
+        assert_eq!(std::path::Path::new(&idx.dir), second);
+        assert_eq!(idx.skills.len(), 1);
+    }
+
+    #[test]
+    fn no_host_directory_is_reported_with_where_to_put_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let err = resolve_host_index(std::slice::from_ref(&missing))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("server's machine"), "got: {err}");
+        assert!(
+            err.contains(&missing.display().to_string()),
+            "names the directory it looked in: {err}"
+        );
+        assert!(err.contains("SAPPHIRE_AGENT_SKILLS_DIR"), "got: {err}");
+    }
 
     #[test]
     fn the_index_parses_a_directory_and_both_layouts() {

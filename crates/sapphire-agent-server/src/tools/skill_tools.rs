@@ -15,6 +15,10 @@
 //!    outside it — so the fallback (`cat` over the terminal) is the
 //!    path expected to run in practice, not defensive padding.
 //!
+//! With no editor (a chat channel, an autonomous or heartbeat turn),
+//! `skill` alone reads the server's own skills directory instead
+//! (`load_from_host`); the other three stay editor-only.
+//!
 //! The resolved index is cached per session (see [`SkillTool::cache`]'s
 //! doc) so a session's second and later `skill()` calls don't re-run
 //! the resolver script.
@@ -72,7 +76,7 @@ const MAX_CACHED_SESSIONS: usize = 128;
 
 /// Load a skill: a written procedure for a kind of work — planning,
 /// TDD, debugging, code review, finishing a branch — from a checkout
-/// that lives on the editor's machine, not this agent's.
+/// on the editor's machine, or with no editor, on the server's own.
 pub struct SkillTool {
     spec: ToolSpec,
     /// The resolved index, cached per session id.
@@ -103,6 +107,11 @@ pub struct SkillTool {
     /// cross-editor collision this map exists to close, if two
     /// different sessions' subagents both hit it.
     cache: Mutex<HashMap<String, Arc<SkillIndex>>>,
+    /// Where a turn with no editor looks for skills on this host, in
+    /// order. `None`: `crate::skills::host_skills_dirs()`, read at each
+    /// call so a `SAPPHIRE_AGENT_SKILLS_DIR` set by the service manager
+    /// is the one in force. Fixed only by tests.
+    host_dirs: Option<Vec<std::path::PathBuf>>,
 }
 
 impl SkillTool {
@@ -110,6 +119,16 @@ impl SkillTool {
         Self {
             spec: build_spec(),
             cache: Mutex::new(HashMap::new()),
+            host_dirs: None,
+        }
+    }
+
+    /// A tool whose no-editor turns look only in `dirs`.
+    #[cfg(test)]
+    pub fn with_host_dirs(dirs: Vec<std::path::PathBuf>) -> Self {
+        Self {
+            host_dirs: Some(dirs),
+            ..Self::new()
         }
     }
 
@@ -301,7 +320,23 @@ impl Tool for SkillTool {
     }
 
     async fn execute(&self, input: &serde_json::Value) -> Result<String> {
-        let client = current_acp_client().ok_or_else(no_editor_error)?;
+        let name = input
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|n| !n.is_empty())
+            .map(str::to_string);
+        // No editor — a chat channel, an autonomous session, a heartbeat:
+        // the server's own skills directory. An editor, when there is one,
+        // wins: its skills sit beside the files its own tools reach.
+        let Some(client) = current_acp_client() else {
+            let dirs = self
+                .host_dirs
+                .clone()
+                .unwrap_or_else(crate::skills::host_skills_dirs);
+            return tokio::task::spawn_blocking(move || load_from_host(&dirs, name.as_deref()))
+                .await
+                .context("reading the server's skills directory")?;
+        };
         // See `cache`'s doc: `None` here (no turn context reachable, or
         // a subagent's nested call, which has a turn context but no
         // session behind it) means `resolve_index` re-resolves every
@@ -309,13 +344,10 @@ impl Tool for SkillTool {
         let session_key = current_session_key();
         let index = self.resolve_index(&client, session_key.as_deref()).await?;
 
-        match input.get("name").and_then(|v| v.as_str()) {
-            None | Some("") => Ok(format_list(&index)),
+        match name {
+            None => Ok(format_list(&index)),
             Some(name) => {
-                let Some(entry) = index.skills.iter().find(|s| s.name == name) else {
-                    let known: Vec<&str> = index.skills.iter().map(|s| s.name.as_str()).collect();
-                    anyhow::bail!("no skill named '{name}'. Available: {}", known.join(", "));
-                };
+                let entry = find_skill(&index, &name)?;
                 let body = Self::load_body(&client, entry).await?;
                 Ok(format!(
                     "Skill directory: {}\n\n{body}",
@@ -324,6 +356,35 @@ impl Tool for SkillTool {
             }
         }
     }
+}
+
+/// `name`'s entry, or an error listing what there is.
+fn find_skill<'a>(index: &'a SkillIndex, name: &str) -> Result<&'a SkillEntry> {
+    index.skills.iter().find(|s| s.name == name).ok_or_else(|| {
+        let known: Vec<&str> = index.skills.iter().map(|s| s.name.as_str()).collect();
+        anyhow::anyhow!("no skill named '{name}'. Available: {}", known.join(", "))
+    })
+}
+
+/// `skill` with no editor: list or load from the first of `dirs` on this
+/// host. Not cached, unlike the editor's index: a directory read costs
+/// less than a round trip, and a skill copied in by hand shows up at once
+/// with nothing to invalidate.
+///
+/// The directory comes from `Path::parent`, not `skill_dir`: these are
+/// this machine's paths, `\`-separated on Windows, and they are what the
+/// host file tools take for a skill's sibling files.
+fn load_from_host(dirs: &[std::path::PathBuf], name: Option<&str>) -> Result<String> {
+    let index = crate::skills::resolve_host_index(dirs)?;
+    let Some(name) = name else {
+        return Ok(format_list(&index));
+    };
+    let entry = find_skill(&index, name)?;
+    let path = std::path::Path::new(&entry.path);
+    let body =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", entry.path))?;
+    let dir = path.parent().unwrap_or(path);
+    Ok(format!("Skill directory: {}\n\n{body}", dir.display()))
 }
 
 /// Lets one `Arc<SkillTool>` back two independent `ToolSet` registrations
@@ -1221,14 +1282,69 @@ mod tests {
         assert!(out.contains("No skills found"), "got: {out}");
     }
 
+    // ---- No editor: the server host's own directory ----
+
+    fn host_skills() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("superpowers/skills/brainstorming");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: brainstorming\ndescription: think first\n---\nHost body.\n",
+        )
+        .unwrap();
+        dir
+    }
+
     #[tokio::test]
-    async fn no_editor_refuses_rather_than_hanging() {
-        let err = SkillTool::new()
+    async fn with_no_editor_the_host_directory_is_listed() {
+        let dir = host_skills();
+        let out = SkillTool::with_host_dirs(vec![dir.path().to_path_buf()])
             .execute(&json!({}))
+            .await
+            .unwrap();
+        assert!(out.contains("brainstorming: think first"), "got: {out}");
+    }
+
+    #[tokio::test]
+    async fn with_no_editor_a_skill_loads_from_the_host_with_its_directory() {
+        let dir = host_skills();
+        let out = SkillTool::with_host_dirs(vec![dir.path().to_path_buf()])
+            .execute(&json!({"name": "brainstorming"}))
+            .await
+            .unwrap();
+        let skill_dir = dir.path().join("superpowers/skills/brainstorming");
+        assert!(
+            out.starts_with(&format!("Skill directory: {}\n\n", skill_dir.display())),
+            "got: {out}"
+        );
+        assert!(out.contains("Host body."), "got: {out}");
+    }
+
+    #[tokio::test]
+    async fn with_no_editor_an_unknown_name_lists_what_exists() {
+        let dir = host_skills();
+        let err = SkillTool::with_host_dirs(vec![dir.path().to_path_buf()])
+            .execute(&json!({"name": "nope"}))
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("no editor"), "got: {err}");
+        assert!(err.contains("brainstorming"), "got: {err}");
+    }
+
+    /// An editor, when there is one, wins: its skills are on its machine,
+    /// next to the files its own tools reach.
+    #[tokio::test]
+    async fn an_editor_is_used_even_when_the_host_has_skills() {
+        let dir = host_skills();
+        let tool = SkillTool::with_host_dirs(vec![dir.path().to_path_buf()]);
+        let out = scope_acp_client(fake_client_returning(INDEX_STDOUT), async {
+            tool.execute(&json!({})).await
+        })
+        .await
+        .unwrap();
+        assert!(out.contains("You MUST use this"), "got: {out}");
+        assert!(!out.contains("think first"), "got: {out}");
     }
 
     #[test]

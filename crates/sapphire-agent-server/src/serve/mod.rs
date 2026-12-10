@@ -2500,21 +2500,29 @@ pub(crate) fn visible_tool_predicate(
         // never offered without a client no matter what the host switch
         // says: there is nothing on this machine for them to mean. The
         // three lifecycle tools have no agent-side handle store (see
-        // `client_tools`), and every skill tool resolves its directory by
-        // running a script on the editor (`src/tools/skill_tools.rs`) —
-        // ACP has no list, glob or stat, so even the read-only `skill`
-        // needs that terminal.
+        // `client_tools`), and the three that change the skills directory
+        // run git on the editor (`src/tools/skill_tools.rs`).
         if matches!(
             name,
             "shell_start"
                 | "shell_output"
                 | "shell_kill"
-                | "skill"
                 | "skill_install"
                 | "skill_update"
                 | "skill_uninstall"
         ) {
             return has_client && client_terminal;
+        }
+
+        // `skill` has both bodies. With an editor it indexes the editor's
+        // checkout by running a script there — ACP has no list, glob or
+        // stat, so that takes the terminal; with none (a channel, an
+        // autonomous or heartbeat turn) it reads the server's own skills
+        // directory itself, needing neither the terminal nor the host
+        // switch. An editor without a terminal gets neither: the host's
+        // directory would name paths its file tools cannot reach.
+        if name == "skill" {
+            return !has_client || client_terminal;
         }
 
         // Everything else survived the gate. With no client that is the
@@ -8035,30 +8043,31 @@ type = "mock"
     }
 
     /// Channels reach `visible_tool_predicate` with every client flag
-    /// false (see `src/agent.rs`), so gating on the terminal capability
-    /// is also what keeps skills off Matrix and Discord — the same rule
-    /// as before #270, and it has to stay true now that the seven unified
-    /// names *are* offered there when host access is on. A skill tool has
-    /// no agent-side body either: it resolves a directory on the editor's
-    /// machine.
+    /// false (see `src/agent.rs`), and so do autonomous turns. With no
+    /// editor, `skill` reads the server host's own skills directory, so it
+    /// is offered there — whatever the host switch says, since it reads
+    /// that directory itself rather than through the host file tools.
+    /// The three that change the directory run on the editor's machine,
+    /// and stay editor-only. An editor without a terminal gets none: its
+    /// skills are on its own machine, which only a terminal can index,
+    /// and the host's would name paths its file tools cannot reach.
     #[test]
-    fn skill_tools_need_a_client_with_a_terminal() {
-        let none = visible_tool_predicate(false, false, false, false, false, false);
-        for t in ["skill", "skill_install", "skill_update", "skill_uninstall"] {
-            assert!(!none(t), "{t} offered with no client");
-        }
-        // And the host switch does not change that: it speaks for the
-        // agent's own disk, which is not where these run.
-        let none_host_on = visible_tool_predicate(true, true, false, false, false, false);
-        for t in ["skill", "skill_install", "skill_update", "skill_uninstall"] {
-            assert!(!none_host_on(t), "{t} offered with no client");
+    fn skill_loads_without_a_client_and_changes_need_an_editor_terminal() {
+        for host in [false, true] {
+            let none = visible_tool_predicate(host, host, false, false, false, false);
+            assert!(none("skill"), "skill hidden with no client (host {host})");
+            for t in ["skill_install", "skill_update", "skill_uninstall"] {
+                assert!(!none(t), "{t} offered with no client (host {host})");
+            }
         }
         let full = visible_tool_predicate(false, false, true, true, true, true);
         for t in ["skill", "skill_install", "skill_update", "skill_uninstall"] {
             assert!(full(t), "{t} hidden from a fully capable editor");
         }
         let no_term = visible_tool_predicate(false, false, true, true, true, false);
-        assert!(!no_term("skill"), "skill offered without a terminal");
+        for t in ["skill", "skill_install", "skill_update", "skill_uninstall"] {
+            assert!(!no_term(t), "{t} offered to an editor without a terminal");
+        }
     }
 
     /// The avatar tools are no capability an editor or a host switch can

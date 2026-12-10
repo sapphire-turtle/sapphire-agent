@@ -24,7 +24,7 @@ A personal AI assistant agent that works on file-based, local-first [`sapphire-f
 - **Ambient audio ingest**: optional always-on capture from a wearable/pendant device — `POST /audio/ingest` takes raw audio (metadata in query params, no JSON/base64 framing) from a bearer-authenticated device, re-gates it, transcribes it, attributes it to a speaker against reference audio curated in the workspace, and stores the transcript outside the workspace. Records without answering: nothing in this path starts an LLM turn. `transcript_read`, `speaker_candidates` and `speaker_promote` expose the result as agent tools. Disabled by default — enable via `[ambient].enabled = true`; see `config.example.toml`.
 - **Agent-to-agent**: `/a2a` endpoint speaks the v1 A2A protocol (JSON-RPC `SendMessage`, AgentCard) with per-device bearer-token auth — enable via `[a2a].enabled = true`.
 - **Subagents**: `<workspace>/agents/<name>.md` definitions the main agent can delegate a task to via the `subagent` tool — its own system prompt, its own tool loop, only the final answer comes back, it can be resumed by handle for a later round, and a delegated agent can itself delegate up to `[tools.subagent] max_depth` deep. See [Subagents](#subagents) below.
-- **Skills**: written procedures (planning, TDD, debugging, code review, …) loaded on request from a checkout on the *editor's* machine, over ACP. Requires an ACP client that declared terminal support — off entirely for Matrix, Discord, Telegram, and voice. See [Skills](#skills) below.
+- **Skills**: written procedures (planning, TDD, debugging, code review, …) loaded on request — over ACP from a checkout on the *editor's* machine (the editor must declare terminal support), and in chat channels, voice, autonomous and heartbeat sessions from one on the *server's* machine. See [Skills](#skills) below.
 - **Editor integration**: Zed (or any ACP client) drives the running agent over the Agent Client Protocol — on the agent's own machine by starting `sapphire-agent acp` (stdio, relayed to the running agent over its local IPC endpoint), from elsewhere over the `/acp` WebSocket endpoint (`[acp].enabled = true`); see [Zed / ACP](#zed--acp) below.
 - **Commands**:
   - `sapphire-agent serve` — start the agent: channel listeners and the local IPC endpoint, plus the JSON-RPC HTTP API (`/rpc`, `/a2a`, `/acp`) when `[serve]` is configured (HTTP is off by default). With no usable config (a new host, say) it runs the IPC endpoint alone, so `workspace init --sync --remote-workspace <name>` can fetch the workspace and its `.sapphire-agent/config.toml`; it restarts into the agent once either config changes
@@ -1079,27 +1079,31 @@ afterwards with `session_read`.
 
 A skill is a written procedure for a kind of work — planning, TDD,
 debugging, code review, finishing a branch — that the model can pull up and
-follow instead of improvising. Skills come from a checkout that lives on the
-**editor's** machine, not this agent's: this crate has no lib and no
-built-in skill content of its own, and the checkout is intended to be
+follow instead of improvising. In an ACP session skills come from a checkout
+on the **editor's** machine; in a session with no editor — a chat channel
+(Matrix, Discord, Telegram), voice, an autonomous or heartbeat turn — they
+come from a checkout on the **server's** machine. This crate has no built-in
+skill content of its own, and the checkout is intended to be
 [obra/superpowers](https://github.com/obra/superpowers) or a compatible
 directory, though nothing here names that project in code.
 
-**Skills require an ACP client whose editor declared terminal support.**
+**With an editor, skills require that it declared terminal support.**
 There is no ACP call to list a directory — no list, glob or stat exists in
-the agent→client surface — so resolving and indexing the skills directory
-always runs a shell script on the client over its terminal capability. That
-makes every skill tool, including the read-only `skill`, depend on it. In
-practice this means Matrix, Discord, Telegram, and voice never see any skill tool at
-all: `Agent::handle_message` (`src/agent.rs`) passes every client
-capability flag as `false`, and `src/agent.rs` is not touched by this
-feature. Enforcement is in two places, deliberately:
+the agent→client surface — so resolving and indexing the editor's skills
+directory always runs a shell script on the client over its terminal
+capability. An editor without one is offered no skill tool: the server's
+directory would name paths its file tools cannot reach.
 
-- an arm in `visible_tool_predicate` (`src/serve/mod.rs`) gating
-  `skill`/`skill_install`/`skill_update`/`skill_uninstall` on
-  `has_client && client_terminal` — the same function `src/agent.rs` calls,
-  which is what closes off the channel transports without editing that
-  file;
+**With no editor, only `skill` is offered**, reading the server's own
+directory (see below) with no shell and no host access needed. The three
+tools that change the directory (`skill_install`, `skill_update`,
+`skill_uninstall`) stay editor-only: on the server, put a checkout in place
+by hand. Enforcement is in two places, deliberately:
+
+- an arm in `visible_tool_predicate` (`src/serve/mod.rs`) — the same
+  function `src/agent.rs` calls for the channels — offering `skill` with no
+  client or with a terminal-capable one, and the other three only with the
+  latter;
 - a per-namespace switch composed at the `run_llm_turn` call site
   (`src/serve/mod.rs`), layered on top, so skills can be off for a
   namespace even on a fully client-capable ACP connection.
@@ -1128,6 +1132,17 @@ directory and index are cached per ACP session (keyed by
 subagent's own nested tool call) always re-resolves rather than risking a
 shared cache entry.
 
+A session with no editor looks in the same places **on the server's
+machine**, first existing wins: `$SAPPHIRE_AGENT_SKILLS_DIR` as the server
+process sees it (set it in the service's environment), then the server
+user's data directory — `%APPDATA%\sapphire-agent\skills`,
+`~/Library/Application Support/sapphire-agent/skills`, or
+`${XDG_DATA_HOME:-~/.local/share}/sapphire-agent/skills`. It is read natively
+rather than by the script (the server may be on Windows) and not cached, so
+a skill copied in shows up on the next call. Its listing and paths are the
+server's; a skill's sibling files are then read with the host file tools,
+which need `[tools] host_access`.
+
 `skill_install`/`skill_update`/`skill_uninstall` resolve the directory
 through a second script rather than this read-only one, because they are
 also the ones allowed to create it — but that script walks the same four
@@ -1150,8 +1165,9 @@ development work and wrong for an everyday conversation:
 skills = true   # default false
 ```
 
-Two gates, both required: this flag, and an ACP client that declared terminal
-support. When the tools are missing, the connection log says which gate is shut
+Over ACP, two gates, both required: this flag, and a client that declared
+terminal support. With no editor, the flag alone (and a skills directory on the
+server). When the tools are missing over ACP, the connection log says which gate is shut
 — every `initialize` records what the client can do:
 
 ```
@@ -1168,7 +1184,7 @@ now warns at startup (see [Keys nothing reads](#keys-nothing-reads)).
 
 | Tool | `ToolKind` | Does |
 |---|---|---|
-| `skill()` / `skill(name)` | `Read` | No argument: lists every skill's name and description. With a name: returns that skill's `SKILL.md` body, prefixed with the skill's absolute directory on the editor's machine (skills reference sibling files by relative path — `./implementer-prompt.md`, `references/…` — so the model needs to be told where it is to resolve those). |
+| `skill()` / `skill(name)` | `Read` | No argument: lists every skill's name and description. With a name: returns that skill's `SKILL.md` body, prefixed with the skill's absolute directory on the editor's machine — or the server's, with no editor (skills reference sibling files by relative path — `./implementer-prompt.md`, `references/…` — so the model needs to be told where it is to resolve those). |
 | `skill_install(url)` | `Execute` | `git clone`s an `https://` URL into the skills directory. Refuses if that source is already installed. |
 | `skill_update(name?)` | `Execute` | `git pull --ff-only` on one installed source, or on every installed source when `name` is omitted; one entry failing does not stop the rest. |
 | `skill_uninstall(name)` | `Delete` | Removes one installed source. **No `force` parameter exists.** A checkout with uncommitted local changes is always refused — full stop, no override — and the person resolves it themselves (`git stash`, a commit, or their own `rm -rf`) on their own machine. This is deliberate: `ToolKind::Delete` is *allowed* rather than asked about under `Origin::Acp(AcceptEdits)` (unlike `Execute`, which is asked), so a model-settable `force` would let the model discard someone's uncommitted edits with nobody asked. |
