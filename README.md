@@ -1133,11 +1133,10 @@ subagent's own nested tool call) always re-resolves rather than risking a
 shared cache entry.
 
 A session with no editor looks in the same places **on the server's
-machine**, first existing wins: `$SAPPHIRE_AGENT_SKILLS_DIR` as the server
-process sees it (set it in the service's environment), then the server
-user's data directory — `%APPDATA%\sapphire-agent\skills`,
-`~/Library/Application Support/sapphire-agent/skills`, or
-`${XDG_DATA_HOME:-~/.local/share}/sapphire-agent/skills`. It is read natively
+machine**, first existing wins: the four above, in that order and on every
+platform, with the variables as the server process sees them (set
+`SAPPHIRE_AGENT_SKILLS_DIR` in the service's environment), then — on Windows,
+where `HOME` is usually unset — the server user's data directory. It is read natively
 rather than by the script (the server may be on Windows) and not cached, so
 a skill copied in shows up on the next call. It indexes what the script
 would — dot-named folders skipped, and of two skills sharing a name, the

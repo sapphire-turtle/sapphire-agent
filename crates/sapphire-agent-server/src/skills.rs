@@ -208,22 +208,48 @@ pub fn parse_index(stdout: &str) -> Result<SkillIndex> {
 }
 
 /// The skills directories a turn with no editor looks in, on the server's
-/// own machine, in order: `$SAPPHIRE_AGENT_SKILLS_DIR`, then
-/// `<data dir>/sapphire-agent/skills`.
+/// own machine, in order.
 ///
-/// The same candidates `RESOLVE_AND_INDEX_SH` tries on an editor's
-/// machine: `directories`' data dir *is* `%APPDATA%` on Windows,
-/// `~/Library/Application Support` on macOS and
-/// `${XDG_DATA_HOME:-~/.local/share}` elsewhere — the three the script
-/// tries in turn, since it cannot ask which platform it is on. An empty
-/// override is skipped, as the script skips it.
+/// The candidates `RESOLVE_AND_INDEX_SH` tries on an editor's machine, in
+/// its order and on every platform, as it does:
+/// `$SAPPHIRE_AGENT_SKILLS_DIR`, `$APPDATA/…`,
+/// `$HOME/Library/Application Support/…`, then
+/// `${XDG_DATA_HOME:-$HOME/.local/share}/…`, each skipped when the
+/// variable it is built from is unset or empty — so a checkout the editor
+/// script finds on a machine is found by the server there too. Last, if
+/// not already listed, `directories`' data dir, which Windows resolves
+/// without `HOME`.
 pub fn host_skills_dirs() -> Vec<std::path::PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(d) = std::env::var_os("SAPPHIRE_AGENT_SKILLS_DIR").filter(|v| !v.is_empty()) {
+    let data_dir = directories::BaseDirs::new().map(|b| b.data_dir().to_path_buf());
+    host_skills_dirs_from(|k| std::env::var_os(k).filter(|v| !v.is_empty()), data_dir)
+}
+
+fn host_skills_dirs_from(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    data_dir: Option<std::path::PathBuf>,
+) -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let skills = |base: PathBuf| base.join("sapphire-agent").join("skills");
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(d) = var("SAPPHIRE_AGENT_SKILLS_DIR") {
         dirs.push(d.into());
     }
-    if let Some(base) = directories::BaseDirs::new() {
-        dirs.push(base.data_dir().join("sapphire-agent").join("skills"));
+    if let Some(a) = var("APPDATA") {
+        dirs.push(skills(a.into()));
+    }
+    let home = var("HOME").map(PathBuf::from);
+    if let Some(h) = &home {
+        dirs.push(skills(h.join("Library").join("Application Support")));
+    }
+    if let Some(x) = var("XDG_DATA_HOME") {
+        dirs.push(skills(x.into()));
+    } else if let Some(h) = &home {
+        dirs.push(skills(h.join(".local").join("share")));
+    }
+    if let Some(d) = data_dir.map(skills)
+        && !dirs.contains(&d)
+    {
+        dirs.push(d);
     }
     dirs
 }
@@ -565,6 +591,70 @@ mod tests {
         assert_eq!(
             shown_with_home(elsewhere, None),
             elsewhere.display().to_string()
+        );
+    }
+
+    /// The server tries what the editor script tries, in its order, on
+    /// every platform: a checkout under the XDG path on a Mac is found by
+    /// both.
+    #[test]
+    fn host_candidates_match_the_editor_script() {
+        use std::path::PathBuf;
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            }
+        };
+        let s = |p: &str| PathBuf::from(p).join("sapphire-agent").join("skills");
+
+        let all = host_skills_dirs_from(
+            env(&[
+                ("SAPPHIRE_AGENT_SKILLS_DIR", "/o"),
+                ("APPDATA", "/a"),
+                ("HOME", "/h"),
+                ("XDG_DATA_HOME", "/x"),
+            ]),
+            None,
+        );
+        assert_eq!(
+            all,
+            vec![
+                PathBuf::from("/o"),
+                s("/a"),
+                PathBuf::from("/h")
+                    .join("Library")
+                    .join("Application Support")
+                    .join("sapphire-agent")
+                    .join("skills"),
+                s("/x"),
+            ]
+        );
+
+        // A Mac: HOME only. The XDG fallback is tried after Application
+        // Support, and the data dir, already listed, is not repeated.
+        let mac_data = PathBuf::from("/h")
+            .join("Library")
+            .join("Application Support");
+        let mac = host_skills_dirs_from(env(&[("HOME", "/h")]), Some(mac_data.clone()));
+        assert_eq!(
+            mac,
+            vec![
+                mac_data.join("sapphire-agent").join("skills"),
+                PathBuf::from("/h")
+                    .join(".local")
+                    .join("share")
+                    .join("sapphire-agent")
+                    .join("skills"),
+            ]
+        );
+
+        // No variables at all: only the data dir.
+        assert_eq!(
+            host_skills_dirs_from(env(&[]), Some(PathBuf::from("/d"))),
+            vec![s("/d")]
         );
     }
 
