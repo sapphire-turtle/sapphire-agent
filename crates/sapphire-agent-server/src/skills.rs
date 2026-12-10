@@ -10,8 +10,8 @@
 //! and the validators used by `skill_install`/`skill_uninstall`.
 //!
 //! A session with no editor reads the server's own skills directory
-//! instead: `host_skills_dirs` and `resolve_host_index`, the same
-//! candidates and the same parser, run natively on this machine.
+//! instead: one fixed directory (`host_skills_dir`), created when missing
+//! and indexed natively with the same parser (`open_host_index`).
 
 use anyhow::{Context, Result, bail};
 
@@ -207,51 +207,16 @@ pub fn parse_index(stdout: &str) -> Result<SkillIndex> {
     Ok(SkillIndex { dir, skills })
 }
 
-/// The skills directories a turn with no editor looks in, on the server's
-/// own machine, in order.
+/// The skills directory a turn with no editor reads, on the server's own
+/// machine: `<data dir>/sapphire-agent/skills`, beside the agent's other
+/// data (`~/.local/share/sapphire-agent/skills` on Linux).
 ///
-/// The candidates `RESOLVE_AND_INDEX_SH` tries on an editor's machine, in
-/// its order and on every platform, as it does:
-/// `$SAPPHIRE_AGENT_SKILLS_DIR`, `$APPDATA/…`,
-/// `$HOME/Library/Application Support/…`, then
-/// `${XDG_DATA_HOME:-$HOME/.local/share}/…`, each skipped when the
-/// variable it is built from is unset or empty — so a checkout the editor
-/// script finds on a machine is found by the server there too. Last, if
-/// not already listed, `directories`' data dir, which Windows resolves
-/// without `HOME`.
-pub fn host_skills_dirs() -> Vec<std::path::PathBuf> {
-    let data_dir = directories::BaseDirs::new().map(|b| b.data_dir().to_path_buf());
-    host_skills_dirs_from(|k| std::env::var_os(k).filter(|v| !v.is_empty()), data_dir)
-}
-
-fn host_skills_dirs_from(
-    var: impl Fn(&str) -> Option<std::ffi::OsString>,
-    data_dir: Option<std::path::PathBuf>,
-) -> Vec<std::path::PathBuf> {
-    use std::path::PathBuf;
-    let skills = |base: PathBuf| base.join("sapphire-agent").join("skills");
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(d) = var("SAPPHIRE_AGENT_SKILLS_DIR") {
-        dirs.push(d.into());
-    }
-    if let Some(a) = var("APPDATA") {
-        dirs.push(skills(a.into()));
-    }
-    let home = var("HOME").map(PathBuf::from);
-    if let Some(h) = &home {
-        dirs.push(skills(h.join("Library").join("Application Support")));
-    }
-    if let Some(x) = var("XDG_DATA_HOME") {
-        dirs.push(skills(x.into()));
-    } else if let Some(h) = &home {
-        dirs.push(skills(h.join(".local").join("share")));
-    }
-    if let Some(d) = data_dir.map(skills)
-        && !dirs.contains(&d)
-    {
-        dirs.push(d);
-    }
-    dirs
+/// One fixed place, unlike `RESOLVE_AND_INDEX_SH`'s candidates: that
+/// script runs on an editor's machine and cannot tell which platform it
+/// is on, so it tries each one's convention in turn. The server knows its
+/// own. `None` only on a host with no home directory.
+pub fn host_skills_dir() -> Option<std::path::PathBuf> {
+    directories::BaseDirs::new().map(|b| b.data_dir().join(crate::APP_CTX.app_name).join("skills"))
 }
 
 /// Index `dir` on this machine: `RESOLVE_AND_INDEX_SH`'s `emit`, in Rust.
@@ -338,26 +303,11 @@ fn shown_with_home(path: &std::path::Path, home: Option<&std::path::Path>) -> St
     }
 }
 
-/// Index the first of `candidates` that is a directory.
-pub fn resolve_host_index(candidates: &[std::path::PathBuf]) -> Result<SkillIndex> {
-    match candidates.iter().find(|d| d.is_dir()) {
-        Some(dir) => index_host_dir(dir),
-        None => {
-            let tried: Vec<String> = candidates.iter().map(|d| shown(d)).collect();
-            bail!(
-                "no skills directory found on the server's machine (this session has no \
-                 editor, so skills come from the server). Tried: {}. Create one there, \
-                 one subdirectory per skill with a SKILL.md in it (or a checkout of a skill \
-                 source), or set SAPPHIRE_AGENT_SKILLS_DIR for the server to an existing \
-                 checkout.",
-                if tried.is_empty() {
-                    "nothing (no data directory on this host)".to_string()
-                } else {
-                    tried.join(", ")
-                }
-            )
-        }
-    }
+/// Index `dir`, creating it (empty) first if it is not there yet, so a
+/// server that has never had a skill lists none rather than failing.
+pub fn open_host_index(dir: &std::path::Path) -> Result<SkillIndex> {
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", shown(dir)))?;
+    index_host_dir(dir)
 }
 
 /// Parse the output of [`RESOLVE_OR_CREATE_SH`]: a single
@@ -600,95 +550,19 @@ mod tests {
         );
     }
 
-    /// The server tries what the editor script tries, in its order, on
-    /// every platform: a checkout under the XDG path on a Mac is found by
-    /// both.
     #[test]
-    fn host_candidates_match_the_editor_script() {
-        use std::path::PathBuf;
-        let env = |pairs: &'static [(&'static str, &'static str)]| {
-            move |k: &str| {
-                pairs
-                    .iter()
-                    .find(|(n, _)| *n == k)
-                    .map(|(_, v)| std::ffi::OsString::from(v))
-            }
-        };
-        let s = |p: &str| PathBuf::from(p).join("sapphire-agent").join("skills");
-
-        let all = host_skills_dirs_from(
-            env(&[
-                ("SAPPHIRE_AGENT_SKILLS_DIR", "/o"),
-                ("APPDATA", "/a"),
-                ("HOME", "/h"),
-                ("XDG_DATA_HOME", "/x"),
-            ]),
-            None,
-        );
-        assert_eq!(
-            all,
-            vec![
-                PathBuf::from("/o"),
-                s("/a"),
-                PathBuf::from("/h")
-                    .join("Library")
-                    .join("Application Support")
-                    .join("sapphire-agent")
-                    .join("skills"),
-                s("/x"),
-            ]
-        );
-
-        // A Mac: HOME only. The XDG fallback is tried after Application
-        // Support, and the data dir, already listed, is not repeated.
-        let mac_data = PathBuf::from("/h")
-            .join("Library")
-            .join("Application Support");
-        let mac = host_skills_dirs_from(env(&[("HOME", "/h")]), Some(mac_data.clone()));
-        assert_eq!(
-            mac,
-            vec![
-                mac_data.join("sapphire-agent").join("skills"),
-                PathBuf::from("/h")
-                    .join(".local")
-                    .join("share")
-                    .join("sapphire-agent")
-                    .join("skills"),
-            ]
-        );
-
-        // No variables at all: only the data dir.
-        assert_eq!(
-            host_skills_dirs_from(env(&[]), Some(PathBuf::from("/d"))),
-            vec![s("/d")]
-        );
+    fn the_host_directory_is_created_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("a").join("skills");
+        let idx = open_host_index(&missing).unwrap();
+        assert!(missing.is_dir());
+        assert!(idx.skills.is_empty());
     }
 
     #[test]
-    fn the_host_index_takes_the_first_candidate_that_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        let second = dir.path().join("second");
-        write_skill(&second.join("x/SKILL.md"), "name: x", "");
-        let first_missing = dir.path().join("missing");
-
-        let idx = resolve_host_index(&[first_missing, second.clone()]).unwrap();
-        assert_eq!(std::path::Path::new(&idx.dir), second);
-        assert_eq!(idx.skills.len(), 1);
-    }
-
-    #[test]
-    fn no_host_directory_is_reported_with_where_to_put_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("missing");
-        let err = resolve_host_index(std::slice::from_ref(&missing))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("server's machine"), "got: {err}");
-        assert!(
-            err.contains(&shown(&missing)),
-            "names the directory it looked in: {err}"
-        );
-        assert!(err.contains("SAPPHIRE_AGENT_SKILLS_DIR"), "got: {err}");
+    fn the_host_directory_is_under_the_agents_data_dir() {
+        let Some(d) = host_skills_dir() else { return };
+        assert!(d.ends_with(std::path::Path::new("sapphire-agent").join("skills")));
     }
 
     #[test]

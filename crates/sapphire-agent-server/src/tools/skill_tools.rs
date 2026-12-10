@@ -107,11 +107,9 @@ pub struct SkillTool {
     /// cross-editor collision this map exists to close, if two
     /// different sessions' subagents both hit it.
     cache: Mutex<HashMap<String, Arc<SkillIndex>>>,
-    /// Where a turn with no editor looks for skills on this host, in
-    /// order. `None`: `crate::skills::host_skills_dirs()`, read at each
-    /// call so a `SAPPHIRE_AGENT_SKILLS_DIR` set by the service manager
-    /// is the one in force. Fixed only by tests.
-    host_dirs: Option<Vec<std::path::PathBuf>>,
+    /// Where a turn with no editor reads skills on this host. `None`:
+    /// `crate::skills::host_skills_dir()`. Fixed only by tests.
+    host_dir: Option<std::path::PathBuf>,
 }
 
 impl SkillTool {
@@ -119,15 +117,15 @@ impl SkillTool {
         Self {
             spec: build_spec(),
             cache: Mutex::new(HashMap::new()),
-            host_dirs: None,
+            host_dir: None,
         }
     }
 
-    /// A tool whose no-editor turns look only in `dirs`.
+    /// A tool whose no-editor turns read `dir`.
     #[cfg(test)]
-    pub fn with_host_dirs(dirs: Vec<std::path::PathBuf>) -> Self {
+    pub fn with_host_dir(dir: std::path::PathBuf) -> Self {
         Self {
-            host_dirs: Some(dirs),
+            host_dir: Some(dir),
             ..Self::new()
         }
     }
@@ -329,11 +327,12 @@ impl Tool for SkillTool {
         // the server's own skills directory. An editor, when there is one,
         // wins: its skills sit beside the files its own tools reach.
         let Some(client) = current_acp_client() else {
-            let dirs = self
-                .host_dirs
+            let dir = self
+                .host_dir
                 .clone()
-                .unwrap_or_else(crate::skills::host_skills_dirs);
-            return tokio::task::spawn_blocking(move || load_from_host(&dirs, name.as_deref()))
+                .or_else(crate::skills::host_skills_dir)
+                .context("this host has no home directory to keep skills in")?;
+            return tokio::task::spawn_blocking(move || load_from_host(&dir, name.as_deref()))
                 .await
                 .context("reading the server's skills directory")?;
         };
@@ -366,8 +365,8 @@ fn find_skill<'a>(index: &'a SkillIndex, name: &str) -> Result<&'a SkillEntry> {
     })
 }
 
-/// `skill` with no editor: list or load from the first of `dirs` on this
-/// host. Not cached, unlike the editor's index: a directory read costs
+/// `skill` with no editor: list or load from `dir` on this host, created
+/// empty if it is not there yet. Not cached, unlike the editor's index: a directory read costs
 /// less than a round trip, and a skill copied in by hand shows up at once
 /// with nothing to invalidate.
 ///
@@ -375,8 +374,8 @@ fn find_skill<'a>(index: &'a SkillIndex, name: &str) -> Result<&'a SkillEntry> {
 /// this machine's paths, `\`-separated on Windows. What is shown goes
 /// through `skills::shown` (`~/…` under the home directory), which the
 /// host file tools take for a skill's sibling files.
-fn load_from_host(dirs: &[std::path::PathBuf], name: Option<&str>) -> Result<String> {
-    let mut index = crate::skills::resolve_host_index(dirs)?;
+fn load_from_host(dir: &std::path::Path, name: Option<&str>) -> Result<String> {
+    let mut index = crate::skills::open_host_index(dir)?;
     let Some(name) = name else {
         index.dir = crate::skills::shown(std::path::Path::new(&index.dir));
         return Ok(format_list(&index));
@@ -1304,7 +1303,7 @@ mod tests {
     #[tokio::test]
     async fn with_no_editor_the_host_directory_is_listed() {
         let dir = host_skills();
-        let out = SkillTool::with_host_dirs(vec![dir.path().to_path_buf()])
+        let out = SkillTool::with_host_dir(dir.path().to_path_buf())
             .execute(&json!({}))
             .await
             .unwrap();
@@ -1314,7 +1313,7 @@ mod tests {
     #[tokio::test]
     async fn with_no_editor_a_skill_loads_from_the_host_with_its_directory() {
         let dir = host_skills();
-        let out = SkillTool::with_host_dirs(vec![dir.path().to_path_buf()])
+        let out = SkillTool::with_host_dir(dir.path().to_path_buf())
             .execute(&json!({"name": "brainstorming"}))
             .await
             .unwrap();
@@ -1338,7 +1337,7 @@ mod tests {
     #[tokio::test]
     async fn with_no_editor_an_unknown_name_lists_what_exists() {
         let dir = host_skills();
-        let err = SkillTool::with_host_dirs(vec![dir.path().to_path_buf()])
+        let err = SkillTool::with_host_dir(dir.path().to_path_buf())
             .execute(&json!({"name": "nope"}))
             .await
             .unwrap_err()
@@ -1351,7 +1350,7 @@ mod tests {
     #[tokio::test]
     async fn an_editor_is_used_even_when_the_host_has_skills() {
         let dir = host_skills();
-        let tool = SkillTool::with_host_dirs(vec![dir.path().to_path_buf()]);
+        let tool = SkillTool::with_host_dir(dir.path().to_path_buf());
         let out = scope_acp_client(fake_client_returning(INDEX_STDOUT), async {
             tool.execute(&json!({})).await
         })

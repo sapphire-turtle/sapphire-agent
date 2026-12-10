@@ -1132,18 +1132,34 @@ directory and index are cached per ACP session (keyed by
 subagent's own nested tool call) always re-resolves rather than risking a
 shared cache entry.
 
-A session with no editor looks in the same places **on the server's
-machine**, first existing wins: the four above, in that order and on every
-platform, with the variables as the server process sees them (set
-`SAPPHIRE_AGENT_SKILLS_DIR` in the service's environment), then — on Windows,
-where `HOME` is usually unset — the server user's data directory. It is read natively
-rather than by the script (the server may be on Windows) and not cached, so
-a skill copied in shows up on the next call. It indexes what the script
-would — dot-named folders skipped, and of two skills sharing a name, the
-same one. Its listing and paths are the server's, shown as `~/…` under the
-server account's home directory so a chat room is not told the account's
-name; a skill's sibling files are then read with the host file tools (which
-take `~/…`), and those need `[tools] host_access`.
+A session with no editor (a chat channel, an autonomous or heartbeat turn,
+an A2A peer) reads **one fixed directory on the server's machine**: the
+server user's data directory plus `sapphire-agent/skills` —
+`~/.local/share/sapphire-agent/skills` on Linux,
+`~/Library/Application Support/sapphire-agent/skills` on macOS,
+`%APPDATA%\sapphire-agent\skills` on Windows. The candidate list above exists
+because the script cannot tell which platform the editor's machine is; the
+server knows its own, so it neither searches nor reads
+`SAPPHIRE_AGENT_SKILLS_DIR`. The directory is created, empty, on first use,
+so a server with no skills lists none rather than failing. It is read
+natively rather than by the script (the server may be on Windows) and not
+cached, so a skill copied in shows up on the next call. It indexes what the
+script would — dot-named folders skipped, and of two skills sharing a name,
+the same one. Its listing and paths are the server's, shown as `~/…` under
+the server account's home directory so a chat room is not told the
+account's name; a skill's sibling files are then read with the host file
+tools (which take `~/…`), and those need `[tools] host_access`.
+
+**What this exposes.** With no editor, `skill` reads that directory itself,
+not through the host file tools, so `[tools] host_access = false` does not
+turn it off. On a memory namespace with `skills = true`, everyone who can
+reach a conversation in that namespace without an editor — every member of
+a chat room bound to it, and every A2A peer — can list the skills there
+and read each `SKILL.md` in full, along with its path under `~/`. It reads
+nothing else: only `<dir>/*/SKILL.md` and `<dir>/*/skills/*/SKILL.md`, by
+name from that index. Keep nothing in that directory you would not show
+those people, or leave `skills` off for namespaces that public rooms or
+peers use.
 
 `skill_install`/`skill_update`/`skill_uninstall` resolve the directory
 through a second script rather than this read-only one, because they are

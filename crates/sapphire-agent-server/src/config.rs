@@ -743,6 +743,11 @@ pub struct MemoryNamespaceConfig {
     /// skill tools. Off by default: `using-superpowers` asks the model
     /// to check for a relevant skill before answering at all, which is
     /// right for development and wrong for an ordinary conversation.
+    ///
+    /// With no editor (chat rooms, A2A peers, autonomous and heartbeat
+    /// turns) `skill` reads the server's own skills directory, whatever
+    /// `[tools] host_access` says: everyone who reaches this namespace
+    /// that way can list it and read each `SKILL.md` there.
     #[serde(default)]
     pub skills: bool,
     /// What this namespace holds, in the operator's words. Shown to the
