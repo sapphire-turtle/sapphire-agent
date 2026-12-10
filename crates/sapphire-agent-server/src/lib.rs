@@ -779,7 +779,7 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
             // nothing to load at startup, because the directory is
             // resolved per call — on the editor's machine over ACP, or
             // on this one for a turn with no editor.
-            // `visible_tool_predicate` plus the namespace switch decide
+            // `visible_tool_predicate` plus the permission profile decide
             // whether it is ever offered.
             //
             // `skill_install`/`skill_update`/`skill_uninstall` share the

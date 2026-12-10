@@ -688,16 +688,14 @@ impl Agent {
         // `file_append`, `file_delete`, `dir_list`, `dir_walk`, `shell`,
         // `image_read`), whose agent-side bodies are what this transport
         // runs. `skill` itself reads the server's own skills directory
-        // here, and like on every other path only where the room's memory
-        // namespace turned skills on.
+        // here, and like on every other path only where the room's
+        // permission profile lists `skills`.
         let fs_enabled = self.config.group_registered(crate::config::ToolGroup::Fs);
         let shell_enabled = self
             .config
             .group_registered(crate::config::ToolGroup::Shell);
         let can_save = fs_enabled && incoming.attachment_owner.is_some();
-        let skills_enabled = self
-            .config
-            .skills_enabled(self.config.namespace_for_session_profile(&profile_name));
+        let skills_enabled = self.config.skills_allowed(&profile_name);
         let base = crate::serve::visible_tool_predicate(
             fs_enabled,
             shell_enabled,
@@ -2715,16 +2713,16 @@ profile = "chat"
     }
 
     /// With no editor a channel can load skills now — but only where the
-    /// room's memory namespace turned them on, as on every other path.
+    /// room's permission profile lists `skills`, as on every other path.
     #[tokio::test]
-    async fn a_channel_offers_skill_only_where_its_namespace_enables_skills() {
+    async fn a_channel_offers_skill_only_where_its_permission_lists_skills() {
         let off = channel_tool_names("[anthropic]\napi_key = \"test\"\n").await;
         assert!(
             !off.contains(&"skill".to_string()),
             "offered with skills off: {off:?}"
         );
         let on = channel_tool_names(
-            "[anthropic]\napi_key = \"test\"\n[memory_namespace.default]\nskills = true\n",
+            "[anthropic]\napi_key = \"test\"\n[permission_profile.default]\ntools = [\"skills\"]\n",
         )
         .await;
         assert!(

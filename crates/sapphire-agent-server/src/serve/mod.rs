@@ -2392,7 +2392,7 @@ pub(crate) struct LlmTurnOutcome {
 
 /// `run_llm_turn`'s tool filter: `base`, with the two per-turn exceptions
 /// it hides (the avatar tools, `ask_human`) decided by what the turn's host
-/// declared, and the skill tools by the namespace switch.
+/// declared, and the skill tools by the permission profile's `skills`.
 fn turn_tool_predicate(
     base: impl Fn(&str) -> bool,
     has_avatar: bool,
@@ -2416,8 +2416,8 @@ fn turn_tool_predicate(
     }
 }
 
-/// The four skill tools, which a memory namespace's `skills` switch
-/// governs on every path: `run_llm_turn` (ACP, autonomous, heartbeat) and
+/// The four skill tools, which `skills` in the session's permission
+/// profile governs on every path: `run_llm_turn` (ACP, autonomous, heartbeat) and
 /// the channels' `Agent::handle_message`.
 pub(crate) fn is_skill_tool(name: &str) -> bool {
     matches!(
@@ -3499,11 +3499,11 @@ pub(crate) async fn run_llm_turn(
     let has_client = progress.acp_client().is_some();
     let (client_fs_read, client_fs_write) = progress.client_fs_caps();
     let client_terminal = progress.client_terminal_cap();
-    // Skills are additionally gated on the turn's namespace, composed
+    // Skills are additionally gated on the session's permission profile, composed
     // here (`turn_tool_predicate`) rather than inside
     // `visible_tool_predicate`; the channels' `Agent::handle_message`
     // applies the same switch to its own filter.
-    let skills_enabled = state.config.skills_enabled(&namespace);
+    let skills_enabled = state.config.skills_allowed(&session_profile);
     let base = visible_tool_predicate(
         fs_enabled,
         shell_enabled,

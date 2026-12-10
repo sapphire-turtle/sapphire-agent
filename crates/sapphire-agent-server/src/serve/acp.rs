@@ -373,7 +373,7 @@ fn terminal_cap_from(caps: &ClientCapabilities) -> bool {
 /// need the terminal one, and through it come all four skill tools
 /// (`visible_tool_predicate`, `src/serve/mod.rs`). When a tool is missing
 /// there are exactly two possible reasons, and this was the invisible
-/// one: the namespace's `skills` flag is in a file the operator can read,
+/// one: the permission profile's `skills` grant is in a file the operator can read,
 /// while the capabilities arrive on the wire and were recorded without
 /// ever being shown. Diagnosing a missing `skill_install` meant reading
 /// the editor's source or guessing.
