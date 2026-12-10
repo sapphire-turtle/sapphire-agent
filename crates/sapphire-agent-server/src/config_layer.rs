@@ -57,6 +57,7 @@ pub const HOST_ONLY_PATHS: &[&[&str]] = &[
     &["tools", "shell"],
     &["tools", "mcp"],
     &["tools", "admin"],
+    &["tools", "skills"],
     &["serve"],
     &["remote_agent"],
 ];

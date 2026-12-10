@@ -1045,9 +1045,9 @@ is true and at least one effective permission profile lists it. Each turn may us
 only the groups listed by its resolved permission profile. The built-in `default`
 permission profile lists `fs` and `mcp`, not `admin` or `skills`; the built-in
 `admin` preset lists every group. An operator-defined section overrides the preset
-of that name. `skills` is the one group with no `[tools.<group>]` host switch:
-listing it in a permission profile is the whole grant (see
-[Enabling skills](#enabling-skills)).
+of that name. `skills` is the one group whose `[tools.<group>]` host switch is
+on by default, so listing it in a permission profile is enough unless the host
+turns it off (see [Enabling skills](#enabling-skills)).
 
 Channel rooms bind a session profile in their `[[discord.rooms]]`, `[[matrix.rooms]]`, or
 `[[telegram.rooms]]` declaration; API keys pin one for ACP, RPC and A2A. Tasks may
@@ -1200,8 +1200,20 @@ The built-in `admin` preset lists `skills`; `default` and `chat` do not.
 `[memory_namespace.<n>].skills`, where the switch used to live, now refuses
 startup with a pointer here.
 
-Over ACP, two gates, both required: the grant, and a client that declared
-terminal support. With no editor, the grant alone. When the tools are missing
+Each host can veto the grant in its own config, whatever a permission profile
+says:
+
+```toml
+[tools.skills]
+enabled = false   # default true
+```
+
+Like every `[tools.<group>]` switch it is host-only: a synced workspace config
+cannot set it, so a permission profile synced from elsewhere cannot expose this
+host's skills directory to its rooms once the host has turned it off.
+
+Over ACP, two gates, both required: the grant (with the host switch on), and a
+client that declared terminal support. With no editor, the grant alone. When the tools are missing
 over ACP, the connection log says which gate is shut
 — every `initialize` records what the client can do:
 

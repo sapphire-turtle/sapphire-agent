@@ -216,8 +216,7 @@ pub enum ToolGroup {
     Shell,
     Mcp,
     Admin,
-    /// The skill tools. No `[tools.skills]` section: the group has no host
-    /// switch, so a permission profile listing it is the whole grant.
+    /// The skill tools. Its `[tools.skills]` host switch is on by default.
     Skills,
 }
 
@@ -1081,6 +1080,9 @@ pub struct ToolsConfig {
     pub shell: ToolGroupConfig,
     #[serde(default)]
     pub mcp: ToolGroupConfig,
+    /// Host-level switch for the skill tools. See [`SkillsToolConfig`].
+    #[serde(default)]
+    pub skills: SkillsToolConfig,
     /// How many tool rounds one turn may spend. See [`ToolRounds`].
     #[serde(default)]
     pub tool_rounds: ToolRounds,
@@ -1185,6 +1187,25 @@ impl Default for SubagentConfig {
 pub struct ToolGroupConfig {
     #[serde(default)]
     pub enabled: bool,
+}
+
+/// Host-level enable switch for the skill tools (`[tools.skills]`).
+///
+/// Enabled by default, unlike the other groups, because a skill grant
+/// already needs `"skills"` in a permission profile. The switch is the
+/// host's veto: `[tools.<group>]` is host-only, so a synced workspace
+/// config that lists `skills` in a permission profile cannot turn them on
+/// where this host's own config set `enabled = false`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SkillsToolConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for SkillsToolConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 /// How many tool rounds a single turn may spend, per route.
@@ -2523,8 +2544,10 @@ api_key = "test"
     /// `[tools] host_access` says: everyone who reaches such a session can
     /// list it and read each `SKILL.md` there.
     pub fn skills_allowed(&self, session_profile: &str) -> bool {
-        self.permission_profile(&self.permission_profile_name_for_session(session_profile))
-            .lists(ToolGroup::Skills)
+        self.group_enabled(ToolGroup::Skills)
+            && self
+                .permission_profile(&self.permission_profile_name_for_session(session_profile))
+                .lists(ToolGroup::Skills)
     }
 
     /// Resolve the memory namespace through a room's declared session-profile
@@ -2598,7 +2621,7 @@ api_key = "test"
             ToolGroup::Shell => self.tools.shell.enabled,
             ToolGroup::Mcp => self.tools.mcp.enabled,
             ToolGroup::Admin => self.tools.admin.enabled,
-            ToolGroup::Skills => true,
+            ToolGroup::Skills => self.tools.skills.enabled,
         }
     }
 
@@ -5100,6 +5123,16 @@ model = "m"
         );
         assert!(cfg.skills_allowed("ops"), "admin preset grants skills");
         assert!(!cfg.skills_allowed("default"));
+    }
+
+    /// `[tools.skills] enabled = false` is the host's veto over any grant.
+    #[test]
+    fn the_host_switch_vetoes_a_skills_grant() {
+        let base =
+            "[anthropic]\napi_key = \"test\"\n[permission_profile.default]\ntools = [\"skills\"]\n";
+        assert!(Config::parse_for_test(base).skills_allowed("default"));
+        let off = Config::parse_for_test(&format!("{base}[tools.skills]\nenabled = false\n"));
+        assert!(!off.skills_allowed("default"));
     }
 
     /// The old namespace switch refuses startup with where it went.
