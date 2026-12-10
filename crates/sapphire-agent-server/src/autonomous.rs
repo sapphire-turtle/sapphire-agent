@@ -49,7 +49,7 @@ use crate::session::{SessionRow, SessionStore};
 use jiff::SignedDuration;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{info, warn};
@@ -67,10 +67,12 @@ use tracing::{info, warn};
 /// are outstanding, so waiting does not spend turns either.
 pub const CONTINUE_PROMPT: &str = "Continue the task. When it is finished, reply with exactly:\nDONE\nIf you are only waiting on background tasks, reply with exactly:\nWAIT";
 
-/// Prepended to `CONTINUE_PROMPT` when a run a restart cut off mid-turn is
-/// resumed: the last turn's tool calls may have half-happened, so the
-/// model has to look before it repeats or skips anything.
-pub const INTERRUPTED_NOTE: &str = "Your previous turn was cut off by a server restart: its last steps may not have finished, or may have finished without being recorded. Check where things stand before you go on.";
+/// Prepended to `CONTINUE_PROMPT` when a run the server stopped inside —
+/// a restart, a crash, a killed process — is resumed: the last turn's tool
+/// calls may have half-happened, so the model has to look before it
+/// repeats or skips anything. Worded for any of those, since which one it
+/// was cannot be told.
+pub const INTERRUPTED_NOTE: &str = "Your previous turn was cut off before it finished: the server stopped mid-turn. Its last steps may not have finished, or may have finished without being recorded. Check where things stand before you go on.";
 
 /// The first line of every user message this loop sends.
 ///
@@ -227,12 +229,17 @@ impl RunRecord {
         }
     }
 
-    fn clear(&self, session_id: &str) {
-        let Some(dir) = &self.dir else { return };
+    /// Remove `session_id`'s record. `false` only when one is there and
+    /// could not be removed.
+    fn clear(&self, session_id: &str) -> bool {
+        let Some(dir) = &self.dir else { return true };
         match std::fs::remove_file(dir.join(session_id)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => warn!("autonomous: cannot clear run record {session_id}: {e}"),
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => {
+                warn!("autonomous: cannot clear run record {session_id}: {e}");
+                false
+            }
         }
     }
 
@@ -275,7 +282,7 @@ const STALE_RECORD: std::time::Duration = std::time::Duration::from_secs(30 * 86
 /// What a resumed run that was cut off mid-turn has on record before its
 /// next user message, when the cut came after its last user message was
 /// saved: a strict chat template refuses two user messages in a row.
-const NO_REPLY: &str = "(No reply: this turn was cut off by a server restart.)";
+const NO_REPLY: &str = "(No reply: the server stopped before this turn finished.)";
 
 /// How `run_task` enters its session.
 enum Entry {
@@ -341,6 +348,15 @@ pub struct AutonomousLoop {
     /// `WAIT` would otherwise be resumed (and spend a turn) every cycle
     /// without limit. Dropped when the session closes.
     turns_run: HashMap<String, usize>,
+    /// Sessions whose record this process wrote and has not cleared — in
+    /// practice, only those whose clearing failed. Such a record names no
+    /// run the server stopped inside, so it is neither resumed as one nor
+    /// given `INTERRUPTED_NOTE`.
+    marked: HashSet<String>,
+    /// Recorded sessions whose task file was missing at the last cycle.
+    /// One is closed only when its file is still missing at the next: a
+    /// sync rewriting the file can make it vanish for a moment.
+    task_file_missing: HashSet<String>,
     /// Which host runs autonomous sessions once the workspace is synced:
     /// the primary device only (`placement`).
     placement: Arc<crate::placement::Placement>,
@@ -368,6 +384,8 @@ impl AutonomousLoop {
             poll,
             not_before: HashMap::new(),
             turns_run: HashMap::new(),
+            marked: HashSet::new(),
+            task_file_missing: HashSet::new(),
             placement: crate::placement::Placement::alone(),
             #[cfg(test)]
             on_session_created: None,
@@ -444,6 +462,11 @@ impl AutonomousLoop {
         let now = Timestamp::now();
         let tasks = load_autonomous_dir(&self.workspace_dir.join("autonomous"));
         if tasks.iter().all(|t| !t.enabled) {
+            // Nothing to run, but records still to tidy: one whose task file
+            // was the last and is gone is closed here, or never.
+            let store = Arc::clone(&self.state.autonomous_session_store);
+            let rows = store.session_rows();
+            let _ = self.interrupted_run(&tasks, &rows, &store).await;
             write_state(&self.workspace_dir, "idle", "no tasks".to_string());
             return Ok(());
         }
@@ -459,7 +482,8 @@ impl AutonomousLoop {
 
         let store = Arc::clone(&self.state.autonomous_session_store);
         let rows = store.session_rows();
-        let bg = &self.state.background;
+        let bg = Arc::clone(&self.state.background);
+        let bg = &*bg;
 
         // A suspended task whose completion has arrived goes first, in
         // priority order. Its cooldown and back-off do not apply: it is
@@ -470,7 +494,7 @@ impl AutonomousLoop {
                 .map(|sid| (t.clone(), sid))
         });
         if let Some((task, sid)) = resume {
-            let interrupted = RunRecord::of(bg).contains(&sid);
+            let interrupted = RunRecord::of(bg).contains(&sid) && !self.marked.contains(&sid);
             return self
                 .run_task(&task, &store, Entry::Completion { sid, interrupted })
                 .await;
@@ -479,7 +503,7 @@ impl AutonomousLoop {
         // Then a run this host was inside when it stopped, also ahead of
         // cooldowns: the cooldown's anchor is that very session, so without
         // this the run would be lost until the cooldown passed.
-        if let Some((task, sid)) = self.interrupted_run(&tasks, &rows, &store) {
+        if let Some((task, sid)) = self.interrupted_run(&tasks, &rows, &store).await {
             info!(
                 "autonomous: {} resuming a run cut off by a restart",
                 task.name
@@ -506,30 +530,27 @@ impl AutonomousLoop {
     /// A record whose session is closed names nothing to resume, and is
     /// cleared. One whose session this store does not have may be another
     /// workspace's server on this host, and is cleared only once it is
-    /// `STALE_RECORD` old. One whose task file is gone is closed and
-    /// cleared: nothing will run that task again. One whose task is
-    /// disabled (or whose file does not parse) waits, as the task would.
-    /// One a later run of the same task has superseded — a newer session,
-    /// or a suspended one — is closed: resuming it would pick up a stale
-    /// context, or put two runs of one task side by side. Of what is left
-    /// (several only if clearing one failed), the first task in loader
-    /// order wins, as in `next_task`; within a task, the newest session.
-    fn interrupted_run(
-        &self,
+    /// `STALE_RECORD` old. One this process wrote itself names no stopped
+    /// run (`marked`). One whose task file is gone — on two cycles in a
+    /// row — is closed and cleared: nothing will run that task again. One
+    /// whose task is disabled (or whose file does not parse) waits, as the
+    /// task would. One a later run of the same task has superseded — a
+    /// newer session, or a suspended one — is closed, with any work it
+    /// still has: resuming it would pick up a stale context, or put two
+    /// runs of one task side by side. One with work outstanding is left to
+    /// the completion that resumes it (`Entry::Completion`). Of what is
+    /// left (several only if clearing one failed), the first task in
+    /// loader order wins, as in `next_task`; within a task, the newest.
+    async fn interrupted_run(
+        &mut self,
         tasks: &[AutonomousTask],
         rows: &[SessionRow],
         store: &SessionStore,
     ) -> Option<(AutonomousTask, String)> {
-        let bg = &self.state.background;
-        let record = RunRecord::of(bg);
+        let bg = Arc::clone(&self.state.background);
+        let record = RunRecord::of(&bg);
         let at = |r: &SessionRow| r.last_at.unwrap_or(r.meta.created_at);
-        let close = |name: &str, sid: &str, why: &str| {
-            info!("autonomous: {name} closing interrupted run {sid}: {why}");
-            if let Err(e) = store.close_session(sid) {
-                warn!("autonomous: cannot close {sid}: {e}");
-            }
-            record.clear(sid);
-        };
+        let mut to_close: Vec<(String, String, &str)> = Vec::new();
         let mut found: Option<(usize, &AutonomousTask, &SessionRow)> = None;
         for sid in record.list() {
             let Some(row) = rows.iter().find(|r| r.meta.session_id == sid) else {
@@ -542,11 +563,7 @@ impl AutonomousLoop {
                 record.clear(&sid);
                 continue;
             }
-            // Its background work is outstanding: a completion resumes it
-            // as a suspended run — a pending task becomes one at restart, a
-            // question when it is answered — and the record still here
-            // tells that resume to add the note (`Entry::Completion`).
-            if bg.has_pending_or_inbox(&sid) {
+            if self.marked.contains(&sid) {
                 continue;
             }
             let name = &row.meta.room_id;
@@ -555,20 +572,30 @@ impl AutonomousLoop {
                     .workspace_dir
                     .join("autonomous")
                     .join(format!("{name}.md"));
-                if !file.exists() {
-                    close(name, &sid, "its task file is gone");
+                if file.exists() {
+                    self.task_file_missing.remove(&sid);
+                } else if !self.task_file_missing.insert(sid.clone()) {
+                    to_close.push((name.clone(), sid, "its task file is gone"));
                 }
                 continue;
             };
+            self.task_file_missing.remove(&sid);
             if !task.enabled {
                 continue;
             }
             let newer = rows
                 .iter()
                 .any(|r| &r.meta.room_id == name && r.meta.session_id != sid && at(r) > at(row));
-            let beside_suspended = suspended_session(task, rows, bg).is_some_and(|s| s != sid);
+            let beside_suspended = suspended_session(task, rows, &bg).is_some_and(|s| s != sid);
             if newer || beside_suspended {
-                close(name, &sid, "a later run superseded it");
+                to_close.push((name.clone(), sid, "a later run superseded it"));
+                continue;
+            }
+            // Its background work is outstanding: a completion resumes it
+            // as a suspended run — a pending task becomes one at restart, a
+            // question when it is answered — and the record still here
+            // tells that resume to add the note (`Entry::Completion`).
+            if bg.has_pending_or_inbox(&sid) {
                 continue;
             }
             let better = found
@@ -577,6 +604,18 @@ impl AutonomousLoop {
             if better {
                 found = Some((idx, task, row));
             }
+        }
+        for (name, sid, why) in to_close {
+            info!("autonomous: {name} closing interrupted run {sid}: {why}");
+            self.task_file_missing.remove(&sid);
+            let withdrawn = bg.cancel_all(&sid);
+            if let Some(consult) = self.state.consult() {
+                consult.withdraw(withdrawn).await;
+            }
+            if let Err(e) = store.close_session(&sid) {
+                warn!("autonomous: cannot close {sid}: {e}");
+            }
+            record.clear(&sid);
         }
         found.map(|(_, t, r)| (t.clone(), r.meta.session_id.clone()))
     }
@@ -641,17 +680,25 @@ impl AutonomousLoop {
         // Recorded until it closes or suspends, so a restart in between
         // finds it (`interrupted_run`).
         RunRecord::of(&self.state.background).mark(&session_id);
+        self.marked.insert(session_id.clone());
 
         if interrupted {
             let last = store
                 .load_session(&session_id)
                 .and_then(|h| h.last().cloned());
             // It had said `DONE` and was cut off before the session closed.
+            // Its whole text, as the live loop reads a turn's final text.
             if let Some(m) = &last
                 && m.role == Role::Assistant
                 && m.parts
                     .iter()
-                    .any(|p| matches!(p, ContentPart::Text(t) if t.trim() == "DONE"))
+                    .filter_map(|p| match p {
+                        ContentPart::Text(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>()
+                    .trim()
+                    == "DONE"
             {
                 self.finish(task, store, &session_id, turns, true, false)
                     .await;
@@ -743,7 +790,9 @@ impl AutonomousLoop {
             // first cycle after a completion arrives resumes it. A `WAIT`
             // with nothing to wait on is an ordinary continue.
             if said_wait && self.state.background.has_pending_or_inbox(&session_id) {
-                RunRecord::of(&self.state.background).clear(&session_id);
+                if RunRecord::of(&self.state.background).clear(&session_id) {
+                    self.marked.remove(&session_id);
+                }
                 info!(
                     "autonomous: {} suspended after {turns} turn(s), waiting on background tasks",
                     task.name
@@ -772,7 +821,9 @@ impl AutonomousLoop {
         capped: bool,
     ) {
         self.turns_run.remove(session_id);
-        RunRecord::of(&self.state.background).clear(session_id);
+        if RunRecord::of(&self.state.background).clear(session_id) {
+            self.marked.remove(session_id);
+        }
         let withdrawn = self.state.background.cancel_all(session_id);
         if let Some(consult) = self.state.consult() {
             consult.withdraw(withdrawn).await;
@@ -1871,7 +1922,8 @@ mod tests {
     }
 
     /// A record whose task file is gone is closed and cleared, not kept
-    /// (and scanned) forever.
+    /// (and scanned) forever — once the file has been missing on two
+    /// cycles in a row.
     #[tokio::test]
     async fn a_record_of_a_removed_task_is_closed_and_cleared() {
         let (state, _dir) = with_registry(vec![response("DONE")]);
@@ -1880,8 +1932,150 @@ mod tests {
 
         let mut lp = AutonomousLoop::new(Arc::clone(&state), None);
         lp.run_cycle().await.unwrap();
+        assert!(
+            !rows_for(&state, "gone")[0].is_closed,
+            "one miss is not gone"
+        );
+        lp.run_cycle().await.unwrap();
 
         assert!(rows_for(&state, "gone")[0].is_closed);
+        assert!(RunRecord::of(&state.background).list().is_empty());
+    }
+
+    /// The same when the removed task was the last one: no enabled task
+    /// left must not mean the record is never looked at again.
+    #[tokio::test]
+    async fn a_record_of_the_last_task_is_closed_when_its_file_is_gone() {
+        let (state, _dir) = with_registry(vec![]);
+        interrupted(&state, "gone", 1, true);
+
+        let mut lp = AutonomousLoop::new(Arc::clone(&state), None);
+        lp.run_cycle().await.unwrap();
+        lp.run_cycle().await.unwrap();
+
+        assert!(rows_for(&state, "gone")[0].is_closed);
+        assert!(RunRecord::of(&state.background).list().is_empty());
+    }
+
+    /// A task file missing on one cycle — a sync rewriting it — and back
+    /// on the next does not lose the run: it is resumed, not closed.
+    #[tokio::test]
+    async fn a_task_file_missing_for_one_cycle_keeps_its_run() {
+        let (state, _dir) = with_registry(vec![response("DONE"), response("DONE")]);
+        write_task(&state, "other", "max_turns: 1\npriority: 200");
+        let sid = interrupted(&state, "a", 1, true);
+
+        let mut lp = AutonomousLoop::new(Arc::clone(&state), None);
+        lp.run_cycle().await.unwrap();
+        assert!(!rows_for(&state, "a")[0].is_closed, "one miss is not gone");
+        write_task(&state, "a", "max_turns: 3");
+        lp.run_cycle().await.unwrap();
+
+        let history = state.autonomous_session_store.load_session(&sid).unwrap();
+        let all: Vec<String> = history.iter().flat_map(texts).collect();
+        assert!(
+            all.iter().any(|t| t.contains(INTERRUPTED_NOTE)),
+            "resumed, not closed as gone: {all:?}"
+        );
+    }
+
+    /// `DONE` on resume means what it means live: the whole final text,
+    /// not one of several text parts.
+    #[tokio::test]
+    async fn done_among_other_text_is_not_a_finished_run() {
+        let (state, _dir) = with_registry(vec![response("DONE")]);
+        write_task(&state, "a", "max_turns: 3");
+        let sid = interrupted(&state, "a", 1, true);
+        state
+            .autonomous_session_store
+            .append(
+                &sid,
+                &ChatMessage {
+                    parts: vec![
+                        ContentPart::Text("Step 3 of 5 complete.".to_string()),
+                        ContentPart::Text("DONE".to_string()),
+                    ],
+                    ..ChatMessage::assistant("")
+                },
+            )
+            .unwrap();
+        let before = state
+            .autonomous_session_store
+            .load_session(&sid)
+            .unwrap()
+            .len();
+
+        let mut lp = AutonomousLoop::new(Arc::clone(&state), None);
+        lp.run_cycle().await.unwrap();
+
+        let after = state
+            .autonomous_session_store
+            .load_session(&sid)
+            .unwrap()
+            .len();
+        assert!(after > before, "a turn was taken");
+    }
+
+    /// A record this very process wrote and could not clear is no
+    /// restart: the completion that resumes the run adds no note.
+    #[tokio::test]
+    async fn a_record_this_process_left_adds_no_note() {
+        let (state, _dir) = with_registry(vec![response("WAIT"), response("DONE")]);
+        write_task(&state, "a", "max_turns: 3");
+        let (mut lp, seen) = loop_registering(&state, "a");
+        lp.run_cycle().await.unwrap();
+        let (sid, id) = seen.lock().unwrap().clone().unwrap();
+        // As if clearing it on suspend had failed: the record stays, and so
+        // does this process's note that it wrote it.
+        RunRecord::of(&state.background).mark(&sid);
+        lp.marked.insert(sid.clone());
+        assert!(state.background.complete(&sid, &id, finished()));
+
+        lp.run_cycle().await.unwrap();
+
+        let history = state.autonomous_session_store.load_session(&sid).unwrap();
+        let all: Vec<String> = history.iter().flat_map(texts).collect();
+        assert!(
+            !all.iter().any(|t| t.contains(INTERRUPTED_NOTE)),
+            "no note without a restart: {all:?}"
+        );
+    }
+
+    /// A recorded run with work outstanding, beside a newer suspended run
+    /// of its task, is never the one a completion resumes: it is closed,
+    /// and its work cancelled, rather than left open forever.
+    #[tokio::test]
+    async fn a_recorded_run_with_work_beside_a_suspended_one_is_closed() {
+        let (state, _dir) = with_registry(vec![]);
+        write_task(&state, "a", "max_turns: 3");
+        let kind = || crate::background::TaskKind::Subagent {
+            agent: "worker".to_string(),
+            handle: "h".to_string(),
+        };
+        let old = interrupted(&state, "a", 1, true);
+        let id = state
+            .background
+            .register(&old, kind(), "worker".to_string())
+            .unwrap();
+        assert!(state.background.complete(&old, &id, finished()));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let newer = interrupted(&state, "a", 1, false);
+        state
+            .background
+            .register(&newer, kind(), "worker".to_string())
+            .unwrap();
+
+        let mut lp = AutonomousLoop::new(Arc::clone(&state), None);
+        lp.run_cycle().await.unwrap();
+
+        let rows = rows_for(&state, "a");
+        let row = |sid: &str| rows.iter().find(|r| r.meta.session_id == sid).unwrap();
+        assert!(row(&old).is_closed, "the stray run is closed");
+        assert!(
+            !state.background.has_pending_or_inbox(&old),
+            "its work is dropped"
+        );
+        assert!(!row(&newer).is_closed, "the suspended run is untouched");
         assert!(RunRecord::of(&state.background).list().is_empty());
     }
 
