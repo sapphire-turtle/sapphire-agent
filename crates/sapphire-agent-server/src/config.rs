@@ -2488,6 +2488,14 @@ api_key = "test"
             .unwrap_or(DEFAULT_NAMESPACE_NAME)
     }
 
+    /// Whether conversations under `namespace` are offered the skill
+    /// tools (`[memory_namespace.<n>].skills`, default false).
+    pub fn skills_enabled(&self, namespace: &str) -> bool {
+        self.memory_namespaces
+            .get(namespace)
+            .is_some_and(|ns| ns.skills)
+    }
+
     /// Resolve the memory namespace through a room's declared session-profile
     /// binding. Unbound rooms use the implicit `default` session profile.
     pub fn namespace_for_session(&self, room_id: &str) -> &str {

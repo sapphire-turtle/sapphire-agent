@@ -372,19 +372,24 @@ fn find_skill<'a>(index: &'a SkillIndex, name: &str) -> Result<&'a SkillEntry> {
 /// with nothing to invalidate.
 ///
 /// The directory comes from `Path::parent`, not `skill_dir`: these are
-/// this machine's paths, `\`-separated on Windows, and they are what the
+/// this machine's paths, `\`-separated on Windows. What is shown goes
+/// through `skills::shown` (`~/…` under the home directory), which the
 /// host file tools take for a skill's sibling files.
 fn load_from_host(dirs: &[std::path::PathBuf], name: Option<&str>) -> Result<String> {
-    let index = crate::skills::resolve_host_index(dirs)?;
+    let mut index = crate::skills::resolve_host_index(dirs)?;
     let Some(name) = name else {
+        index.dir = crate::skills::shown(std::path::Path::new(&index.dir));
         return Ok(format_list(&index));
     };
     let entry = find_skill(&index, name)?;
     let path = std::path::Path::new(&entry.path);
-    let body =
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", entry.path))?;
+    let body = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read {}", crate::skills::shown(path)))?;
     let dir = path.parent().unwrap_or(path);
-    Ok(format!("Skill directory: {}\n\n{body}", dir.display()))
+    Ok(format!(
+        "Skill directory: {}\n\n{body}",
+        crate::skills::shown(dir)
+    ))
 }
 
 /// Lets one `Arc<SkillTool>` back two independent `ToolSet` registrations
@@ -1313,9 +1318,18 @@ mod tests {
             .execute(&json!({"name": "brainstorming"}))
             .await
             .unwrap();
-        let skill_dir = dir.path().join("superpowers/skills/brainstorming");
+        // One component at a time: a `/` inside `join` stays a `/` on
+        // Windows, where the tool's own path has `\`.
+        let skill_dir = dir
+            .path()
+            .join("superpowers")
+            .join("skills")
+            .join("brainstorming");
         assert!(
-            out.starts_with(&format!("Skill directory: {}\n\n", skill_dir.display())),
+            out.starts_with(&format!(
+                "Skill directory: {}\n\n",
+                crate::skills::shown(&skill_dir)
+            )),
             "got: {out}"
         );
         assert!(out.contains("Host body."), "got: {out}");

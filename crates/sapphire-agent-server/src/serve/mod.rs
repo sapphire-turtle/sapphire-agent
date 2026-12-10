@@ -2409,16 +2409,21 @@ fn turn_tool_predicate(
         if !base(name) {
             return false;
         }
-        if !skills_enabled
-            && matches!(
-                name,
-                "skill" | "skill_install" | "skill_update" | "skill_uninstall"
-            )
-        {
+        if !skills_enabled && is_skill_tool(name) {
             return false;
         }
         true
     }
+}
+
+/// The four skill tools, which a memory namespace's `skills` switch
+/// governs on every path: `run_llm_turn` (ACP, autonomous, heartbeat) and
+/// the channels' `Agent::handle_message`.
+pub(crate) fn is_skill_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "skill" | "skill_install" | "skill_update" | "skill_uninstall"
+    )
 }
 
 /// Which tools a turn's model may see.
@@ -3494,18 +3499,11 @@ pub(crate) async fn run_llm_turn(
     let has_client = progress.acp_client().is_some();
     let (client_fs_read, client_fs_write) = progress.client_fs_caps();
     let client_terminal = progress.client_terminal_cap();
-    // Skills are additionally gated on the turn's namespace. This is
-    // composed here rather than added as a sixth parameter to
-    // `visible_tool_predicate`, because that function is also called
-    // from `src/agent.rs`, which this branch may not edit. The channel
-    // path needs no namespace check anyway: it passes every client flag
-    // as false, so the arm above already hides all four tools there.
-    let skills_enabled = state
-        .config
-        .memory_namespaces
-        .get(&namespace)
-        .map(|ns| ns.skills)
-        .unwrap_or(false);
+    // Skills are additionally gated on the turn's namespace, composed
+    // here (`turn_tool_predicate`) rather than inside
+    // `visible_tool_predicate`; the channels' `Agent::handle_message`
+    // applies the same switch to its own filter.
+    let skills_enabled = state.config.skills_enabled(&namespace);
     let base = visible_tool_predicate(
         fs_enabled,
         shell_enabled,
@@ -7763,7 +7761,8 @@ type = "mock"
             "shell",
             "image_read",
             "attachment_save",
-            // Skill tools, gated on the same terminal capability.
+            // Skill tools: `skill` offered with no client or with a
+            // terminal, the other three only with a terminal.
             "skill",
             "skill_install",
             "skill_update",

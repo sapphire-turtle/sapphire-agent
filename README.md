@@ -1139,9 +1139,12 @@ user's data directory — `%APPDATA%\sapphire-agent\skills`,
 `~/Library/Application Support/sapphire-agent/skills`, or
 `${XDG_DATA_HOME:-~/.local/share}/sapphire-agent/skills`. It is read natively
 rather than by the script (the server may be on Windows) and not cached, so
-a skill copied in shows up on the next call. Its listing and paths are the
-server's; a skill's sibling files are then read with the host file tools,
-which need `[tools] host_access`.
+a skill copied in shows up on the next call. It indexes what the script
+would — dot-named folders skipped, and of two skills sharing a name, the
+same one. Its listing and paths are the server's, shown as `~/…` under the
+server account's home directory so a chat room is not told the account's
+name; a skill's sibling files are then read with the host file tools (which
+take `~/…`), and those need `[tools] host_access`.
 
 `skill_install`/`skill_update`/`skill_uninstall` resolve the directory
 through a second script rather than this read-only one, because they are

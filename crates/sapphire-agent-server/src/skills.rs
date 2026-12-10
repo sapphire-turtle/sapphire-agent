@@ -230,34 +230,37 @@ pub fn host_skills_dirs() -> Vec<std::path::PathBuf> {
 
 /// Index `dir` on this machine: `RESOLVE_AND_INDEX_SH`'s `emit`, in Rust.
 ///
-/// It finds the same two layouts (`<dir>/*/SKILL.md` and
-/// `<dir>/*/skills/*/SKILL.md`) and takes the same frontmatter (a first
-/// line of `---`, up to the next, line endings stripped), then renders the
-/// script's output format and hands it to `parse_index`, so the two paths
-/// cannot come to disagree on what a skill is. Native rather than the
-/// script itself because the server may run on Windows, which has no
-/// POSIX shell to run it in.
+/// It finds the same two layouts (`<dir>/*/SKILL.md`, then
+/// `<dir>/*/skills/*/SKILL.md`, each sorted — the script's two globs, in
+/// its order, skipping dot-names as `*` does) and takes the same
+/// frontmatter (a first line of `---`, up to the next, line endings
+/// stripped), then renders the script's output format and hands it to
+/// `parse_index`, so the two paths cannot come to disagree on what a skill
+/// is, or on which of two skills sharing a name is loaded (the first
+/// listed). Native rather than the script itself because the server may
+/// run on Windows, which has no POSIX shell to run it in.
 pub fn index_host_dir(dir: &std::path::Path) -> Result<SkillIndex> {
-    let mut files = Vec::new();
-    let entries =
-        std::fs::read_dir(dir).with_context(|| format!("cannot read {}", dir.display()))?;
-    for entry in entries.flatten() {
-        let sub = entry.path();
-        files.push(sub.join("SKILL.md"));
-        for nested in std::fs::read_dir(sub.join("skills"))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            files.push(nested.path().join("SKILL.md"));
-        }
+    std::fs::read_dir(dir).with_context(|| format!("cannot read {}", shown(dir)))?;
+    let tops = visible_entries(dir);
+    let mut files: Vec<std::path::PathBuf> = tops.iter().map(|t| t.join("SKILL.md")).collect();
+    for top in &tops {
+        files.extend(
+            visible_entries(&top.join("skills"))
+                .into_iter()
+                .map(|n| n.join("SKILL.md")),
+        );
     }
     files.retain(|f| f.is_file());
-    files.sort();
 
     let mut out = format!("SKILLS_DIR\t{}\n", dir.display());
     for file in files {
-        let path = file.display().to_string();
+        // The index carries paths as strings, and the body is read back
+        // from that string: a path that is not UTF-8 would be listed and
+        // then not found.
+        let Some(path) = file.to_str() else {
+            tracing::warn!("skill at {} is not a UTF-8 path; skipping", file.display());
+            continue;
+        };
         // One record per line: a name with a line break in it would be
         // read as two.
         if path.contains(['\n', '\r']) {
@@ -277,12 +280,44 @@ pub fn index_host_dir(dir: &std::path::Path) -> Result<SkillIndex> {
     parse_index(&out)
 }
 
+/// `dir`'s entries a shell `*` matches (no dot-names), sorted.
+fn visible_entries(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| !e.file_name().as_encoded_bytes().starts_with(b"."))
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// A path on this machine as a session with no editor is shown it: under
+/// the home directory, as `~/…`, so a chat room is not told the server
+/// account's name or layout. The host file tools take `~/…`, so a skill's
+/// sibling files stay reachable through what is shown.
+pub fn shown(path: &std::path::Path) -> String {
+    let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+    shown_with_home(path, home.as_deref())
+}
+
+fn shown_with_home(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    match home.and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        // `/`-joined: what the file tools' `~/` expansion takes, on
+        // Windows too.
+        Some(rest) => format!("~/{}", crate::workspace::slash_path(rest)),
+        None => path.display().to_string(),
+    }
+}
+
 /// Index the first of `candidates` that is a directory.
 pub fn resolve_host_index(candidates: &[std::path::PathBuf]) -> Result<SkillIndex> {
     match candidates.iter().find(|d| d.is_dir()) {
         Some(dir) => index_host_dir(dir),
         None => {
-            let tried: Vec<String> = candidates.iter().map(|d| d.display().to_string()).collect();
+            let tried: Vec<String> = candidates.iter().map(|d| shown(d)).collect();
             bail!(
                 "no skills directory found on the server's machine (this session has no \
                  editor, so skills come from the server). Tried: {}. Create one there, \
@@ -453,6 +488,86 @@ mod tests {
         assert_eq!(std::path::Path::new(&idx.dir), root);
     }
 
+    /// The script's `*` globs skip names starting with a dot, at both
+    /// levels; renaming a folder `.wip` hides it there, so here too.
+    #[test]
+    fn the_host_index_skips_dot_directories_like_the_glob() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_skill(&root.join(".archive/SKILL.md"), "name: archived", "");
+        write_skill(&root.join("src/skills/.wip/SKILL.md"), "name: wip", "");
+        write_skill(&root.join("src/skills/kept/SKILL.md"), "name: kept", "");
+        let idx = index_host_dir(root).unwrap();
+        let names: Vec<&str> = idx.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["kept"]);
+    }
+
+    /// Two skills of one name: the script lists the flat layout before
+    /// the nested one, and the first listed is the one loaded. The host
+    /// index must pick the same one an editor would.
+    #[test]
+    fn a_duplicate_name_resolves_as_the_editor_script_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_skill(
+            &root.join("aa/skills/brainstorming/SKILL.md"),
+            "name: brainstorming",
+            "",
+        );
+        write_skill(&root.join("zz-local/SKILL.md"), "name: brainstorming", "");
+        let idx = index_host_dir(root).unwrap();
+        let first = idx
+            .skills
+            .iter()
+            .find(|s| s.name == "brainstorming")
+            .unwrap();
+        assert_eq!(
+            std::path::Path::new(&first.path),
+            root.join("zz-local").join("SKILL.md")
+        );
+    }
+
+    /// A path that is not UTF-8 cannot round-trip through the index's
+    /// strings, so it is skipped rather than listed and then unloadable.
+    #[cfg(unix)]
+    #[test]
+    fn a_skill_whose_path_is_not_utf8_is_skipped() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bad = root.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        write_skill(&bad.join("SKILL.md"), "name: latin1", "");
+        write_skill(&root.join("ok/SKILL.md"), "name: ok", "");
+        let idx = index_host_dir(root).unwrap();
+        let names: Vec<&str> = idx.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["ok"]);
+    }
+
+    /// Paths shown to a chat room are shortened to `~/…` under the home
+    /// directory, so they do not name the server's account. The host file
+    /// tools accept `~/…`, so a skill's sibling files stay reachable.
+    #[test]
+    fn host_paths_are_shown_relative_to_home() {
+        let home = std::path::Path::new("/home/someone");
+        assert_eq!(
+            shown_with_home(
+                &home.join(".local").join("share").join("skills"),
+                Some(home)
+            ),
+            "~/.local/share/skills"
+        );
+        assert_eq!(shown_with_home(home, Some(home)), "~");
+        let elsewhere = std::path::Path::new("/srv/skills");
+        assert_eq!(
+            shown_with_home(elsewhere, Some(home)),
+            elsewhere.display().to_string()
+        );
+        assert_eq!(
+            shown_with_home(elsewhere, None),
+            elsewhere.display().to_string()
+        );
+    }
+
     #[test]
     fn the_host_index_takes_the_first_candidate_that_exists() {
         let dir = tempfile::tempdir().unwrap();
@@ -474,7 +589,7 @@ mod tests {
             .to_string();
         assert!(err.contains("server's machine"), "got: {err}");
         assert!(
-            err.contains(&missing.display().to_string()),
+            err.contains(&shown(&missing)),
             "names the directory it looked in: {err}"
         );
         assert!(err.contains("SAPPHIRE_AGENT_SKILLS_DIR"), "got: {err}");
