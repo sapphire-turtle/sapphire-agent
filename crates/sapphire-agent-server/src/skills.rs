@@ -562,6 +562,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let bad = root.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        // Some file systems (APFS on macOS) refuse a name that is not
+        // UTF-8: there such a path cannot exist, so there is nothing to
+        // skip.
+        if std::fs::create_dir(&bad).is_err() {
+            return;
+        }
         write_skill(&bad.join("SKILL.md"), "name: latin1", "");
         write_skill(&root.join("ok/SKILL.md"), "name: ok", "");
         let idx = index_host_dir(root).unwrap();
