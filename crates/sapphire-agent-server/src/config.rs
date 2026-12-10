@@ -2349,6 +2349,13 @@ api_key = "test"
                         group.as_str()
                     ));
                 }
+                if group == ToolGroup::Skills {
+                    out.push(format!(
+                        "session_profile '{name}' talks to remote agents and lists 'skills': \
+                         text from a remote agent can read this host's skills and install, \
+                         update or remove an editor's"
+                    ));
+                }
             }
             if self
                 .acp
@@ -5360,7 +5367,7 @@ remote_agents = ["nope"]
 
     #[test]
     fn remote_agent_warnings_cover_each_cause() {
-        for group in ["fs", "shell", "mcp"] {
+        for group in ["fs", "shell", "mcp", "skills"] {
             let cfg = liaison_with(&format!("\"{group}\""), "outbound_tools = false", NS);
             let w = cfg.remote_agent_warnings();
             assert_eq!(w.len(), 1, "{group}: {w:?}");
