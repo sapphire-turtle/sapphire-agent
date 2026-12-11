@@ -46,6 +46,8 @@ mod session_log;
 mod session_storage;
 mod skills;
 mod subagent_cache;
+#[cfg(test)]
+mod test_support;
 mod timer;
 mod tool_payload_cache;
 mod tools;

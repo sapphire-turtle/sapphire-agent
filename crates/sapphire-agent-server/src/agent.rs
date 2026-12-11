@@ -1141,6 +1141,7 @@ fn repeats_last_sent(last_sent: &Option<String>, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::provider::ToolCall;
+    use crate::test_support::test_cache_dir;
     use crate::tools::policy::{Origin, partition_without_asking};
     use sapphire_framework::workspace::{AppContext, Workspace, WorkspaceState};
     use std::sync::{Arc, Mutex};
@@ -1151,7 +1152,7 @@ mod tests {
         // `AppContext` panics on `cache_dir()` access until this is set,
         // and `Workspace::from_root` reads it. First writer wins, so
         // calling it on every invocation is safe.
-        TEST_CTX.set_cache_dir(std::env::temp_dir().join("sapphire-agent-channel-gate-test-cache"));
+        TEST_CTX.set_cache_dir(test_cache_dir("sapphire-agent-channel-gate-test-cache"));
         // Leaked on purpose: this is a test binary and the OS reclaims
         // the directory when it exits.
         let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
