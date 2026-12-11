@@ -10,6 +10,25 @@ Changes up to `0.8.0`, when this crate was a binary of its own, are recorded in
 
 ## [Unreleased]
 
+## [0.16.0](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-server-v0.15.3...sapphire-agent-server-v0.16.0) - 2026-12-11
+
+### Added
+
+- [**breaking**] *(tools)* Grant skills per permission profile, not per memory namespace
+- *(tools)* Add a host-only [tools.skills] switch, on by default
+
+### Fixed
+
+- *(tools)* Warn when a remote-agent session profile lists skills
+
+### Testing
+
+- Test_support cache dirs are per user and per process ([#446](https://github.com/sapphire-turtle/sapphire-agent/pull/446))
+- *(config)* Pin how a nested [tools.<sub>] fragment is read ([#447](https://github.com/sapphire-turtle/sapphire-agent/pull/447))
+- Route the last four cache dirs through test_support (#446 review)
+
+
+
 ## [0.15.3](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-server-v0.15.2...sapphire-agent-server-v0.15.3) - 2026-12-10
 
 ### Added
