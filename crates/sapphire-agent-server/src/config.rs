@@ -5228,19 +5228,52 @@ model = "m"
 
     /// `[tools.page_fetch]` reads from TOML, and an absent section falls
     /// back to the defaults: 512 KiB, 30 s, private ranges refused.
+    ///
+    /// The fragment is parsed into `PageFetchConfig` itself. Parsing the
+    /// root-level `[tools.page_fetch]` path into `ToolsConfig` reads
+    /// nothing — the nested header reopens the root `tools` table, so
+    /// `page_fetch` lands beside the real field and is dropped silently
+    /// (issue #447). The nested path works once the document has the
+    /// parent table as its own table, which is what a real config.toml
+    /// always has.
     #[test]
     fn page_fetch_config_defaults_and_toml() {
-        let tools: crate::config::ToolsConfig = toml::from_str("[tools]").unwrap();
+        // Defaults with the section absent.
+        let tools: crate::config::ToolsConfig = toml::from_str("[tools]\n").unwrap();
         assert_eq!(tools.page_fetch.max_bytes, 512 * 1024);
         assert_eq!(tools.page_fetch.timeout_secs, 30);
         assert!(!tools.page_fetch.allow_private);
+        assert_eq!(tools.page_fetch.user_agent, "sapphire-agent/page_fetch");
 
-        let page_fetch: crate::config::PageFetchConfig =
-            toml::from_str("max_bytes = 4096\nallow_private = true\n").unwrap();
+        // The section's own fields, parsed into the struct itself.
+        let page_fetch: crate::config::PageFetchConfig = toml::from_str(
+            r#"max_bytes = 4096
+allow_private = true
+user_agent = "test/1"
+"#,
+        )
+        .unwrap();
         assert_eq!(page_fetch.max_bytes, 4096);
         assert!(page_fetch.allow_private);
+        assert_eq!(page_fetch.user_agent, "test/1");
         // Untouched fields keep their defaults.
         assert_eq!(page_fetch.timeout_secs, 30);
+
+        // The nested path, read through the whole config where the
+        // parent table is a table of its own.
+        let cfg: crate::config::Config = toml::from_str(
+            r#"[anthropic]
+api_key = "test"
+
+[tools.page_fetch]
+max_bytes = 8192
+allow_private = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.tools.page_fetch.max_bytes, 8192);
+        assert!(cfg.tools.page_fetch.allow_private);
+        assert_eq!(cfg.tools.page_fetch.timeout_secs, 30);
     }
 
     /// Skills follow the session's permission profile, not its memory

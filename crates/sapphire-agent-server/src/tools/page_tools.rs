@@ -11,16 +11,40 @@
 //! The guards that keep "ungrouped fetch" from becoming "SSRF / curl
 //! replacement" all live here, because the tool is not behind any group:
 //!
-//! - scheme allowlist: `http` / `https` only, re-checked on every
-//!   redirect hop,
-//! - loopback / link-local addresses are refused before connecting
-//!   (resolve the host first, check every address, then connect — a
-//!   re-resolution inside `reqwest` cannot pick a different answer),
-//! - private addresses are refused too, with
-//!   `[tools.page_fetch].allow_private` as the opt-in escape hatch for
-//!   self-hosted dashboards and local docs,
+//! - scheme allowlist: `http` / `https` only, and no userinfo in the URL
+//!   (`http://public.example@127.0.0.1/` reads as the address, not the
+//!   name in front of it);
+//! - **redirects are followed manually** (`Policy::none()`): every hop's
+//!   URL is resolved and address-checked *before* the next request is
+//!   sent, so a redirect cannot deliver a GET to `127.0.0.1` or
+//!   `169.254.169.254` and only be caught afterwards. At most
+//!   [`MAX_REDIRECTS`] hops.
+//! - **connect pinning** — the checked address is passed to
+//!   `ClientBuilder::resolve()`, so the socket goes to the address the
+//!   check approved even if DNS re-resolves differently on connect; the
+//!   request URL keeps its original host, so SNI and the certificate's
+//!   name checks are the ones a browser does (rewriting the URL to the
+//!   IP would make rustls verify against an IP literal and send no SNI).
+//! - address classes refused ([`address_class`]): loopback, link-local,
+//!   unspecified (`0.0.0.0` / `::`, which reaches localhost on Linux),
+//!   IPv4-mapped IPv6 (normalised first), `0.0.0.0/8`, multicast,
+//!   broadcast, and — unless `[tools.page_fetch].allow_private` opts in —
+//!   RFC1918 / CGNAT / ULA. Loopback and link-local stay refused either
+//!   way: nothing legitimate on the web serves from the agent's own
+//!   machine.
 //! - content type and size caps: text-ish types only, the body streamed
 //!   and stopped at the budget.
+//!
+//! ## Permission posture
+//!
+//! `ToolKind::Fetch` is ungrouped and approval-free, so the tool is an
+//! arbitrary GET from the agent's network. The mitigations are the
+//! address gates above, `outbound_tools = false` in a session profile
+//! hides it like `web_search`, and the content-type allowlist keeps it
+//! from dumping binaries. It is deliberately the same posture
+//! `web_search` has: untrusted input — a page's text, or a prompt-
+//! injected URL — can reach out, but only to public web addresses, never
+//! to the agent's own network or a link-local metadata service.
 
 use crate::config::PageFetchConfig;
 use crate::provider::ToolSpec;
@@ -32,67 +56,94 @@ use serde_json::json;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-// ---------------------------------------------------------------------------
-// Address classification
-// ---------------------------------------------------------------------------
+/// Most redirect hops one fetch may walk. A server that keeps redirecting
+/// would otherwise loop; `reqwest`'s own default is 10.
+const MAX_REDIRECTS: usize = 5;
 
-fn ip_is_loopback(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => v6.is_loopback(),
+/// The redirect guard: `hop` requests have been sent and this one asks
+/// for another. Past the bound the walk ends; otherwise it is the URL to
+/// fetch next. Pure, so the cap is testable without a reachable server.
+fn redirect_or_continue(next: &reqwest::Url, hop: usize) -> Result<reqwest::Url> {
+    if hop >= MAX_REDIRECTS {
+        anyhow::bail!("too many redirects (>{MAX_REDIRECTS}), last target {next}");
     }
+    Ok(next.clone())
 }
 
-fn ip_is_link_local(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_link_local(),
-        IpAddr::V6(v6) => {
-            // fe80::/10
-            (v6.segments()[0] & 0xffc0) == 0xfe80
-        }
-    }
-}
-
-fn ip_is_private(ip: IpAddr) -> bool {
+/// What stands in the way of connecting to an address, if anything:
+/// `None` means "a host on the public internet, fine to fetch".
+///
+/// Order matters: the always-refused classes are checked before the
+/// private one, so `allow_private` never re-admits loopback. 6to4
+/// (`2002::/16`), Teredo and NAT64 (`64:ff9b::/96`) carry a routable
+/// destination and are deliberately not listed.
+fn address_class(ip: IpAddr) -> Option<&'static str> {
     match ip {
         IpAddr::V4(v4) => {
             let o = v4.octets();
-            // 10/8, 192.168/16, 172.16/12, CGNAT 100.64/10
-            o[0] == 10
+            if v4.is_loopback() {
+                Some("loopback address")
+            } else if v4.is_link_local() {
+                Some("link-local address")
+            } else if v4.is_unspecified() {
+                Some("unspecified address")
+            } else if v4.is_broadcast() {
+                Some("broadcast address")
+            } else if o[0] == 0 {
+                // 0.0.0.0/8 — "this network on this host".
+                Some("this-network address")
+            } else if v4.is_multicast() {
+                Some("multicast address")
+            } else if o[0] == 10
                 || (o[0] == 192 && o[1] == 168)
                 || (o[0] == 172 && (16..=31).contains(&o[1]))
                 || (o[0] == 100 && (64..=127).contains(&o[1]))
+            {
+                // RFC1918, CGNAT 100.64/10.
+                Some("private address range")
+            } else {
+                None
+            }
         }
         IpAddr::V6(v6) => {
-            // ULA fc00::/7
-            (v6.segments()[0] & 0xfe00) == 0xfc00
+            if v6.is_loopback() {
+                Some("loopback address")
+            } else if v6.is_unicast_link_local() {
+                Some("link-local address")
+            } else if v6.is_unspecified() {
+                Some("unspecified address")
+            } else if v6.is_multicast() {
+                Some("multicast address")
+            } else if (v6.segments()[0] & 0xfe00) == 0xfc00 {
+                // ULA fc00::/7 — covers fd00:: too, not only fc00::.
+                Some("private address range")
+            } else {
+                None
+            }
         }
     }
 }
 
-/// Refused even with `allow_private` on: loopback and link-local.
-fn ip_is_always_refused(ip: IpAddr) -> bool {
-    ip_is_loopback(ip) || ip_is_link_local(ip)
-}
-
-/// Whether an address may be fetched at all.
+/// Whether an address may be fetched at all. Loopback, link-local,
+/// unspecified, multicast, broadcast and this-network are refused even
+/// with `allow_private`; private ranges (RFC1918 / CGNAT / ULA) are
+/// refused unless the host opts in.
 fn address_allowed(ip: IpAddr, allow_private: bool) -> bool {
-    if ip_is_always_refused(ip) {
-        return false;
+    match address_class(normalise(ip)) {
+        None => true,
+        Some("private address range") => allow_private,
+        Some(_) => false,
     }
-    if !allow_private && ip_is_private(ip) {
-        return false;
-    }
-    true
 }
 
-fn refused_reason(ip: IpAddr) -> &'static str {
-    if ip_is_loopback(ip) {
-        "loopback address"
-    } else if ip_is_link_local(ip) {
-        "link-local address"
-    } else {
-        "private address range"
+/// An IPv6 literal normalised through `to_ipv4_mapped()`: a mapped
+/// address is classified as the IPv4 address it carries, so
+/// `::ffff:127.0.0.1` is refused as loopback rather than passing as an
+/// IPv6 address that is none of the refused v6 classes.
+fn normalise(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        other => other,
     }
 }
 
@@ -104,14 +155,24 @@ enum HostTarget {
     Name(String),
 }
 
+/// Parse a URL's host. Bracketed literals are accepted as-is; a bare
+/// host that parses as an IPv4 or IPv6 literal is normalised through
+/// [`IpAddr`], which maps an IPv4-mapped IPv6 form onto its IPv4
+/// address. `url.host_str()` brackets IPv6 hosts, so the bracketed
+/// branch is the one a URL actually takes.
 fn host_target(host_str: &str) -> Option<HostTarget> {
     if let Some(rest) = host_str.strip_prefix('[') {
         let v6 = rest.split_once(']')?.0;
         let ip: Ipv6Addr = v6.parse().ok()?;
-        return Some(HostTarget::Literal(IpAddr::V6(ip)));
+        return Some(HostTarget::Literal(normalise(IpAddr::V6(ip))));
     }
     if let Ok(v4) = host_str.parse::<Ipv4Addr>() {
         return Some(HostTarget::Literal(IpAddr::V4(v4)));
+    }
+    if host_str.contains(':')
+        && let Ok(v6) = host_str.parse::<Ipv6Addr>()
+    {
+        return Some(HostTarget::Literal(normalise(IpAddr::V6(v6))));
     }
     if host_str.is_empty() {
         return None;
@@ -119,9 +180,47 @@ fn host_target(host_str: &str) -> Option<HostTarget> {
     Some(HostTarget::Name(host_str.to_lowercase()))
 }
 
-// ---------------------------------------------------------------------------
-// The tool
-// ---------------------------------------------------------------------------
+/// The address to connect to for `url`, after checking it. A literal
+/// host yields its (normalised) address or the refusal; a name yields
+/// the first *allowed* address in the resolver's own order, so a
+/// multi-answer host still connects over whichever family answers first.
+async fn allowed_address(url: &reqwest::Url, allow_private: bool) -> Result<SocketAddr> {
+    let host_str = url.host_str().context("URL has no host")?;
+    let port = url.port_or_known_default().context("URL has no port")?;
+    match host_target(host_str) {
+        Some(HostTarget::Literal(ip)) => {
+            if address_allowed(ip, allow_private) {
+                Ok(SocketAddr::new(ip, port))
+            } else {
+                let reason = address_class(normalise(ip)).unwrap_or("private address range");
+                anyhow::bail!(
+                    "'{host_str}' is a {reason}; page_fetch reaches the public web, \
+                     not the agent's own network"
+                )
+            }
+        }
+        Some(HostTarget::Name(name)) => {
+            let infos = tokio::net::lookup_host((name.as_str(), port))
+                .await
+                .with_context(|| format!("could not resolve '{name}'"))?;
+            let infos: Vec<SocketAddr> = infos.collect();
+            for info in &infos {
+                if address_allowed(info.ip(), allow_private) {
+                    return Ok(*info);
+                }
+            }
+            let reason = infos
+                .first()
+                .map(|i| address_class(normalise(i.ip())).unwrap_or("private address range"))
+                .unwrap_or("unresolvable host");
+            anyhow::bail!(
+                "'{name}' resolves only to a refused address ({reason}); page_fetch \
+                 reaches the public web, not the agent's own network"
+            )
+        }
+        None => anyhow::bail!("URL has no usable host: {url}"),
+    }
+}
 
 /// Content types treated as text. Everything else (images, archives,
 /// video, octet-stream) is refused once the headers arrive.
@@ -186,120 +285,69 @@ impl PageFetchTool {
         }
     }
 
-    /// Build the HTTP client: a custom redirect policy that bounds the
-    /// hop count and re-checks the scheme of every target (the address
-    /// check needs an async resolver, so it runs once on the final URL,
-    /// before the body is read).
-    fn client(&self) -> Result<reqwest::Client> {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                // Bound the hop count too; a server that keeps
-                // redirecting would otherwise loop. `previous()` is the
-                // chain already walked.
-                let hops = attempt.previous().len();
-                let scheme = attempt.url().scheme().to_string();
-                match scheme.as_str() {
-                    "http" | "https" if hops <= 10 => attempt.follow(),
-                    _ if hops > 10 => attempt.error("too many redirects"),
-                    other => attempt.error(format!(
-                        "redirect to '{other}' scheme: only http and https are fetched"
-                    )),
+    /// Fetch `url`, following redirects manually: every hop is checked,
+    /// resolved and pinned *before* its request is sent.
+    async fn fetch(&self, url: &reqwest::Url) -> Result<String> {
+        let mut current = url.clone();
+        let mut hop = 0;
+        loop {
+            let (status, content_type, body, next) = self.hop(&current).await?;
+            match next {
+                None => {
+                    return Ok(format!("{current}\n[{status}, {content_type}]\n\n{body}"));
                 }
-            }))
+                Some(next) => current = redirect_or_continue(&next, hop)?,
+            }
+            hop += 1;
+        }
+    }
+
+    /// One request: check and pin, send, classify the response. Returns
+    /// the status, the content type, the body's text (streamed, capped)
+    /// and — when the response redirects — the target URL resolved
+    /// against this one.
+    async fn hop(&self, url: &reqwest::Url) -> Result<(u16, String, String, Option<reqwest::Url>)> {
+        match url.scheme() {
+            "http" | "https" => {}
+            other => anyhow::bail!("'{other}' scheme: only http and https are fetched"),
+        }
+        if url.host_str().is_none() {
+            anyhow::bail!("URL has no host: {url}");
+        }
+        // Reject userinfo up front: `http://public.example@127.0.0.1/`
+        // reads as the address after the `@`, not the name in front of it.
+        if !url.username().is_empty() || url.password().is_some() {
+            anyhow::bail!("URL carries userinfo (credentials); only bare URLs are fetched");
+        }
+
+        let addr = allowed_address(url, self.config.allow_private).await?;
+
+        // Pin the checked address: the socket goes there, the URL keeps
+        // its host, so SNI and the certificate's name checks are the
+        // ones a browser does.
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve(url.host_str().unwrap_or(""), SocketAddr::new(addr.ip(), 0))
             .timeout(Duration::from_secs(self.config.timeout_secs.max(1)))
             .user_agent(&self.config.user_agent)
             .build()
-            .context("could not build HTTP client")
-    }
-}
+            .context("could not build HTTP client")?;
 
-/// Check a URL's scheme and host: refuse the ones the policy refuses,
-/// resolve names, and — for a literal or resolved address — report the
-/// address. The connection is then made to the returned `SocketAddr`
-/// with the original `Host`, so `reqwest` never resolves independently.
-async fn check_url(url: &reqwest::Url, allow_private: bool) -> Result<Option<SocketAddr>> {
-    match url.scheme() {
-        "http" | "https" => {}
-        other => anyhow::bail!("'{other}' scheme: only http and https are fetched"),
-    }
-    let host_str = url.host_str().context("URL has no host")?;
-    let port = url.port_or_known_default().context("URL has no port")?;
-    match host_target(host_str) {
-        Some(HostTarget::Literal(ip)) => {
-            if !address_allowed(ip, allow_private) {
-                let reason = refused_reason(ip);
-                anyhow::bail!(
-                    "'{host_str}' is a {reason}; page_fetch reaches the public web, \
-                     not the agent's own network"
-                );
-            }
-            Ok(Some(SocketAddr::new(ip, port)))
-        }
-        Some(HostTarget::Name(name)) => {
-            let infos = tokio::net::lookup_host((name.as_str(), port))
-                .await
-                .with_context(|| format!("could not resolve '{name}'"))?;
-            let infos: Vec<SocketAddr> = infos.collect();
-            for info in &infos {
-                if address_allowed(info.ip(), allow_private) {
-                    return Ok(Some(*info));
-                }
-            }
-            let reason = infos
-                .first()
-                .map(|i| refused_reason(i.ip()))
-                .unwrap_or("unresolvable host");
-            anyhow::bail!(
-                "'{name}' resolves only to a refused address ({reason}); page_fetch \
-                 reaches the public web, not the agent's own network"
-            )
-        }
-        None => anyhow::bail!("URL has no usable host: {url}"),
-    }
-}
-
-#[async_trait]
-impl Tool for PageFetchTool {
-    fn spec(&self) -> &ToolSpec {
-        &self.spec
-    }
-
-    async fn execute(&self, input: &serde_json::Value) -> Result<String> {
-        let url_str = input["url"].as_str().context("missing 'url'")?;
-        let parsed = reqwest::Url::parse(url_str)
-            .with_context(|| format!("could not parse URL: {url_str}"))?;
-
-        let client = self.client()?;
-
-        // First request: pinned to the checked address when the host is
-        // literal or a name we resolved. Redirect targets are whatever
-        // the resolved server said, re-checked (schemes in the policy,
-        // addresses below) once the final URL is known.
-        let pinned = check_url(&parsed, self.config.allow_private).await?;
-        let request = match pinned {
-            Some(addr) => {
-                let host = parsed.host_str().unwrap_or("");
-                // Same scheme, path and query, but the host is the
-                // already-checked address: reqwest must not resolve the
-                // name a second time and get a different answer.
-                let mut pinned = parsed.clone();
-                pinned.set_host(Some(&addr.ip().to_string()))?;
-                client
-                    .get(pinned)
-                    .header(reqwest::header::HOST, host)
-                    .build()?
-            }
-            None => client.get(parsed).build()?,
-        };
-        let resp = client.execute(request).await?;
-        let final_url = resp.url().clone();
-
-        // The address check for whatever URL we actually landed on —
-        // covers redirect hops to literal addresses and to names whose
-        // records changed since the first request.
-        let _landed = check_url(&final_url, self.config.allow_private).await?;
-
+        let resp = client.get(url.clone()).send().await?;
         let status = resp.status();
+
+        if status.is_redirection() {
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .context("redirect status without a usable Location header")?;
+            let next = url
+                .join(loc)
+                .context("could not resolve the Location header")?;
+            return Ok((status.as_u16(), String::new(), String::new(), Some(next)));
+        }
+
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -308,7 +356,7 @@ impl Tool for PageFetchTool {
             .to_string();
         if !is_text_content_type(&content_type) {
             anyhow::bail!(
-                "'{final_url}' returned content type '{content_type}': page_fetch reads \
+                "'{url}' returned content type '{content_type}': page_fetch reads \
                  text and markup content types only"
             );
         }
@@ -330,16 +378,28 @@ impl Tool for PageFetchTool {
 
         // Decode as UTF-8, falling back to a lossy decode: the charset
         // header is routinely wrong or absent, and the model reads either.
-        let text = match std::str::from_utf8(&raw) {
+        let mut body = match std::str::from_utf8(&raw) {
             Ok(t) => t.to_string(),
             Err(_) => String::from_utf8_lossy(&raw).into_owned(),
         };
-
-        let mut out = format!("{final_url}\n[{status}, {content_type}]\n\n{text}");
         if truncated {
-            out.push_str(&format!("\n\n[... response truncated at {max} bytes ...]"));
+            body.push_str(&format!("\n[... response truncated at {max} bytes ...]"));
         }
-        Ok(out)
+        Ok((status.as_u16(), content_type, body, None))
+    }
+}
+
+#[async_trait]
+impl Tool for PageFetchTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    async fn execute(&self, input: &serde_json::Value) -> Result<String> {
+        let url_str = input["url"].as_str().context("missing 'url'")?;
+        let parsed = reqwest::Url::parse(url_str)
+            .with_context(|| format!("could not parse URL: {url_str}"))?;
+        self.fetch(&parsed).await
     }
 }
 
@@ -347,14 +407,34 @@ impl Tool for PageFetchTool {
 mod tests {
     use super::*;
 
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
     #[test]
-    fn classification_of_known_addresses() {
-        let v4 = |a: u8, b: u8, c: u8, d: u8| IpAddr::V4(Ipv4Addr::new(a, b, c, d));
-        // Always refused.
-        assert!(!address_allowed(v4(127, 0, 0, 1), true));
-        assert!(!address_allowed(v4(169, 254, 10, 5), true));
-        assert!(ip_is_loopback(v4(127, 1, 1, 1)));
-        assert!(ip_is_link_local(v4(169, 254, 1, 1)));
+    fn classification_of_known_v4_addresses() {
+        // Always refused, even with the opt-in on.
+        for ip in [
+            v4(127, 0, 0, 1),
+            v4(127, 1, 1, 1),
+            v4(169, 254, 10, 5),
+            v4(0, 0, 0, 0),
+            v4(0, 0, 0, 1),
+            v4(224, 0, 0, 1),
+            v4(239, 255, 255, 255),
+            v4(255, 255, 255, 255),
+        ] {
+            assert!(
+                !address_allowed(ip, true),
+                "{ip} should be refused even with allow_private"
+            );
+        }
+        assert_eq!(address_class(v4(0, 0, 0, 1)), Some("this-network address"));
+        assert_eq!(address_class(v4(224, 0, 0, 1)), Some("multicast address"));
+        assert_eq!(
+            address_class(v4(255, 255, 255, 255)),
+            Some("broadcast address")
+        );
         // Private: refused by default, allowed with the opt-in.
         for ip in [
             v4(10, 0, 0, 1),
@@ -366,28 +446,69 @@ mod tests {
             assert!(address_allowed(ip, true), "{ip} should pass with opt-in");
         }
         // 172.31 is the last private /16; 172.32 and 172.15 are public.
-        assert!(ip_is_private(v4(172, 31, 255, 255)));
-        assert!(!ip_is_private(v4(172, 32, 0, 0)));
-        assert!(!ip_is_private(v4(172, 15, 0, 0)));
+        assert_eq!(
+            address_class(v4(172, 31, 255, 255)),
+            Some("private address range")
+        );
+        assert_eq!(address_class(v4(172, 32, 0, 0)), None);
+        assert_eq!(address_class(v4(172, 15, 0, 0)), None);
         // Public: allowed either way.
         assert!(address_allowed(v4(93, 184, 216, 1), false));
         assert!(address_allowed(v4(1, 1, 1, 1), false));
     }
 
     #[test]
-    fn ipv6_classification() {
-        let loopback = IpAddr::V6("::1".parse().unwrap());
-        let link_local = IpAddr::V6("fe80::1".parse().unwrap());
+    fn classification_of_known_v6_addresses() {
+        let cases: &[(IpAddr, Option<&str>)] = &[
+            ("::1".parse().unwrap(), Some("loopback address")),
+            ("fe80::1".parse().unwrap(), Some("link-local address")),
+            (
+                "fd12:3456::1".parse().unwrap(),
+                Some("private address range"),
+            ),
+            ("fc00::1".parse().unwrap(), Some("private address range")),
+            ("fdff::1".parse().unwrap(), Some("private address range")),
+            ("::".parse().unwrap(), Some("unspecified address")),
+            ("ff02::1".parse().unwrap(), Some("multicast address")),
+            ("2606:2800:220:1::2327".parse().unwrap(), None),
+            ("2002:c000:0201::".parse().unwrap(), None),
+        ];
+        for (ip, want) in cases {
+            assert_eq!(&address_class(*ip), want, "{ip}");
+        }
         let ula = IpAddr::V6("fd12:3456::1".parse().unwrap());
-        let public = IpAddr::V6("2606:2800:220:1::2327".parse().unwrap());
-        assert!(ip_is_loopback(loopback));
-        assert!(ip_is_link_local(link_local));
-        assert!(ip_is_private(ula));
         assert!(!address_allowed(ula, false));
         assert!(address_allowed(ula, true));
-        assert!(address_allowed(public, false));
-        assert!(!address_allowed(loopback, true));
-        assert!(!address_allowed(link_local, true));
+    }
+
+    #[test]
+    fn ipv4_mapped_addresses_are_normalised() {
+        // A mapped literal is refused as the v4 address it carries —
+        // `::ffff:127.0.0.1` is loopback, `::ffff:169.254.169.254` is
+        // link-local, `::ffff:10.x` is private.
+        let cases = [
+            ("::ffff:127.0.0.1", "loopback address"),
+            ("::ffff:169.254.169.254", "link-local address"),
+            ("::ffff:10.0.0.1", "private address range"),
+            ("::ffff:192.168.0.1", "private address range"),
+        ];
+        for (lit, want) in cases {
+            let ip: IpAddr = lit.parse().unwrap();
+            let n = normalise(ip);
+            assert_eq!(address_class(n), Some(want), "{lit}");
+            // The raw v6 form and the normalised form must agree: a
+            // mapped loopback is refused with the opt-in on too, a
+            // mapped private address only with it on.
+            assert_eq!(
+                address_allowed(ip, true),
+                address_allowed(n, true),
+                "{lit}: raw and normalised disagree"
+            );
+            assert!(!address_allowed(ip, false), "{lit}");
+        }
+        // A mapped public address stays public once normalised.
+        let ip: IpAddr = "::ffff:93.184.216.1".parse().unwrap();
+        assert!(address_allowed(normalise(ip), false));
     }
 
     #[test]
@@ -397,6 +518,11 @@ mod tests {
             other => panic!("{other:?}"),
         }
         match host_target("127.0.0.1").unwrap() {
+            HostTarget::Literal(IpAddr::V4(v4)) => assert!(v4.is_loopback()),
+            other => panic!("{other:?}"),
+        }
+        // A bare mapped literal is normalised to its IPv4 address.
+        match host_target("::ffff:127.0.0.1").unwrap() {
             HostTarget::Literal(IpAddr::V4(v4)) => assert!(v4.is_loopback()),
             other => panic!("{other:?}"),
         }
@@ -420,36 +546,143 @@ mod tests {
         assert!(!is_text_content_type("video/mp4"));
     }
 
-    #[test]
-    fn url_scheme_and_host_guards() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
+    /// Every refused address class is caught before any connection is
+    /// made: the failure is a refusal, not a socket error. No network
+    /// involved — a literal host resolves to nothing.
+    async fn refused(url: &str) -> String {
+        let tool = PageFetchTool::new(PageFetchConfig::default());
+        let parsed = reqwest::Url::parse(url).unwrap();
+        tool.fetch(&parsed).await.unwrap_err().to_string()
+    }
 
-        // Literal loopback: refused without any resolution.
-        let url = reqwest::Url::parse("http://127.0.0.1/x").unwrap();
-        let err = rt.block_on(check_url(&url, false)).unwrap_err().to_string();
-        assert!(err.contains("loopback"), "got: {err}");
-
-        // Literal private with the opt-in on: allowed.
-        let url = reqwest::Url::parse("http://192.168.1.1/").unwrap();
-        assert!(rt.block_on(check_url(&url, true)).unwrap().is_some());
-
-        // Literal private with the opt-in off: refused.
-        let err = rt.block_on(check_url(&url, false)).unwrap_err().to_string();
-        assert!(err.contains("private"), "got: {err}");
-
-        // Non-http scheme.
-        let url = reqwest::Url::parse("file:///etc/passwd").unwrap();
-        let err = rt.block_on(check_url(&url, false)).unwrap_err().to_string();
+    #[tokio::test]
+    async fn a_non_http_scheme_is_refused() {
+        let err = refused("file:///etc/passwd").await;
         assert!(err.contains("scheme"), "got: {err}");
     }
 
-    /// The pinning path: a literal address goes out with the original
-    /// Host header, the URL's path and query untouched.
+    #[tokio::test]
+    async fn userinfo_is_refused() {
+        let err = refused("http://example.com@127.0.0.1/").await;
+        assert!(err.contains("userinfo"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_literal_loopback_url_is_refused() {
+        let err = refused("http://127.0.0.1:8080/x").await;
+        assert!(err.contains("loopback"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn loopback_stays_refused_with_the_opt_in() {
+        let tool = PageFetchTool::new(PageFetchConfig {
+            allow_private: true,
+            ..Default::default()
+        });
+        let url = reqwest::Url::parse("http://127.0.0.1:8080/x").unwrap();
+        let err = tool.fetch(&url).await.unwrap_err().to_string();
+        assert!(err.contains("loopback"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn unspecified_mapped_and_multicast_literals_are_refused() {
+        for raw in [
+            "http://0.0.0.0/x",
+            "http://[::]/x",
+            "http://[::ffff:127.0.0.1]/x",
+            "http://[::ffff:169.254.169.254]/x",
+            "http://224.0.0.1/x",
+            "http://[ff02::1]/x",
+        ] {
+            let err = refused(raw).await;
+            assert!(
+                err.contains("unspecified")
+                    || err.contains("loopback")
+                    || err.contains("link-local")
+                    || err.contains("multicast")
+                    || err.contains("this-network"),
+                "{raw} → {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_private_url_is_refused_unless_opted_in() {
+        let err = refused("http://192.168.1.1/").await;
+        assert!(err.contains("private"), "got: {err}");
+
+        // Opt-in on: the address gate passes, so the failure is now a
+        // connection error (nothing listens there), not a refusal.
+        let tool = PageFetchTool::new(PageFetchConfig {
+            allow_private: true,
+            timeout_secs: 2,
+            ..Default::default()
+        });
+        let url = reqwest::Url::parse("http://192.168.1.1/").unwrap();
+        let err = tool.fetch(&url).await.unwrap_err().to_string();
+        assert!(!err.contains("private"), "got: {err}");
+    }
+
+    /// The redirect loop bounds itself: a chain that never terminates is
+    /// cut off at `MAX_REDIRECTS`. The guard is pure so this needs no
+    /// reachable server — a stub on loopback would be refused by the
+    /// address gate on the first hop, before the cap is ever met.
     #[test]
-    fn pinned_request_url_keeps_path_and_query() {
-        let mut url = reqwest::Url::parse("http://192.0.2.1:8080/a/b?q=1").unwrap();
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 8080);
-        url.set_host(Some(&addr.ip().to_string())).unwrap();
-        assert_eq!(url.as_str(), "http://192.0.2.1:8080/a/b?q=1");
+    fn the_redirect_chain_is_capped() {
+        let target = reqwest::Url::parse("http://example.com/next").unwrap();
+        for hop in 0..MAX_REDIRECTS {
+            assert!(redirect_or_continue(&target, hop).is_ok(), "hop {hop}");
+        }
+        let err = redirect_or_continue(&target, MAX_REDIRECTS)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("too many redirects"), "got: {err}");
+        assert!(err.contains("example.com/next"), "got: {err}");
+    }
+
+    /// A relative `Location` resolves against the URL that produced it,
+    /// which is what makes a hop's target checkable before connecting.
+    #[test]
+    fn a_relative_location_resolves_against_its_source() {
+        let base = reqwest::Url::parse("https://example.com/a/b?q=1").unwrap();
+        assert_eq!(base.join("/c").unwrap().as_str(), "https://example.com/c");
+        assert_eq!(
+            base.join("d?e=2").unwrap().as_str(),
+            "https://example.com/a/d?e=2"
+        );
+        // A hop to another host is a valid target like any other.
+        assert_eq!(
+            base.join("https://other.example/x").unwrap().as_str(),
+            "https://other.example/x"
+        );
+    }
+
+    /// `resolve()` pinning keeps the request URL's host, so rustls
+    /// verifies the certificate against the name and sends SNI — unlike
+    /// rewriting the URL to the address, which would make it verify
+    /// against an IP literal.
+    #[test]
+    fn pinning_keeps_the_url_host_for_sni() {
+        let url = reqwest::Url::parse("https://example.com/a/b?q=1").unwrap();
+        let client = reqwest::Client::builder()
+            .resolve(
+                url.host_str().unwrap(),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 1)), 0),
+            )
+            .build()
+            .unwrap();
+        let request = client.get(url.clone()).build().unwrap();
+        assert_eq!(request.url().as_str(), "https://example.com/a/b?q=1");
+    }
+
+    #[tokio::test]
+    async fn a_missing_url_is_an_error() {
+        let tool = PageFetchTool::new(PageFetchConfig::default());
+        let err = tool
+            .execute(&serde_json::json!({}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("url"), "got: {err}");
     }
 }
