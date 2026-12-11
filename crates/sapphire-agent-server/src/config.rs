@@ -3204,6 +3204,37 @@ profile = "chat"
         assert!(config_layer::path_allowed(&["session_profile"]));
     }
 
+    /// `page_fetch`'s private-range opt-in is host-only: it decides what
+    /// counts as the agent's own network *on this machine*. The rest of
+    /// `[tools.page_fetch]` stays synced, because those bound the fetch's
+    /// cost rather than what it may reach.
+    #[test]
+    fn page_fetch_allow_private_stays_host_only() {
+        assert!(
+            !config_layer::path_allowed(&["tools", "page_fetch", "allow_private"]),
+            "a synced file must not widen what page_fetch may reach"
+        );
+        // The cost knobs are not: they bound spend, not reach.
+        assert!(config_layer::path_allowed(&[
+            "tools",
+            "page_fetch",
+            "max_bytes"
+        ]));
+        assert!(config_layer::path_allowed(&[
+            "tools",
+            "page_fetch",
+            "timeout_secs"
+        ]));
+        assert!(config_layer::path_allowed(&[
+            "tools",
+            "page_fetch",
+            "user_agent"
+        ]));
+        // The tool's own table is not host-only as a whole — only the one
+        // leaf that decides reach.
+        assert!(config_layer::path_allowed(&["tools", "page_fetch"]));
+    }
+
     #[test]
     fn legacy_channel_keys_are_reported_as_migration_errors() {
         let dir = tempfile::tempdir().unwrap();

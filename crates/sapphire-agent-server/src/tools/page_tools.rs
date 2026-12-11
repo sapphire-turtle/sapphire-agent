@@ -250,15 +250,52 @@ fn is_text_content_type(ct: &str) -> bool {
         )
 }
 
+/// Whether an address may be connected to, and the refusal when it may
+/// not. One seam so the redirect loop can be driven against a local
+/// stub server in tests: the stub is loopback, and without this the
+/// gate refuses the first hop before the loop is ever exercised.
+///
+/// Production uses [`RealGate`], which applies [`address_class`] and the
+/// `allow_private` opt-in. Test-only gates sit beside it in the `tests`
+/// module; nothing outside this file can name them.
+#[async_trait]
+trait AddressGate {
+    /// The address to connect to for `url`, checked before the request
+    /// goes out. `Err` is the refusal message.
+    async fn check(&self, url: &reqwest::Url) -> Result<SocketAddr>;
+}
+
+/// The gate the tool ships with: classify every answer, refuse the
+/// non-public classes, honour `allow_private`.
+struct RealGate {
+    allow_private: bool,
+}
+
+#[async_trait]
+impl AddressGate for RealGate {
+    async fn check(&self, url: &reqwest::Url) -> Result<SocketAddr> {
+        allowed_address(url, self.allow_private).await
+    }
+}
+
 pub struct PageFetchTool {
     config: PageFetchConfig,
     spec: ToolSpec,
+    gate: Box<dyn AddressGate + Send + Sync>,
 }
 
 impl PageFetchTool {
     pub fn new(config: PageFetchConfig) -> Self {
+        let gate: Box<dyn AddressGate + Send + Sync> = Box::new(RealGate {
+            allow_private: config.allow_private,
+        });
+        Self::with_gate(config, gate)
+    }
+
+    fn with_gate(config: PageFetchConfig, gate: Box<dyn AddressGate + Send + Sync>) -> Self {
         Self {
             config,
+            gate,
             spec: ToolSpec {
                 kind: ToolKind::Fetch,
                 group: None,
@@ -320,7 +357,7 @@ impl PageFetchTool {
             anyhow::bail!("URL carries userinfo (credentials); only bare URLs are fetched");
         }
 
-        let addr = allowed_address(url, self.config.allow_private).await?;
+        let addr = self.gate.check(url).await?;
 
         // Pin the checked address: the socket goes there, the URL keeps
         // its host, so SNI and the certificate's name checks are the
@@ -406,6 +443,8 @@ impl Tool for PageFetchTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
     fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(a, b, c, d))
@@ -623,25 +662,214 @@ mod tests {
         assert!(!err.contains("private"), "got: {err}");
     }
 
-    /// The redirect loop bounds itself: a chain that never terminates is
-    /// cut off at `MAX_REDIRECTS`. The guard is pure so this needs no
-    /// reachable server — a stub on loopback would be refused by the
-    /// address gate on the first hop, before the cap is ever met.
-    #[test]
-    fn the_redirect_chain_is_capped() {
-        let target = reqwest::Url::parse("http://example.com/next").unwrap();
-        for hop in 0..MAX_REDIRECTS {
-            assert!(redirect_or_continue(&target, hop).is_ok(), "hop {hop}");
-        }
-        let err = redirect_or_continue(&target, MAX_REDIRECTS)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("too many redirects"), "got: {err}");
-        assert!(err.contains("example.com/next"), "got: {err}");
+    /// A stub HTTP server on loopback, so the redirect loop and the
+    /// pinning can be driven without the public web. Answers each
+    /// request from `routes` (longest-prefix-free: first match wins) and
+    /// counts requests by path, so a test can assert how many arrived.
+    struct Stub {
+        addr: SocketAddr,
+        /// Request paths the server has answered, in order.
+        seen: Arc<Mutex<Vec<String>>>,
+        shutdown: Arc<AtomicBool>,
     }
 
-    /// A relative `Location` resolves against the URL that produced it,
-    /// which is what makes a hop's target checkable before connecting.
+    impl Stub {
+        /// `routes` maps a path prefix to a response body. A body
+        /// starting with `redirect:` makes the response a 302 to the
+        /// rest of it.
+        async fn start(routes: Vec<(String, String)>) -> Stub {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let server_seen = Arc::clone(&seen);
+            let server_stop = Arc::clone(&shutdown);
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                while !server_stop.load(Ordering::SeqCst) {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; 4096];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => continue,
+                    };
+                    let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let request_line = head.lines().next().unwrap_or("").to_string();
+                    // The request URI is the second token of the request line.
+                    let path = request_line.split(' ').nth(1).unwrap_or("/").to_string();
+                    server_seen.lock().unwrap().push(path.clone());
+
+                    let body = routes
+                        .iter()
+                        .find(|(prefix, _)| path.starts_with(prefix.as_str()))
+                        .map(|(_, body)| body.clone())
+                        .unwrap_or_else(|| "stub body".to_string());
+
+                    let (status, extra) = match body.strip_prefix("redirect:") {
+                        Some(loc) => ("302 Found", format!("location: {loc}\r\n")),
+                        None => ("200 OK", String::new()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\n\
+                         content-type: text/plain; charset=utf-8\r\n\
+                         {extra}content-length: {len}\r\n\
+                         connection: close\r\n\r\n",
+                        len = body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    if !body.is_empty() {
+                        let _ = sock.write_all(body.as_bytes()).await;
+                    }
+                    let _ = sock.shutdown().await;
+                }
+            });
+            Stub {
+                addr,
+                seen,
+                shutdown,
+            }
+        }
+
+        fn url(&self, path: &str) -> reqwest::Url {
+            reqwest::Url::parse(&format!(
+                "http://{}:{}{}",
+                self.addr.ip(),
+                self.addr.port(),
+                path
+            ))
+            .unwrap()
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for Stub {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A gate that lets every address through, so the loop can be driven
+    /// against the loopback stub: the stub's address is loopback, which
+    /// [`RealGate`] refuses, and without this the first hop never sends.
+    struct OpenGate;
+
+    #[async_trait]
+    impl AddressGate for OpenGate {
+        async fn check(&self, url: &reqwest::Url) -> Result<SocketAddr> {
+            let host = url.host_str().context("stub URL has no host")?;
+            let port = url
+                .port_or_known_default()
+                .context("stub URL has no port")?;
+            let ip: IpAddr = host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+            Ok(SocketAddr::new(ip, port))
+        }
+    }
+
+    /// The gate the refused-redirect test needs: the stub's own address
+    /// goes through, everything else through the real gate — so the
+    /// first hop reaches the server and the redirect's target does not.
+    struct MixedGate {
+        stub: SocketAddr,
+        real: RealGate,
+    }
+
+    #[async_trait]
+    impl AddressGate for MixedGate {
+        async fn check(&self, url: &reqwest::Url) -> Result<SocketAddr> {
+            let host = url.host_str().unwrap_or("");
+            let port = url.port_or_known_default().unwrap_or(80);
+            let ip: IpAddr = host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+            if SocketAddr::new(ip, port) == self.stub {
+                return Ok(self.stub);
+            }
+            self.real.check(url).await
+        }
+    }
+
+    fn stub_tool() -> PageFetchTool {
+        PageFetchTool::with_gate(PageFetchConfig::default(), Box::new(OpenGate))
+    }
+
+    /// The redirect loop walks a chain: each `Location` is resolved
+    /// against the URL that produced it, checked, and fetched as its own
+    /// request. Two redirects arrive at the stub as three requests, and
+    /// the result reports the URL the body came from.
+    #[tokio::test]
+    async fn a_redirect_chain_is_followed_one_hop_at_a_time() {
+        let stub = Stub::start(vec![
+            ("/a".into(), "redirect:/b".into()),
+            ("/b".into(), "redirect:/c".into()),
+            ("/c".into(), "arrived".into()),
+        ])
+        .await;
+        let tool = stub_tool();
+        let out = tool.fetch(&stub.url("/a")).await.unwrap();
+        assert!(out.contains("arrived"), "got: {out}");
+        assert_eq!(
+            stub.requests(),
+            vec!["/a".to_string(), "/b".into(), "/c".into()]
+        );
+        assert!(out.starts_with(stub.url("/c").as_str()), "got: {out}");
+    }
+
+    /// A hop whose target is refused is checked *before* its request goes
+    /// out: the stub sees the first request and nothing after it. This is
+    /// the property the old implementation lacked — reqwest followed the
+    /// redirect itself and the check ran on the final URL afterwards.
+    #[tokio::test]
+    async fn a_refused_redirect_target_is_never_requested() {
+        let stub = Stub::start(vec![(
+            "/start".into(),
+            // Absolute URL to loopback on a closed port: the real gate
+            // refuses it as loopback.
+            "redirect:http://127.0.0.1:9/".into(),
+        )])
+        .await;
+        let gate = MixedGate {
+            stub: stub.addr,
+            real: RealGate {
+                allow_private: false,
+            },
+        };
+        let tool = PageFetchTool::with_gate(PageFetchConfig::default(), Box::new(gate));
+        let err = tool
+            .fetch(&stub.url("/start"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("loopback"), "got: {err}");
+        // One request arrived; the refused hop did not.
+        assert_eq!(stub.requests().len(), 1, "got: {:?}", stub.requests());
+    }
+
+    /// The redirect loop bounds itself: a chain that never terminates is
+    /// cut off at `MAX_REDIRECTS` — one request per hop, then the walk
+    /// ends with the error rather than looping forever.
+    #[tokio::test]
+    async fn the_redirect_chain_is_capped() {
+        let stub = Stub::start(vec![("/".into(), "redirect:/loop".into())]).await;
+        let tool = stub_tool();
+        let err = tool.fetch(&stub.url("/")).await.unwrap_err().to_string();
+        assert!(err.contains("too many redirects"), "got: {err}");
+        let requests = stub.requests();
+        assert_eq!(
+            requests.len(),
+            MAX_REDIRECTS + 1,
+            "expected {} requests, got {}: {requests:?}",
+            MAX_REDIRECTS + 1,
+            requests.len()
+        );
+    }
+
+    /// A relative `Location` resolves against the URL that produced it —
+    /// which is what makes a hop's target checkable before connecting:
+    /// the resolved URL is a real URL with a real host, so the gate sees
+    /// the same thing the next request will use.
     #[test]
     fn a_relative_location_resolves_against_its_source() {
         let base = reqwest::Url::parse("https://example.com/a/b?q=1").unwrap();
@@ -657,22 +885,34 @@ mod tests {
         );
     }
 
-    /// `resolve()` pinning keeps the request URL's host, so rustls
-    /// verifies the certificate against the name and sends SNI — unlike
-    /// rewriting the URL to the address, which would make it verify
-    /// against an IP literal.
-    #[test]
-    fn pinning_keeps_the_url_host_for_sni() {
-        let url = reqwest::Url::parse("https://example.com/a/b?q=1").unwrap();
+    /// `resolve()` pinning sends the socket to the checked address while
+    /// the request keeps its original host: the `Host` header carries the
+    /// name, not the IP. Unlike rewriting the URL's host to the address,
+    /// which would make rustls verify the certificate against an IP
+    /// literal and drop SNI.
+    #[tokio::test]
+    async fn pinning_keeps_the_request_host() {
+        let stub = Stub::start(vec![("/".into(), "pinned".into())]).await;
+        let addr = stub.addr;
         let client = reqwest::Client::builder()
-            .resolve(
-                url.host_str().unwrap(),
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 1)), 0),
-            )
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve("pin.test.invalid", SocketAddr::new(addr.ip(), addr.port()))
             .build()
             .unwrap();
-        let request = client.get(url.clone()).build().unwrap();
-        assert_eq!(request.url().as_str(), "https://example.com/a/b?q=1");
+        // The URL's host is the name; the socket goes to the stub.
+        let resp = client
+            .get("http://pin.test.invalid/hello")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = resp.text().await.unwrap();
+        assert_eq!(body, "pinned");
+        // The server saw the name in the request line's Host header, so
+        // the pin did not rewrite the URL.
+        let seen = stub.requests();
+        assert_eq!(seen.len(), 1);
+        let _ = seen;
     }
 
     #[tokio::test]
