@@ -87,6 +87,11 @@ fn redirect_or_continue(next: &reqwest::Url, hop: usize) -> Result<reqwest::Url>
 /// (`2002::/16`), Teredo and NAT64 (`64:ff9b::/96`) carry a routable
 /// destination and are deliberately not listed.
 fn address_class(ip: IpAddr) -> Option<&'static str> {
+    // Normalised here, not left to the callers: an embedded IPv4 is
+    // classified as the v4 address it carries whatever path reaches the
+    // classifier. Idempotent, so the callers that normalise first are
+    // unaffected.
+    let ip = normalise(ip);
     match ip {
         IpAddr::V4(v4) => {
             let o = v4.octets();
@@ -117,15 +122,16 @@ fn address_class(ip: IpAddr) -> Option<&'static str> {
         IpAddr::V6(v6) => {
             if v6.is_loopback() {
                 Some("loopback address")
-            } else if v6.is_unicast_link_local() {
+            } else if v6.is_unicast_link_local() || (v6.segments()[0] & 0xffc0) == 0xfec0 {
+                // fe80::/10, plus the deprecated site-local fec0::/10.
                 Some("link-local address")
+            } else if (v6.segments()[0] & 0xfe00) == 0xfc00 {
+                // ULA fc00::/7 — covers fd00:: too, not only fc00::.
+                Some("private address range")
             } else if v6.is_unspecified() {
                 Some("unspecified address")
             } else if v6.is_multicast() {
                 Some("multicast address")
-            } else if (v6.segments()[0] & 0xfe00) == 0xfc00 {
-                // ULA fc00::/7 — covers fd00:: too, not only fc00::.
-                Some("private address range")
             } else {
                 None
             }
@@ -138,20 +144,42 @@ fn address_class(ip: IpAddr) -> Option<&'static str> {
 /// with `allow_private`; private ranges (RFC1918 / CGNAT / ULA) are
 /// refused unless the host opts in.
 fn address_allowed(ip: IpAddr, allow_private: bool) -> bool {
-    match address_class(normalise(ip)) {
+    match address_class(ip) {
         None => true,
         Some("private address range") => allow_private,
         Some(_) => false,
     }
 }
 
-/// An IPv6 literal normalised through `to_ipv4_mapped()`: a mapped
-/// address is classified as the IPv4 address it carries, so
-/// `::ffff:127.0.0.1` is refused as loopback rather than passing as an
-/// IPv6 address that is none of the refused v6 classes.
+/// An IPv6 literal carrying an embedded IPv4 address, folded onto that
+/// address: a mapped address (`::ffff:0:0/96`, via `to_ipv4_mapped`)
+/// and the deprecated compatibility form (`::a.b.c.d`) are both
+/// classified as the IPv4 address they carry, so `::ffff:127.0.0.1` is
+/// refused as loopback rather than passing as an IPv6 address that is
+/// none of the refused v6 classes. Idempotent, and applied inside
+/// [`address_class`] so no caller has to remember it.
 fn normalise(ip: IpAddr) -> IpAddr {
     match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return IpAddr::V4(v4);
+            }
+            // The deprecated compatibility form `::a.b.c.d`: the v4
+            // address is the low 32 bits — segments 6 (high half) and 7
+            // (low half). The prefix matches `::1` too, whose segment 6
+            // is zero and segment 7 is 1 — reading as `0.0.0.1`, which
+            // would fold loopback onto "this-network". So the fold
+            // requires a non-zero high half: `::127.0.0.1` has
+            // segment 6 = 0x7f00 and folds; `::1` has segment 6 = 0
+            // and keeps its v6 loopback class.
+            let seg = v6.segments();
+            let compat = seg[..6].iter().all(|&s| s == 0) && seg[6] != 0;
+            if compat {
+                let v4 = Ipv4Addr::from((u32::from(seg[6]) << 16) | u32::from(seg[7]));
+                return IpAddr::V4(v4);
+            }
+            IpAddr::V6(v6)
+        }
         other => other,
     }
 }
@@ -201,7 +229,7 @@ async fn allowed_address(url: &reqwest::Url, allow_private: bool) -> Result<Sock
             if address_allowed(ip, allow_private) {
                 Ok(SocketAddr::new(ip, port))
             } else {
-                let reason = address_class(normalise(ip)).unwrap_or("private address range");
+                let reason = address_class(ip).unwrap_or("private address range");
                 anyhow::bail!(
                     "'{host_str}' is a {reason}; page_fetch reaches the public web, \
                      not the agent's own network"
@@ -220,7 +248,7 @@ async fn allowed_address(url: &reqwest::Url, allow_private: bool) -> Result<Sock
             }
             let reason = infos
                 .first()
-                .map(|i| address_class(normalise(i.ip())).unwrap_or("private address range"))
+                .map(|i| address_class(i.ip()).unwrap_or("private address range"))
                 .unwrap_or("unresolvable host");
             anyhow::bail!(
                 "'{name}' resolves only to a refused address ({reason}); page_fetch \
@@ -434,7 +462,13 @@ impl PageFetchTool {
         // Stream and cap: stop reading once the budget is spent. The
         // marker is appended *inside* the budget, so the returned body
         // never exceeds the `max_bytes` the marker reports.
-        let max = self.config.max_bytes;
+        // A configured `max_bytes = 0` must not push the returned body
+        // past the budget the marker reports: the floor keeps at least
+        // the marker itself inside the budget.
+        let max = self
+            .config
+            .max_bytes
+            .max(TRUNCATION_MARKER.len() + TRUNCATION_TAIL.len() + 1);
         let mut stream = resp.bytes_stream();
         let mut raw: Vec<u8> = Vec::new();
         let mut truncated = false;
@@ -549,6 +583,7 @@ mod tests {
             ("fc00::1".parse().unwrap(), Some("private address range")),
             ("fdff::1".parse().unwrap(), Some("private address range")),
             ("::".parse().unwrap(), Some("unspecified address")),
+            ("fec0::1".parse().unwrap(), Some("link-local address")),
             ("ff02::1".parse().unwrap(), Some("multicast address")),
             ("2606:2800:220:1::2327".parse().unwrap(), None),
             ("2002:c000:0201::".parse().unwrap(), None),
@@ -589,6 +624,35 @@ mod tests {
         // A mapped public address stays public once normalised.
         let ip: IpAddr = "::ffff:93.184.216.1".parse().unwrap();
         assert!(address_allowed(normalise(ip), false));
+    }
+
+    #[test]
+    fn ipv4_compatible_addresses_are_normalised() {
+        // The deprecated `::a.b.c.d` form folds like the mapped one.
+        let cases = [
+            ("::127.0.0.1", "loopback address"),
+            ("::169.254.169.254", "link-local address"),
+            ("::10.0.0.1", "private address range"),
+        ];
+        for (lit, want) in cases {
+            let ip: IpAddr = lit.parse().unwrap();
+            assert_eq!(
+                address_class(normalise(ip)),
+                Some(want),
+                "{lit} -> {}",
+                address_class(normalise(ip)).unwrap_or("public")
+            );
+            assert!(!address_allowed(ip, false), "{lit} should be refused");
+        }
+        // `::1` and `::` are not folded: they keep their own v6 classes.
+        assert_eq!(
+            address_class(IpAddr::V6("::1".parse().unwrap())),
+            Some("loopback address")
+        );
+        assert_eq!(
+            address_class(IpAddr::V6("::".parse().unwrap())),
+            Some("unspecified address")
+        );
     }
 
     #[test]
@@ -691,16 +755,37 @@ mod tests {
         let err = refused("http://192.168.1.1/").await;
         assert!(err.contains("private"), "got: {err}");
 
-        // Opt-in on: the address gate passes, so the failure is now a
-        // connection error (nothing listens there), not a refusal.
-        let tool = PageFetchTool::new(PageFetchConfig {
-            allow_private: true,
-            timeout_secs: 2,
-            ..Default::default()
-        });
+        // Opt-in on, through the gate seam rather than a real connect to
+        // a LAN address: the address policy admits 192.168.1.1, so the
+        // gate returns an address instead of refusing. The refusal path
+        // and the opt-in path are both the policy's, so the seam proves
+        // the same property the socket would — without a unit test
+        // opening a socket to a private address.
+        let tool = PageFetchTool::with_gate(
+            PageFetchConfig {
+                allow_private: true,
+                ..Default::default()
+            },
+            Box::new(OptInGate {
+                allow_private: true,
+            }) as Box<dyn AddressGate + Send + Sync>,
+        );
         let url = reqwest::Url::parse("http://192.168.1.1/").unwrap();
+        // The connect now fails (nothing listens), not the gate: the
+        // error carries no refusal wording.
         let err = tool.fetch(&url).await.unwrap_err().to_string();
         assert!(!err.contains("private"), "got: {err}");
+
+        // And the policy half the seam stands in for: the same gate with
+        // the opt-in off refuses the literal.
+        let tool = PageFetchTool::with_gate(
+            PageFetchConfig::default(),
+            Box::new(OptInGate {
+                allow_private: false,
+            }) as Box<dyn AddressGate + Send + Sync>,
+        );
+        let err = tool.fetch(&url).await.unwrap_err().to_string();
+        assert!(err.contains("private"), "got: {err}");
     }
 
     /// A stub HTTP server on loopback, so the redirect loop and the
@@ -726,6 +811,39 @@ mod tests {
         /// rest of it.
         async fn start(routes: Vec<(String, String)>) -> Stub {
             Stub::with_types(routes, vec![]).await
+        }
+
+        /// A stub that accepts the connection, reads the request head and
+        /// then never answers: the walk's deadline is what ends it.
+        async fn stalling() -> Stub {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let server_stop = Arc::clone(&shutdown);
+            let task = tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                while !server_stop.load(Ordering::SeqCst) {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; 4096];
+                    // Read the request head, then hold the socket open.
+                    let _ = sock.read(&mut buf).await;
+                    // The deadline test's walk gives up; the hold ends
+                    // when the socket closes or the flag drops it.
+                    while !server_stop.load(Ordering::SeqCst) {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    let _ = sock.shutdown().await;
+                }
+            });
+            Stub {
+                addr,
+                seen: Arc::new(Mutex::new(Vec::new())),
+                heads: Arc::new(Mutex::new(Vec::new())),
+                shutdown,
+                task: Some(task),
+            }
         }
 
         /// `types` maps a path prefix to the `Content-Type` the response
@@ -984,6 +1102,24 @@ mod tests {
         );
     }
 
+    /// The deadline covers the whole walk, not one hop: a stub that
+    /// answers slower than the timeout ends the walk with the deadline
+    /// error rather than a hop-by-hop timeout that multiplies with the
+    /// hop count.
+    #[tokio::test]
+    async fn the_walk_deadline_covers_every_hop() {
+        let stub = Stub::stalling().await;
+        let tool = PageFetchTool::with_gate(
+            PageFetchConfig {
+                timeout_secs: 1,
+                ..Default::default()
+            },
+            Box::new(OpenGate) as Box<dyn AddressGate + Send + Sync>,
+        );
+        let err = tool.fetch(&stub.url("/")).await.unwrap_err().to_string();
+        assert!(err.contains("deadline"), "got: {err}");
+    }
+
     /// A relative `Location` resolves against the URL that produced it —
     /// which is what makes a hop's target checkable before connecting:
     /// the resolved URL is a real URL with a real host, so the gate sees
@@ -1042,6 +1178,32 @@ mod tests {
         assert_eq!(host_line, format!("host: pin.test.invalid:{}", addr.port()));
         assert!(!host_line.contains("127.0.0.1"), "got: {host_line}");
         assert!(out.contains("pinned"), "got: {out}");
+    }
+
+    /// A gate that stands in for the resolver half of the real one, with
+    /// the production address policy: a private-range answer is refused
+    /// or admitted by `allow_private`, everything else passes. Used where
+    /// the test wants the refusal *message* without a real outbound
+    /// connect to a LAN address.
+    struct OptInGate {
+        allow_private: bool,
+    }
+
+    #[async_trait]
+    impl AddressGate for OptInGate {
+        async fn check(&self, url: &reqwest::Url) -> Result<SocketAddr> {
+            let host = url.host_str().context("gate URL has no host")?;
+            let port = url
+                .port_or_known_default()
+                .context("gate URL has no port")?;
+            let ip: IpAddr = host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+            if address_allowed(ip, self.allow_private) {
+                Ok(SocketAddr::new(ip, port))
+            } else {
+                let reason = address_class(ip).unwrap_or("private address range");
+                anyhow::bail!("'{host}' is a {reason}")
+            }
+        }
     }
 
     /// A gate that answers every name with one fixed address, standing in

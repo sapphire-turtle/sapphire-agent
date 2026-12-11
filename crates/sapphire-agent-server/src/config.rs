@@ -5269,8 +5269,11 @@ model = "m"
     /// always has.
     #[test]
     fn page_fetch_config_defaults_and_toml() {
-        // Defaults with the section absent.
-        let tools: crate::config::ToolsConfig = toml::from_str("[tools]\n").unwrap();
+        // Defaults with the section absent. The document is empty, not
+        // `[tools]`: a bare `[tools]` header reopens the root tools table
+        // and the fragment parses into nothing (the #447 trap) — the
+        // section's own path is what the third block below covers.
+        let tools: crate::config::ToolsConfig = toml::from_str("").unwrap();
         assert_eq!(tools.page_fetch.max_bytes, 512 * 1024);
         assert_eq!(tools.page_fetch.timeout_secs, 30);
         assert!(!tools.page_fetch.allow_private);
