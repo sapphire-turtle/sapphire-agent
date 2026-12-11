@@ -869,6 +869,30 @@ mod tests {
         }
     }
 
+    /// Registration follows the fs-group switch: with `[tools.fs]
+    /// enabled` the set carries `page_fetch`; without it, the gate
+    /// declines and the tool is absent.
+    #[tokio::test]
+    async fn registration_follows_the_fs_group_switch() {
+        let ctx = test_workspace();
+
+        let cfg = Config::parse_for_test("[tools.fs]\nenabled = true\n");
+        let tools = default_tool_set(ctx.clone(), None, &[], 4, &cfg).await;
+        let entries = tools.entries().await;
+        assert!(
+            entries.iter().any(|(name, _)| name == "page_fetch"),
+            "page_fetch should be registered with the fs group on: {entries:?}"
+        );
+
+        let cfg = Config::parse_for_test("");
+        let tools = default_tool_set(ctx, None, &[], 4, &cfg).await;
+        let entries = tools.entries().await;
+        assert!(
+            !entries.iter().any(|(name, _)| name == "page_fetch"),
+            "page_fetch should be absent with the fs group off: {entries:?}"
+        );
+    }
+
     /// A disabled/unlisted MCP group must not even launch configured servers.
     #[cfg(unix)] // The sentinel command below uses Unix `touch`.
     #[tokio::test]

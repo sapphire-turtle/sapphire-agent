@@ -297,9 +297,21 @@ fn is_text_content_type(ct: &str) -> bool {
 /// module; nothing outside this file can name them.
 #[async_trait]
 trait AddressGate {
-    /// The address to connect to for `url`, checked before the request
-    /// goes out. `Err` is the refusal message.
-    async fn check(&self, url: &reqwest::Url) -> Result<SocketAddr>;
+    /// The verdict for `url`, before its request goes out. `Ok` carries
+    /// the address to connect to; `Err` is the refusal message and ends
+    /// the walk. Gates that only answer the address policy delegate to
+    /// [`Self::policy_address`]; `OptInGate` answers the send question
+    /// too, so the opt-in half of `a_private_url_is_refused_unless_opted_in`
+    /// proves the policy without a real connect to a LAN address.
+    async fn verdict(&self, url: &reqwest::Url) -> Result<SocketAddr>;
+
+    /// The address policy's own answer for `url`: resolve the host and
+    /// return the address the walk would connect to, honouring
+    /// `allow_private`. Gates that do not answer the send question
+    /// themselves delegate to it, so the policy is written once.
+    async fn policy_address(&self, url: &reqwest::Url, allow_private: bool) -> Result<SocketAddr> {
+        allowed_address(url, allow_private).await
+    }
 }
 
 /// The gate the tool ships with: classify every answer, refuse the
@@ -310,8 +322,8 @@ struct RealGate {
 
 #[async_trait]
 impl AddressGate for RealGate {
-    async fn check(&self, url: &reqwest::Url) -> Result<SocketAddr> {
-        allowed_address(url, self.allow_private).await
+    async fn verdict(&self, url: &reqwest::Url) -> Result<SocketAddr> {
+        self.policy_address(url, self.allow_private).await
     }
 }
 
@@ -410,7 +422,7 @@ impl PageFetchTool {
             anyhow::bail!("URL carries userinfo (credentials); only bare URLs are fetched");
         }
 
-        let addr = self.gate.check(url).await?;
+        let addr = self.gate.verdict(url).await?;
 
         // Pin the checked address: the socket goes there, the URL keeps
         // its host, so SNI and the certificate's name checks are the
@@ -462,13 +474,18 @@ impl PageFetchTool {
         // Stream and cap: stop reading once the budget is spent. The
         // marker is appended *inside* the budget, so the returned body
         // never exceeds the `max_bytes` the marker reports.
-        // A configured `max_bytes = 0` must not push the returned body
-        // past the budget the marker reports: the floor keeps at least
-        // the marker itself inside the budget.
-        let max = self
-            .config
-            .max_bytes
-            .max(TRUNCATION_MARKER.len() + TRUNCATION_TAIL.len() + 1);
+        // A tiny `max_bytes` must not push the returned body past the
+        // budget the marker reports. The reservation below is the
+        // marker, a space, the digits of the budget number and its
+        // tail — computed from the *floored* budget, so the floor and
+        // the reservation agree by construction.
+        let max = self.config.max_bytes.max(
+            TRUNCATION_MARKER.len()
+                + 1
+                + TRUNCATION_TAIL.len()
+                + TRUNCATION_MARKER.len().to_string().len()
+                + TRUNCATION_TAIL.len(),
+        );
         let mut stream = resp.bytes_stream();
         let mut raw: Vec<u8> = Vec::new();
         let mut truncated = false;
@@ -996,7 +1013,7 @@ mod tests {
 
     #[async_trait]
     impl AddressGate for OpenGate {
-        async fn check(&self, url: &reqwest::Url) -> Result<SocketAddr> {
+        async fn verdict(&self, url: &reqwest::Url) -> Result<SocketAddr> {
             let host = url.host_str().context("stub URL has no host")?;
             let port = url
                 .port_or_known_default()
@@ -1016,14 +1033,14 @@ mod tests {
 
     #[async_trait]
     impl AddressGate for MixedGate {
-        async fn check(&self, url: &reqwest::Url) -> Result<SocketAddr> {
+        async fn verdict(&self, url: &reqwest::Url) -> Result<SocketAddr> {
             let host = url.host_str().unwrap_or("");
             let port = url.port_or_known_default().unwrap_or(80);
             let ip: IpAddr = host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
             if SocketAddr::new(ip, port) == self.stub {
                 return Ok(self.stub);
             }
-            self.real.check(url).await
+            self.real.verdict(url).await
         }
     }
 
@@ -1118,6 +1135,14 @@ mod tests {
         );
         let err = tool.fetch(&stub.url("/")).await.unwrap_err().to_string();
         assert!(err.contains("deadline"), "got: {err}");
+        // The deadline bound is the walk's whole budget: a hop that
+        // stalls past `timeout_secs` must not be allowed a second one.
+        // (With per-hop timeouts the walk could run for N hops × the
+        // deadline; the message names the walk's own bound.)
+        assert!(
+            err.contains("every redirect hop"),
+            "the error should name the walk's deadline: {err}"
+        );
     }
 
     /// A relative `Location` resolves against the URL that produced it —
@@ -1191,18 +1216,12 @@ mod tests {
 
     #[async_trait]
     impl AddressGate for OptInGate {
-        async fn check(&self, url: &reqwest::Url) -> Result<SocketAddr> {
-            let host = url.host_str().context("gate URL has no host")?;
-            let port = url
-                .port_or_known_default()
-                .context("gate URL has no port")?;
-            let ip: IpAddr = host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-            if address_allowed(ip, self.allow_private) {
-                Ok(SocketAddr::new(ip, port))
-            } else {
-                let reason = address_class(ip).unwrap_or("private address range");
-                anyhow::bail!("'{host}' is a {reason}")
-            }
+        /// The address policy's own answer, with the gate's flag:
+        /// with the opt-in on, a private-range literal is admitted and
+        /// `hop` proceeds to the connect; with it off, the refusal
+        /// message is the policy's.
+        async fn verdict(&self, url: &reqwest::Url) -> Result<SocketAddr> {
+            self.policy_address(url, self.allow_private).await
         }
     }
 
@@ -1216,7 +1235,7 @@ mod tests {
 
     #[async_trait]
     impl AddressGate for PinnedGate {
-        async fn check(&self, _url: &reqwest::Url) -> Result<SocketAddr> {
+        async fn verdict(&self, _url: &reqwest::Url) -> Result<SocketAddr> {
             Ok(self.addr)
         }
     }
