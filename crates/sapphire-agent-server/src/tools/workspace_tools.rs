@@ -696,19 +696,14 @@ mod tests {
     static TEST_CTX: AppContext = AppContext::new("sapphire-agent").allow_external_paths();
 
     fn test_state() -> Arc<WorkspaceState> {
-        // Set the cache dir from a per-user path: `set_cache_dir` is
+        // Every call site goes through `test_cache_dir`, so the cache dir
+        // is per user and per test process. `set_cache_dir` is
         // first-writer-wins (a `OnceCell`), so every test in this module
-        // shares one path — a fixed one is owned by whichever user ran the
-        // tests first on the host, and every other user's tests then fail
-        // on permissions. Per-process: the pid keeps concurrent test
-        // binaries (and parallel runs) from racing on the same index.
-        TEST_CTX.set_cache_dir(test_cache_dir(&format!(
-            "sapphire-agent-tools-test-cache-{}",
-            std::process::id()
-        )));
-        // Each invocation gets its own root: the state is leaked so its
-        // background workers outlive the test fn, and reusing one root
-        // would let a leaked state's index see another test's files.
+        // shares the one path.
+        TEST_CTX.set_cache_dir(test_cache_dir("sapphire-agent-tools-test-cache"));
+        // Each invocation gets its own root, leaked with the state: the
+        // state's background workers outlive the test fn, and reusing one
+        // root would let a leaked state's index see another test's files.
         let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
         std::fs::create_dir_all(dir.path().join(".sapphire-agent")).unwrap();
         let ws = Workspace::from_root(&TEST_CTX, dir.path()).unwrap();

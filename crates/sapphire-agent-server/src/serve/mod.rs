@@ -5337,7 +5337,9 @@ type = "mock"
         // call's TempDir: the first test to finish would delete it out
         // from under the other's still-open redb files (Access denied on
         // Windows).
-        ctx.set_cache_dir(std::env::temp_dir().join("sapphire-agent-serve-test-cache"));
+        ctx.set_cache_dir(crate::test_support::test_cache_dir(
+            "sapphire-agent-serve-test-cache",
+        ));
 
         let mut state = ServeState::for_test_scripted(
             true,
@@ -7580,7 +7582,9 @@ type = "mock"
         use sapphire_framework::workspace::{AppContext, Workspace, WorkspaceState};
 
         static CTX: AppContext = AppContext::new("sapphire-agent");
-        CTX.set_cache_dir(std::env::temp_dir().join("sapphire-agent-serve-image-test-cache"));
+        CTX.set_cache_dir(crate::test_support::test_cache_dir(
+            "sapphire-agent-serve-image-test-cache",
+        ));
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir_all(root.join(".sapphire-agent")).unwrap();

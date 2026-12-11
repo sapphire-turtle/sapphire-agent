@@ -249,7 +249,9 @@ mod tests {
 
     fn test_workspace(external: bool) -> Arc<WorkspaceState> {
         let ctx = if external { &EXTERNAL } else { &RESTRICTED };
-        ctx.set_cache_dir(std::env::temp_dir().join("sapphire-image-read-test-cache"));
+        ctx.set_cache_dir(crate::test_support::test_cache_dir(
+            "sapphire-image-read-test-cache",
+        ));
         let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir_all(root.join(".sapphire-agent")).unwrap();
