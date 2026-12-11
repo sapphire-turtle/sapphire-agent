@@ -60,6 +60,15 @@ use std::time::Duration;
 /// would otherwise loop; `reqwest`'s own default is 10.
 const MAX_REDIRECTS: usize = 5;
 
+/// The marker appended to a truncated body, which names the budget it
+/// hit. Its full length is reserved out of `max_bytes` — opening and
+/// tail alike — so the returned body never exceeds the budget it
+/// reports.
+const TRUNCATION_MARKER: &str = "\n[... response truncated at";
+
+/// The marker's tail, once the budget number goes in.
+const TRUNCATION_TAIL: &str = " bytes ...]";
+
 /// The redirect guard: `hop` requests have been sent and this one asks
 /// for another. Past the bound the walk ends; otherwise it is the URL to
 /// fetch next. Pure, so the cap is testable without a reachable server.
@@ -323,8 +332,24 @@ impl PageFetchTool {
     }
 
     /// Fetch `url`, following redirects manually: every hop is checked,
-    /// resolved and pinned *before* its request is sent.
+    /// resolved and pinned *before* its request is sent. One deadline
+    /// covers the whole walk — a chain of hops each getting its own
+    /// would let `timeout_secs` multiply by the hop count.
     async fn fetch(&self, url: &reqwest::Url) -> Result<String> {
+        let deadline = Duration::from_secs(self.config.timeout_secs.max(1));
+        let walked = tokio::time::timeout(deadline, self.walk(url)).await;
+        match walked {
+            Ok(result) => result,
+            Err(_) => anyhow::bail!(
+                "page_fetch gave up after {}s (the deadline covers every redirect hop)",
+                deadline.as_secs()
+            ),
+        }
+    }
+
+    /// One redirect hop's worth of walking: resolve, pin, send, and hand
+    /// back either the body or the URL to follow next.
+    async fn walk(&self, url: &reqwest::Url) -> Result<String> {
         let mut current = url.clone();
         let mut hop = 0;
         loop {
@@ -364,8 +389,16 @@ impl PageFetchTool {
         // ones a browser does.
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .resolve(url.host_str().unwrap_or(""), SocketAddr::new(addr.ip(), 0))
-            .timeout(Duration::from_secs(self.config.timeout_secs.max(1)))
+            // reqwest picks up the system proxy by default, and under a
+            // proxy hyper connects to the proxy while the `resolve()`
+            // override is never consulted — the address the gate checked
+            // would not be the address connected to. `page_fetch` reaches
+            // the public web directly, so pinning only holds without one.
+            .no_proxy()
+            .resolve(
+                url.host_str().expect("the hop above checked the host"),
+                SocketAddr::new(addr.ip(), 0),
+            )
             .user_agent(&self.config.user_agent)
             .build()
             .context("could not build HTTP client")?;
@@ -398,7 +431,9 @@ impl PageFetchTool {
             );
         }
 
-        // Stream and cap: stop reading once the budget is spent.
+        // Stream and cap: stop reading once the budget is spent. The
+        // marker is appended *inside* the budget, so the returned body
+        // never exceeds the `max_bytes` the marker reports.
         let max = self.config.max_bytes;
         let mut stream = resp.bytes_stream();
         let mut raw: Vec<u8> = Vec::new();
@@ -407,7 +442,13 @@ impl PageFetchTool {
             let chunk = chunk.context("response body read failed")?;
             raw.extend_from_slice(&chunk);
             if raw.len() > max {
-                raw.truncate(max);
+                // Reserve the marker in full: its opening, the space,
+                // the digits of the budget number, and its tail.
+                let reserved = TRUNCATION_MARKER.len()
+                    + 1
+                    + TRUNCATION_TAIL.len()
+                    + max.checked_ilog10().map_or(1, |d| d as usize + 1);
+                raw.truncate(max.saturating_sub(reserved));
                 truncated = true;
                 break;
             }
@@ -420,7 +461,7 @@ impl PageFetchTool {
             Err(_) => String::from_utf8_lossy(&raw).into_owned(),
         };
         if truncated {
-            body.push_str(&format!("\n[... response truncated at {max} bytes ...]"));
+            body.push_str(&format!("{TRUNCATION_MARKER} {max}{TRUNCATION_TAIL}"));
         }
         Ok((status.as_u16(), content_type, body, None))
     }
@@ -670,7 +711,13 @@ mod tests {
         addr: SocketAddr,
         /// Request paths the server has answered, in order.
         seen: Arc<Mutex<Vec<String>>>,
+        /// The whole request head of each request, in order — so a test
+        /// can inspect headers (`Host`, user agent), not just the path.
+        heads: Arc<Mutex<Vec<String>>>,
         shutdown: Arc<AtomicBool>,
+        /// The accept loop, aborted on drop: the flag alone leaves the
+        /// task parked in `accept()` until the next connection arrives.
+        task: Option<tokio::task::JoinHandle<()>>,
     }
 
     impl Stub {
@@ -678,13 +725,21 @@ mod tests {
         /// starting with `redirect:` makes the response a 302 to the
         /// rest of it.
         async fn start(routes: Vec<(String, String)>) -> Stub {
+            Stub::with_types(routes, vec![]).await
+        }
+
+        /// `types` maps a path prefix to the `Content-Type` the response
+        /// carries, for the routes that need one other than text.
+        async fn with_types(routes: Vec<(String, String)>, types: Vec<(String, String)>) -> Stub {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let heads: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
             let shutdown = Arc::new(AtomicBool::new(false));
             let server_seen = Arc::clone(&seen);
+            let server_heads = Arc::clone(&heads);
             let server_stop = Arc::clone(&shutdown);
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 while !server_stop.load(Ordering::SeqCst) {
                     let Ok((mut sock, _)) = listener.accept().await else {
@@ -700,6 +755,7 @@ mod tests {
                     // The request URI is the second token of the request line.
                     let path = request_line.split(' ').nth(1).unwrap_or("/").to_string();
                     server_seen.lock().unwrap().push(path.clone());
+                    server_heads.lock().unwrap().push(head.clone());
 
                     let body = routes
                         .iter()
@@ -711,9 +767,14 @@ mod tests {
                         Some(loc) => ("302 Found", format!("location: {loc}\r\n")),
                         None => ("200 OK", String::new()),
                     };
+                    let content_type = types
+                        .iter()
+                        .find(|(prefix, _)| path.starts_with(prefix.as_str()))
+                        .map(|(_, ct)| ct.clone())
+                        .unwrap_or_else(|| "text/plain; charset=utf-8".to_string());
                     let head = format!(
                         "HTTP/1.1 {status}\r\n\
-                         content-type: text/plain; charset=utf-8\r\n\
+                         content-type: {content_type}\r\n\
                          {extra}content-length: {len}\r\n\
                          connection: close\r\n\r\n",
                         len = body.len()
@@ -728,7 +789,9 @@ mod tests {
             Stub {
                 addr,
                 seen,
+                heads,
                 shutdown,
+                task: Some(task),
             }
         }
 
@@ -742,6 +805,11 @@ mod tests {
             .unwrap()
         }
 
+        /// The request heads, in order.
+        fn request_heads(&self) -> Vec<String> {
+            self.heads.lock().unwrap().clone()
+        }
+
         fn requests(&self) -> Vec<String> {
             self.seen.lock().unwrap().clone()
         }
@@ -750,7 +818,57 @@ mod tests {
     impl Drop for Stub {
         fn drop(&mut self) {
             self.shutdown.store(true, Ordering::SeqCst);
+            if let Some(task) = self.task.take() {
+                task.abort();
+            }
         }
+    }
+
+    /// A body larger than the budget is cut, and the marker says so
+    /// without pushing the result past the budget it reports.
+    #[tokio::test]
+    async fn a_body_over_the_budget_is_truncated() {
+        let stub = Stub::start(vec![("/".into(), "x".repeat(5000))]).await;
+        let tool = PageFetchTool::with_gate(
+            PageFetchConfig {
+                max_bytes: 100,
+                ..PageFetchConfig::default()
+            },
+            Box::new(OpenGate) as Box<dyn AddressGate + Send + Sync>,
+        );
+        let out = tool.fetch(&stub.url("/big")).await.unwrap();
+        assert!(out.contains("truncated"), "no marker in: {out}");
+        // The marker names the budget, and the body stays inside it:
+        // the marker is appended after the two header lines, so measure
+        // from there.
+        // The two header lines come first, then a blank line, then the
+        // body. The marker is part of the budget, so the body — marker
+        // included — stays at or under `max_bytes`.
+        let after_headers = out.split_once("\n\n").map(|(_, b)| b).unwrap_or("");
+        let body = after_headers.strip_prefix('\n').unwrap_or(after_headers);
+        assert!(
+            body.len() <= 100,
+            "body past the budget: {} bytes ({body:?})",
+            body.len()
+        );
+        assert!(body.contains("truncated at 100 bytes ...]"), "got: {out}");
+    }
+
+    /// A binary content type is refused before the body is read, and the
+    /// refusal goes through `fetch` rather than only the classifier.
+    #[tokio::test]
+    async fn a_binary_content_type_is_refused() {
+        let stub = Stub::with_types(
+            vec![("/bin".into(), "GIF89a....".into())],
+            vec![("/bin".into(), "image/gif".into())],
+        )
+        .await;
+        let tool = PageFetchTool::with_gate(
+            PageFetchConfig::default(),
+            Box::new(OpenGate) as Box<dyn AddressGate + Send + Sync>,
+        );
+        let err = tool.fetch(&stub.url("/bin")).await.unwrap_err().to_string();
+        assert!(err.contains("image/gif"), "got: {err}");
     }
 
     /// A gate that lets every address through, so the loop can be driven
@@ -890,29 +1008,55 @@ mod tests {
     /// name, not the IP. Unlike rewriting the URL's host to the address,
     /// which would make rustls verify the certificate against an IP
     /// literal and drop SNI.
+    ///
+    /// Driven through the tool's own `fetch`, so the builder chain under
+    /// test is the production one: a regression that rewrote the URL's
+    /// host to the checked address would fail here.
     #[tokio::test]
     async fn pinning_keeps_the_request_host() {
         let stub = Stub::start(vec![("/".into(), "pinned".into())]).await;
         let addr = stub.addr;
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .resolve("pin.test.invalid", SocketAddr::new(addr.ip(), addr.port()))
-            .build()
-            .unwrap();
-        // The URL's host is the name; the socket goes to the stub.
-        let resp = client
-            .get("http://pin.test.invalid/hello")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 200);
-        let body = resp.text().await.unwrap();
-        assert_eq!(body, "pinned");
-        // The server saw the name in the request line's Host header, so
-        // the pin did not rewrite the URL.
-        let seen = stub.requests();
-        assert_eq!(seen.len(), 1);
-        let _ = seen;
+        // The gate resolves the name to the stub's address, the way a real
+        // DNS answer would.
+        let tool = PageFetchTool::with_gate(
+            PageFetchConfig::default(),
+            Box::new(PinnedGate { addr }) as Box<dyn AddressGate + Send + Sync>,
+        );
+        // The URL carries the stub's port: the pin keeps the URL's port
+        // and replaces only the address, so the socket lands on the stub.
+        let url =
+            reqwest::Url::parse(&format!("http://pin.test.invalid:{}/hello", addr.port())).unwrap();
+        let out = tool.fetch(&url).await.unwrap();
+
+        // The socket went to the stub, and the request the stub saw
+        // carries the name as its Host — not the address.
+        let heads = stub.request_heads();
+        assert_eq!(heads.len(), 1, "expected exactly one request");
+        let host_line = heads[0]
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("host:"))
+            .unwrap_or_else(|| panic!("no Host header in {heads:?}"));
+        // The name, not `127.0.0.1:<port>`: pinning replaced the address
+        // and left the URL's host alone. A non-default port is carried
+        // along, as HTTP requires.
+        assert_eq!(host_line, format!("host: pin.test.invalid:{}", addr.port()));
+        assert!(!host_line.contains("127.0.0.1"), "got: {host_line}");
+        assert!(out.contains("pinned"), "got: {out}");
+    }
+
+    /// A gate that answers every name with one fixed address, standing in
+    /// for a DNS answer. The port is the stub's: `hop` pins with port `0`
+    /// and lets the URL's own port win, so the port here only stands in
+    /// for the answer a resolver would give.
+    struct PinnedGate {
+        addr: SocketAddr,
+    }
+
+    #[async_trait]
+    impl AddressGate for PinnedGate {
+        async fn check(&self, _url: &reqwest::Url) -> Result<SocketAddr> {
+            Ok(self.addr)
+        }
     }
 
     #[tokio::test]
