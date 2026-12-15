@@ -99,18 +99,24 @@ pub fn config_reason(
     )
 }
 
-/// `text` with the config path taken out of the wordings that name it.
+/// `text` with every mention of the config path taken out.
 ///
 /// The path is named once, in the wrapper `config_reason` builds, so a layer
 /// that repeats it in its own wording loses that repetition rather than
-/// printing it twice. `load_config` wraps with "Failed to load config from
-/// <path>"; the removed-settings and `standby_mode` checks say "config at
-/// <path> …".
+/// printing it twice. The wordings are `Config::load_layered_in`'s and its
+/// checks' — "Failed to read/parse config file: <path>", "Failed to load
+/// config from <path>", "config at <path> …", "invalid configuration in
+/// <path>: …" — but the path is matched on its own, so a wording added later
+/// is covered too.
 fn strip_path(text: String, path: &str) -> String {
-    text.replace(&format!("Failed to load config from {path}"), "")
-        .replace(&format!("config at {path} "), "")
-        .trim()
-        .to_owned()
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find(path) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + path.len()..];
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -172,6 +178,26 @@ mod tests {
             !reason.contains("config at /nope"),
             "the wrapper's wording came back: {reason}"
         );
+    }
+
+    #[test]
+    fn every_load_layer_loses_its_copy_of_the_path() {
+        let path = "/nope/config.toml";
+        for wording in [
+            format!("Failed to read config file: {path}"),
+            format!("Failed to parse config file: {path}"),
+            format!("Failed to load config from {path}"),
+            format!("config at {path} uses settings that were removed: x"),
+            format!("invalid configuration in {path}: bad profile"),
+        ] {
+            let error = anyhow::anyhow!(wording.clone());
+            let reason = config_reason("sapphire-agent", std::path::Path::new(path), &error);
+            assert_eq!(
+                reason.matches(path).count(),
+                1,
+                "the path is named more than once for {wording}: {reason}"
+            );
+        }
     }
 
     #[test]
