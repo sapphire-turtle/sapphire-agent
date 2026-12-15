@@ -8,98 +8,160 @@
 //! starting and false of one that will never have an agent until its config
 //! is fixed.
 //!
-//! The reason is set once, when the agentless server is built, and read by
-//! every agent-backed method through [`agent_unavailable`]. It is also the
-//! server's own row in `status`, through [`status_rows`].
-
-use std::sync::OnceLock;
+//! The reason is held by the tunnels that serve the agent's methods
+//! ([`Agentless`]), set once when the agentless server is built, and read by
+//! every method that needs the agent through [`Agentless::unavailable`]. The
+//! same value is the server's own row in `status`, through
+//! [`Agentless::status_rows`].
 
 use sapphire_framework::ipc::{RpcError, codes};
 use sapphire_framework_server_api::StatusRow;
 
-/// Why the agent is not running, once per process. `None` while the agent is
-/// simply still starting, `Some` once a server has come up without one.
-static REASON: OnceLock<Option<String>> = OnceLock::new();
-
-/// Record why this server has no agent. Called once, by the agentless server
-/// before it starts; a second call is ignored, as the first reason is the one
-/// that stopped the agent.
-pub fn set(reason: impl Into<String>) {
-    let _ = REASON.set(Some(reason.into()));
+/// The agent's methods, on a server that has no agent.
+///
+/// Built before the agent, like the tunnels themselves, so the reason arrives
+/// with them: [`Agentless::default`] is the "still starting" server, and
+/// [`Agentless::agentless`] the one whose config failed.
+#[derive(Clone, Default)]
+pub struct Agentless {
+    reason: Option<std::sync::Arc<str>>,
 }
 
-/// The recorded reason, when there is one.
-pub fn reason() -> Option<&'static str> {
-    REASON.get().and_then(|r| r.as_deref())
-}
+impl Agentless {
+    /// A server that came up without an agent, and why.
+    pub fn without_agent(reason: impl Into<std::sync::Arc<str>>) -> Self {
+        Self {
+            reason: Some(reason.into()),
+        }
+    }
 
-/// The error an agent-backed method returns when there is no agent: the
-/// reason itself when the server came up without one, and the generic
-/// "still starting" when it has not been built yet.
-pub fn agent_unavailable() -> RpcError {
-    let message = match reason() {
-        Some(why) => why.to_owned(),
-        None => "the agent is still starting; try again once `sapphire-agent status` shows it \
-             serving"
-            .to_owned(),
-    };
-    RpcError {
-        code: codes::INTERNAL_ERROR,
-        message,
-        data: None,
+    /// The reason, when this server has no agent.
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
+    /// The error a method that needs the agent returns: the reason on a
+    /// server that has none, and "still starting" on one that is merely
+    /// starting.
+    pub fn unavailable(&self) -> RpcError {
+        let message = match self.reason() {
+            Some(why) => format!("the agent is not running: {why}"),
+            None => "the agent is still starting; try again once `sapphire-agent status` shows it \
+                 serving"
+                .to_owned(),
+        };
+        RpcError {
+            code: codes::INTERNAL_ERROR,
+            message,
+            data: None,
+        }
+    }
+
+    /// The application's rows for `status`: one line saying the agent is not
+    /// running, and why. Empty when the agent is up — the framework's own
+    /// `running` line is all there is to say then.
+    pub fn status_rows(&self) -> Vec<StatusRow> {
+        match self.reason() {
+            Some(why) => vec![StatusRow {
+                name: "agent".into(),
+                value: format!("not running: {why}"),
+            }],
+            None => Vec::new(),
+        }
     }
 }
 
-/// The application's rows for `status`: one line saying the agent is not
-/// running, and why. Empty when the agent is up — the framework's own
-/// `running` line is all there is to say then.
-pub fn status_rows() -> Vec<StatusRow> {
-    match reason() {
-        Some(why) => vec![StatusRow {
-            name: "agent".into(),
-            value: format!("not running: {why}"),
-        }],
-        None => Vec::new(),
-    }
+/// Why a server came up without its agent, from the config that failed.
+///
+/// Names the config and the error itself, and points at `verify`. The path is
+/// passed separately from the error because `load_config` already wraps its
+/// own failures with it, and a message that says the same path twice reads as
+/// two different faults.
+pub fn config_reason(
+    app_name: &str,
+    config_path: &std::path::Path,
+    error: &anyhow::Error,
+) -> String {
+    let cause = error
+        .chain()
+        .map(|e| e.to_string())
+        // The path is named once, here; a layer that repeats it in its own
+        // wording loses that repetition rather than printing it twice.
+        .map(|e| strip_path(e, &config_path.display().to_string()))
+        .find(|e| !e.is_empty())
+        .unwrap_or_else(|| error.to_string());
+    format!(
+        "the server could not use its config ({config_path}: {cause}); `sapphire-agent acp`, \
+         `chat` and the desktop have no agent to reach until it is fixed. Run `{app_name} \
+         verify` for details",
+        app_name = app_name,
+        config_path = config_path.display(),
+    )
+}
+
+/// `text` with every `Failed to load config from <path>` taken out.
+fn strip_path(text: String, path: &str) -> String {
+    text.replace(&format!("Failed to load config from {path}"), "")
+        .trim()
+        .to_owned()
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::*;
 
-    /// The tests share one process, and with it one `REASON`. Each test that
-    /// sets or reads it takes this lock, so they cannot observe each other's
-    /// reason.
-    pub(in crate::serve) async fn lock() -> tokio::sync::MutexGuard<'static, ()> {
-        LOCK.lock().await
+    #[test]
+    fn a_starting_server_says_it_is_starting() {
+        let agentless = Agentless::default();
+        assert_eq!(agentless.reason(), None);
+        assert!(agentless.status_rows().is_empty());
+        let err = agentless.unavailable();
+        assert_eq!(err.code, codes::INTERNAL_ERROR);
+        assert!(err.message.contains("still starting"), "{}", err.message);
     }
 
-    /// A test that needs the generic "still starting" wording: it holds the
-    /// lock and steps aside when another test has already recorded a reason.
-    pub(in crate::serve) async fn no_reason_yet() -> Option<tokio::sync::MutexGuard<'static, ()>> {
-        let guard = LOCK.lock().await;
-        reason().is_none().then_some(guard)
-    }
-
-    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    #[tokio::test]
-    async fn a_reason_survives_being_set_twice_and_reaches_both_readers() {
-        let _guard = lock().await;
-        set("the server could not use its config (/nope/config.toml: No such file or directory)");
-        set("another reason");
-
-        let err = agent_unavailable();
+    #[test]
+    fn an_agentless_server_says_why_in_both_places() {
+        let agentless = Agentless::without_agent(
+            "the server could not use its config (/nope/config.toml: nope)",
+        );
+        let err = agentless.unavailable();
         assert_eq!(err.code, codes::INTERNAL_ERROR);
         assert!(
-            err.message.contains("/nope/config.toml"),
-            "got {}",
+            err.message.starts_with("the agent is not running:"),
+            "{}",
             err.message
         );
+        assert!(err.message.contains("/nope/config.toml"), "{}", err.message);
 
-        let rows = status_rows();
+        let rows = agentless.status_rows();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "agent");
         assert!(rows[0].value.contains("not running"), "{}", rows[0].value);
+        assert!(
+            rows[0].value.contains("/nope/config.toml"),
+            "{}",
+            rows[0].value
+        );
+    }
+
+    #[test]
+    fn the_reason_names_the_config_once_and_the_binary_not_the_path() {
+        let err = anyhow::anyhow!(
+            "Failed to load config from /nope/config.toml: No such file or directory (os error 2)"
+        );
+        let reason = config_reason(
+            "sapphire-agent",
+            std::path::Path::new("/nope/config.toml"),
+            &err,
+        );
+        assert!(reason.contains("/nope/config.toml"), "{reason}");
+        assert!(reason.contains("No such file or directory"), "{reason}");
+        assert!(reason.contains("Run `sapphire-agent verify`"), "{reason}");
+        assert_eq!(
+            reason.matches("/nope/config.toml").count(),
+            1,
+            "the path is named twice: {reason}"
+        );
     }
 }

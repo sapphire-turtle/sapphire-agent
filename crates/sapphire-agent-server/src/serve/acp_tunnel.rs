@@ -79,6 +79,8 @@ pub const CLOSED: &str = "sapphire-agent.acp.closed";
 #[derive(Clone, Default)]
 pub struct AcpTunnel {
     inner: Arc<Inner>,
+    /// Why there is no agent, on a server that came up without one.
+    agentless: crate::serve::agentless::Agentless,
 }
 
 #[derive(Default)]
@@ -125,6 +127,14 @@ fn failed(message: impl Into<String>) -> RpcError {
 }
 
 impl AcpTunnel {
+    /// A tunnel for a server that came up without an agent, and why.
+    pub fn agentless(agentless: crate::serve::agentless::Agentless) -> Self {
+        Self {
+            inner: Arc::new(Inner::default()),
+            agentless,
+        }
+    }
+
     /// Start answering [`OPEN`], with the agent now built.
     pub fn attach(&self, state: Arc<ServeState>) {
         if self.inner.state.set(state).is_err() {
@@ -164,7 +174,7 @@ impl AcpTunnel {
     /// whose peer has left does.
     async fn open(&self, peer: PeerHandle) -> std::result::Result<Value, RpcError> {
         let Some(state) = self.inner.state.get().cloned() else {
-            return Err(crate::serve::agentless::agent_unavailable());
+            return Err(self.agentless.unavailable());
         };
         let Some(profile) = state
             .config
@@ -750,12 +760,6 @@ mod tests {
 
     #[tokio::test]
     async fn before_the_agent_is_built_the_relay_is_told_to_wait() {
-        let _guard = crate::serve::agentless::tests::lock().await;
-        if crate::serve::agentless::reason().is_some() {
-            // Another test in this process already recorded a reason; the
-            // generic wording is that test's to check.
-            return;
-        }
         let tunnel = AcpTunnel::default();
         let editor = Editor::start(connected(&tunnel).await);
         let err = editor.relay.await.unwrap().unwrap_err();
@@ -766,11 +770,9 @@ mod tests {
     /// "still starting" — the config it could not use is named.
     #[tokio::test]
     async fn an_agentless_server_names_the_config_that_failed() {
-        let _guard = crate::serve::agentless::tests::lock().await;
-        crate::serve::agentless::set(
+        let tunnel = AcpTunnel::agentless(crate::serve::agentless::Agentless::without_agent(
             "the server could not use its config (/nope/config.toml: No such file or directory)",
-        );
-        let tunnel = AcpTunnel::default();
+        ));
         let editor = Editor::start(connected(&tunnel).await);
         let err = editor.relay.await.unwrap().unwrap_err();
         let err = format!("{err:#}");

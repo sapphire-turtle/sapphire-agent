@@ -194,11 +194,15 @@ pub async fn serve_without_agent(
     // The agent-backed methods are registered too, so `acp` / `chat` / the
     // desktop are answered with the reason rather than a method that does
     // not exist, and `status` says the agent is not running.
-    let acp = crate::serve::acp_tunnel::AcpTunnel::default();
-    let chat = crate::serve::chat_ipc::ChatTunnel::default();
+    let agentless = crate::serve::agentless::Agentless::without_agent(
+        crate::serve::agentless::config_reason(APP_CTX.app_name, host_config, &error),
+    );
+    let acp = crate::serve::acp_tunnel::AcpTunnel::agentless(agentless.clone());
+    let chat = crate::serve::chat_ipc::ChatTunnel::agentless(agentless);
+    let rows = chat.status_rows();
     let server = build(edition)
         .key_profiles(profiles)
-        .status_rows(std::sync::Arc::new(crate::serve::agentless::status_rows))
+        .status_rows(std::sync::Arc::new(move || rows.clone()))
         .extend(move |router| chat.router(acp.router(router)));
     let (server, _sync) = with_sync(server);
     let host = Arc::clone(server.host());

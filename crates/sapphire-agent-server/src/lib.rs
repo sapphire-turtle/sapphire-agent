@@ -514,16 +514,6 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
         // workspace its config lives in.
         Err(e) if let Mode::Serve { edition, .. } = mode => {
             let selected = selection.as_ref().map(|s| s.root.as_path());
-            // Say why there is no agent, so the methods that need one — and
-            // `status` — can name the config that is at fault instead of
-            // answering "still starting" forever.
-            serve::agentless::set(format!(
-                "the server could not use its config ({0}: {1:#}); `sapphire-agent acp`, \
-                 `chat` and the desktop have no agent to reach until it is fixed. Run \
-                 `{0} verify` for details",
-                config_path.display(),
-                e
-            ));
             return app_server::serve_without_agent(e, &config_path, selected, edition).await;
         }
         Err(e) => return Err(e),

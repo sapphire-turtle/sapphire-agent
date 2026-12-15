@@ -37,8 +37,13 @@ fn store_error(e: AvatarError) -> RpcError {
 
 /// Decode `ctx`'s params, run `f` on the store off the async threads (it
 /// hashes and copies whole files), and map its error to an RPC error.
+///
+/// `agentless` is what the methods say when the store is not there: the
+/// reason on a server that came up without an agent, "still starting" on one
+/// that is merely starting.
 async fn run<P, T>(
     cell: Cell,
+    agentless: crate::serve::agentless::Agentless,
     ctx: RequestCtx,
     method: &'static str,
     f: impl FnOnce(&AvatarStore, P) -> Result<T, AvatarError> + Send + 'static,
@@ -47,10 +52,7 @@ where
     P: for<'de> Deserialize<'de> + Send + 'static,
     T: Into<Value> + Send + 'static,
 {
-    let store = cell
-        .get()
-        .cloned()
-        .ok_or_else(crate::serve::agentless::agent_unavailable)?;
+    let store = cell.get().cloned().ok_or_else(|| agentless.unavailable())?;
     let params: P = serde_json::from_value(ctx.params).map_err(|e| {
         rpc_error(
             codes::INVALID_PARAMS,
@@ -64,11 +66,6 @@ where
         .map_err(store_error)
 }
 
-/// The error an avatar method returns before the agent has been built.
-fn still_starting() -> RpcError {
-    crate::serve::agentless::agent_unavailable()
-}
-
 #[derive(Deserialize)]
 struct InstallParams {
     #[serde(default)]
@@ -78,8 +75,12 @@ struct InstallParams {
 /// `avatar.install_default`: run the installer, sending its progress to the
 /// asking client as notifications (best effort: the install goes on, and
 /// the callback keeps firing, when that client has gone).
-async fn install_default(cell: InstallerCell, ctx: RequestCtx) -> Reply {
-    let installer = cell.get().cloned().ok_or_else(still_starting)?;
+async fn install_default(
+    cell: InstallerCell,
+    agentless: crate::serve::agentless::Agentless,
+    ctx: RequestCtx,
+) -> Reply {
+    let installer = cell.get().cloned().ok_or_else(|| agentless.unavailable())?;
     let params: InstallParams = serde_json::from_value(ctx.params).map_err(|e| {
         rpc_error(
             codes::INVALID_PARAMS,
@@ -152,8 +153,14 @@ struct RemoveParams {
 }
 
 /// Register the eight `avatar.*` methods on `router`; they answer from
-/// `cell` once the agent has filled it.
-pub fn register(router: Router, cell: Cell, installer: InstallerCell) -> Router {
+/// `cell` once the agent has filled it, and from `agentless` when there is
+/// no agent to fill it.
+pub fn register(
+    router: Router,
+    cell: Cell,
+    installer: InstallerCell,
+    agentless: crate::serve::agentless::Agentless,
+) -> Router {
     let (c1, c2, c3, c4, c5, c6, c7) = (
         cell.clone(),
         cell.clone(),
@@ -163,11 +170,22 @@ pub fn register(router: Router, cell: Cell, installer: InstallerCell) -> Router 
         cell.clone(),
         cell,
     );
+    let (a1, a2, a3, a4, a5, a6, a7, a8) = (
+        agentless.clone(),
+        agentless.clone(),
+        agentless.clone(),
+        agentless.clone(),
+        agentless.clone(),
+        agentless.clone(),
+        agentless.clone(),
+        agentless,
+    );
     router
         .method(AVATAR_MANIFEST, move |ctx| {
+            let agentless = a1.clone();
             let cell = c1.clone();
             async move {
-                run(cell, ctx, AVATAR_MANIFEST, |s, _: Value| {
+                run(cell, agentless, ctx, AVATAR_MANIFEST, |s, _: Value| {
                     s.manifest()
                         .map(|m| serde_json::to_value(m).unwrap_or(Value::Null))
                 })
@@ -175,9 +193,10 @@ pub fn register(router: Router, cell: Cell, installer: InstallerCell) -> Router 
             }
         })
         .method(AVATAR_READ, move |ctx| {
+            let agentless = a2.clone();
             let cell = c2.clone();
             async move {
-                run(cell, ctx, AVATAR_READ, |s, p: ReadParams| {
+                run(cell, agentless, ctx, AVATAR_READ, |s, p: ReadParams| {
                     let (bytes, eof) = s.read(&p.path, p.offset, p.len)?;
                     Ok(json!({
                         "data": base64::engine::general_purpose::STANDARD.encode(bytes),
@@ -188,56 +207,88 @@ pub fn register(router: Router, cell: Cell, installer: InstallerCell) -> Router 
             }
         })
         .method(AVATAR_WRITE_BEGIN, move |ctx| {
+            let agentless = a3.clone();
             let cell = c3.clone();
             async move {
-                run(cell, ctx, AVATAR_WRITE_BEGIN, |s, p: BeginParams| {
-                    let id = s.write_begin(&p.path, p.size, &p.sha256)?;
-                    Ok(json!({ "upload_id": id }))
-                })
+                run(
+                    cell,
+                    agentless,
+                    ctx,
+                    AVATAR_WRITE_BEGIN,
+                    |s, p: BeginParams| {
+                        let id = s.write_begin(&p.path, p.size, &p.sha256)?;
+                        Ok(json!({ "upload_id": id }))
+                    },
+                )
                 .await
             }
         })
         .method(AVATAR_WRITE_CHUNK, move |ctx| {
+            let agentless = a4.clone();
             let cell = c4.clone();
             async move {
-                run(cell, ctx, AVATAR_WRITE_CHUNK, |s, p: ChunkParams| {
-                    let data = base64::engine::general_purpose::STANDARD
-                        .decode(&p.data)
-                        .map_err(|e| AvatarError::Invalid(format!("data is not base64: {e}")))?;
-                    s.write_chunk(&p.upload_id, p.offset, &data)?;
-                    Ok(json!({}))
-                })
+                run(
+                    cell,
+                    agentless,
+                    ctx,
+                    AVATAR_WRITE_CHUNK,
+                    |s, p: ChunkParams| {
+                        let data = base64::engine::general_purpose::STANDARD
+                            .decode(&p.data)
+                            .map_err(|e| {
+                                AvatarError::Invalid(format!("data is not base64: {e}"))
+                            })?;
+                        s.write_chunk(&p.upload_id, p.offset, &data)?;
+                        Ok(json!({}))
+                    },
+                )
                 .await
             }
         })
         .method(AVATAR_WRITE_COMMIT, move |ctx| {
+            let agentless = a5.clone();
             let cell = c5.clone();
             async move {
-                run(cell, ctx, AVATAR_WRITE_COMMIT, |s, p: CommitParams| {
-                    s.write_commit(&p.upload_id)?;
-                    Ok(json!({}))
-                })
+                run(
+                    cell,
+                    agentless,
+                    ctx,
+                    AVATAR_WRITE_COMMIT,
+                    |s, p: CommitParams| {
+                        s.write_commit(&p.upload_id)?;
+                        Ok(json!({}))
+                    },
+                )
                 .await
             }
         })
         .method(AVATAR_SET_MANIFEST, move |ctx| {
+            let agentless = a6.clone();
             let cell = c6.clone();
             async move {
-                run(cell, ctx, AVATAR_SET_MANIFEST, |s, p: AvatarConfig| {
-                    s.set_config(&p)?;
-                    Ok(json!({}))
-                })
+                run(
+                    cell,
+                    agentless,
+                    ctx,
+                    AVATAR_SET_MANIFEST,
+                    |s, p: AvatarConfig| {
+                        s.set_config(&p)?;
+                        Ok(json!({}))
+                    },
+                )
                 .await
             }
         })
         .method(AVATAR_INSTALL_DEFAULT, move |ctx| {
+            let agentless = a7.clone();
             let cell = installer.clone();
-            async move { install_default(cell, ctx).await }
+            async move { install_default(cell, agentless, ctx).await }
         })
         .method(AVATAR_REMOVE, move |ctx| {
+            let agentless = a8.clone();
             let cell = c7.clone();
             async move {
-                run(cell, ctx, AVATAR_REMOVE, |s, p: RemoveParams| {
+                run(cell, agentless, ctx, AVATAR_REMOVE, |s, p: RemoveParams| {
                     s.remove(&p.path)?;
                     Ok(json!({}))
                 })
@@ -319,12 +370,6 @@ mod tests {
 
     #[tokio::test]
     async fn before_the_agent_is_attached_the_methods_say_it_is_starting() {
-        let _guard = crate::serve::agentless::tests::no_reason_yet().await;
-        let Some(_guard) = _guard else {
-            // Another test in this process recorded a reason first; its own
-            // test checks that wording.
-            return;
-        };
         let tunnel = ChatTunnel::default();
         let chat = crate::serve::chat_ipc::tests::connected(&tunnel).await;
         let err = chat.avatar_manifest().await.unwrap_err();
@@ -384,10 +429,6 @@ mod tests {
 
     #[tokio::test]
     async fn install_default_before_attach_is_an_error() {
-        let _guard = crate::serve::agentless::tests::no_reason_yet().await;
-        let Some(_guard) = _guard else {
-            return;
-        };
         let tunnel = ChatTunnel::default();
         let chat = crate::serve::chat_ipc::tests::connected(&tunnel).await;
         let err = chat
