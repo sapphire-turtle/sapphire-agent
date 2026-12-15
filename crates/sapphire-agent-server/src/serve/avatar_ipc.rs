@@ -377,6 +377,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_agentless_server_says_why_for_avatar_methods_too() {
+        let tunnel = ChatTunnel::agentless(crate::serve::agentless::Agentless::without_agent(
+            Arc::from("the config could not be read"),
+        ));
+        let chat = crate::serve::chat_ipc::tests::connected(&tunnel).await;
+        // Both the run()-backed methods and the separate install_default
+        // handler carry the reason, not "still starting".
+        let err = chat.avatar_manifest().await.unwrap_err();
+        assert!(
+            err.to_string().contains("the config could not be read"),
+            "{err}"
+        );
+        let err = chat
+            .avatar_install_default(false, |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("the config could not be read"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
     async fn install_default_installs_and_reports_progress() {
         use crate::default_avatar::tests::{FixedProbe, served, view};
         let (t, ws, release, _hits, len) = served();

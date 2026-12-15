@@ -380,41 +380,57 @@ fn verify_api_keys(
     }
 }
 
-/// Path of the config a Linux-shaped install would use, whatever this host's
-/// default is: `~/.config/sapphire-agent/config.toml`.
+/// Path of the config a Linux-shaped install would use, given a home:
+/// `<home>/.config/sapphire-agent/config.toml`.
 ///
 /// `ProjectDirs` already puts the default there on Linux, so this only differs
 /// from [`Config::default_path`] on hosts whose default lives elsewhere —
 /// macOS (`~/Library/Application Support`) above all.
-fn linux_style_config_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+fn linux_style_config_path(home: Option<&Path>) -> Option<PathBuf> {
+    let home = home.filter(|h| !h.as_os_str().is_empty())?;
     Some(
-        PathBuf::from(home)
-            .join(".config")
+        home.join(".config")
             .join("sapphire-agent")
             .join("config.toml"),
     )
 }
 
-/// Warn when the config being read is not the one this host would default to,
-/// and another config is sitting at the path that would be.
+/// The path to warn about, or `None` when there is nothing to say.
+///
+/// `config_path` is the config in use and `home` its home directory. A warning
+/// is owed when a config sits at the Linux-shaped path, that path is not the
+/// one in use, and the two are not the same file.
+///
+/// Same-file is checked by canonicalising both, because the same file spelled
+/// differently — a `./` in the middle, a symlinked home, a relative path — is
+/// not a stray, and saying so would be wrong.
+fn stray_config_path(config_path: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let stray = linux_style_config_path(home)?;
+    if !stray.is_file() {
+        return None;
+    }
+    let same = std::fs::canonicalize(&stray)
+        .ok()
+        .zip(std::fs::canonicalize(config_path).ok())
+        .is_some_and(|(a, b)| a == b);
+    (!same).then_some(stray)
+}
+
+/// Warn when a config is sitting where this host does not read it.
 ///
 /// A config at a path nothing reads is the quiet kind of mistake: the server
 /// comes up, answers, and simply runs on different settings than the file the
 /// operator edited. Saying so at load time costs one line and names both
 /// paths. It is a warning, never an error — the config in use is the one that
 /// was asked for, and the other one may be intentional.
-fn warn_if_stray_config(config_path: &Path) {
-    let Some(stray) = linux_style_config_path() else {
+fn warn_if_stray_config(config_path: &Path, home: Option<&Path>) {
+    let Some(stray) = stray_config_path(config_path, home) else {
         return;
     };
-    if stray == config_path || !stray.is_file() {
-        return;
-    }
     tracing::warn!(
-        "Config in use is {}, but a config also exists at {} which this host does not read by \
-         default. Pass it explicitly (`sapphire-agent serve --config {}`) or move it to the \
-         path in use.",
+        "Config in use is {}, but a config also exists at {} which is not the one this host \
+         reads. Pass it explicitly (`sapphire-agent --config {} serve`) or move it to the path \
+         in use.",
         config_path.display(),
         stray.display(),
         stray.display()
@@ -489,7 +505,10 @@ pub async fn acp_stdio() -> Result<()> {
 
 async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
     let config_path = config.unwrap_or_else(Config::default_path);
-    warn_if_stray_config(&config_path);
+    warn_if_stray_config(
+        &config_path,
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+    );
     // The framework's selected workspace decides which workspace the agent
     // serves; `workspace_dir` is only where a first start migrates it from.
     let selection = app_server::selection()?;
@@ -2205,16 +2224,6 @@ fn migrate_pre_namespace_layout(workspace_dir: &std::path::Path) -> anyhow::Resu
 
 #[cfg(test)]
 mod tests {
-    /// HOME is process-global, so the tests that move it take this in turn.
-    ///
-    /// Anything else that reads `$HOME` while they run has to take it too —
-    /// `tempfile::tempdir_in(&home)` in `attachment_tools`, for one.
-    pub(super) fn home_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
 
     use super::*;
 
@@ -2770,11 +2779,6 @@ mod tests {
 
     #[test]
     fn a_stray_linux_shaped_config_is_named_when_the_default_lives_elsewhere() {
-        // Both tests move HOME, and the test harness runs them at once, so
-        // the two must not share a process-global.
-        let _serial = tests::home_lock();
-        let previous_home = std::env::var_os("HOME");
-
         let home = tempfile::tempdir().unwrap();
         let stray = home
             .path()
@@ -2784,43 +2788,22 @@ mod tests {
         std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
         std::fs::write(&stray, "").unwrap();
 
-        // The path this host would default to, and the one being read.
+        // The config in use, at a path this host would not default to.
         let in_use = home.path().join("Library").join("config.toml");
         std::fs::create_dir_all(in_use.parent().unwrap()).unwrap();
         std::fs::write(&in_use, "").unwrap();
 
-        unsafe { std::env::set_var("HOME", home.path()) };
+        // The stray is named, and it is the Linux-shaped one.
         assert_eq!(
-            linux_style_config_path().as_deref(),
-            Some(stray.as_path()),
-            "the stray path is the Linux one regardless of the host default"
+            stray_config_path(&in_use, Some(home.path())).as_deref(),
+            Some(stray.as_path())
         );
-        // Both paths exist and differ, so the warning has something to say.
-        assert!(stray.is_file() && in_use.is_file());
-        assert_ne!(stray, in_use);
-
-        // No HOME: nothing to compare against, and no panic.
-        unsafe { std::env::remove_var("HOME") };
-        assert_eq!(linux_style_config_path(), None);
-        warn_if_stray_config(&in_use);
-
-        // Hand HOME back exactly as it was, not to a tempdir: another test
-        // resolving `~` while this one holds the lock must still find the
-        // real home.
-        unsafe {
-            match previous_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-        }
-        drop(_serial);
+        // No home: nothing to compare against.
+        assert_eq!(stray_config_path(&in_use, None), None);
     }
 
     #[test]
     fn the_config_in_use_is_never_its_own_stray() {
-        let _serial = tests::home_lock();
-        let previous_home = std::env::var_os("HOME");
-
         let home = tempfile::tempdir().unwrap();
         let stray = home
             .path()
@@ -2829,19 +2812,20 @@ mod tests {
             .join("config.toml");
         std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
         std::fs::write(&stray, "").unwrap();
-        unsafe { std::env::set_var("HOME", home.path()) };
 
-        // Reading the Linux path on a Linux host is the normal case, not a
-        // stray one: the warning must stay quiet there.
-        assert_eq!(linux_style_config_path().as_deref(), Some(stray.as_path()));
-        warn_if_stray_config(&stray);
-
-        // Same as above: hand HOME back as it was.
-        unsafe {
-            match previous_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-        }
+        // Reading the Linux path is the normal case on Linux, not a stray one.
+        assert_eq!(stray_config_path(&stray, Some(home.path())), None);
+        // The same file spelled differently is the same file.
+        let spelled_differently = stray.parent().unwrap().join(".").join("config.toml");
+        assert_eq!(
+            stray_config_path(&spelled_differently, Some(home.path())),
+            None
+        );
+        // Nothing at the Linux path: nothing to warn about.
+        std::fs::remove_file(&stray).unwrap();
+        assert_eq!(
+            stray_config_path(&home.path().join("other.toml"), Some(home.path())),
+            None
+        );
     }
 }

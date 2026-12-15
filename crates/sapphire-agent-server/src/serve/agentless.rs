@@ -21,7 +21,7 @@ use sapphire_framework_server_api::StatusRow;
 ///
 /// Built before the agent, like the tunnels themselves, so the reason arrives
 /// with them: [`Agentless::default`] is the "still starting" server, and
-/// [`Agentless::agentless`] the one whose config failed.
+/// [`Agentless::without_agent`] the one whose config failed.
 #[derive(Clone, Default)]
 pub struct Agentless {
     reason: Option<std::sync::Arc<str>>,
@@ -92,12 +92,13 @@ pub fn config_reason(
         // wrapper left with nothing but its own wording — "Failed to read
         // config file:", once the path is gone — carries no cause, and the
         // layer under it does.
+        .filter(|text| !text.trim().is_empty())
         .last()
         .unwrap_or_else(|| error.to_string());
     format!(
-        "the server could not use its config ({config_path}: {cause}); `sapphire-agent acp`, \
-         `chat` and the desktop have no agent to reach until it is fixed. Run `{app_name} \
-         verify` for details",
+        "the server could not use its config ({config_path}: {cause}); `{app_name} acp`, \
+         `{app_name} chat` and the desktop have no agent to reach until it is fixed. Run \
+         `{app_name} verify` for details",
         app_name = app_name,
         config_path = config_path.display(),
     )
