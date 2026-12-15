@@ -88,6 +88,15 @@ pub use device_auth::configured_key_profiles;
 /// both present. ring keeps every connection on the provider it used before.
 pub fn install_crypto_provider() {
     // Err only when one is already installed, which is what we want anyway.
+    //
+    // rustls 0.23.48 deprecated the ring default provider (its
+    // `default_provider()` carries a "no support for post-quantum
+    // algorithms" note); the workspace builds with `-D warnings`, so the
+    // deprecation is acknowledged here rather than allowed crate-wide.
+    // Deliberately not switched to aws-lc-rs: matrix-sdk's backend is a
+    // process-wide singleton too, and ring keeps every connection on the
+    // provider it used before.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
