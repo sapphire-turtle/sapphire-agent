@@ -380,6 +380,47 @@ fn verify_api_keys(
     }
 }
 
+/// Path of the config a Linux-shaped install would use, whatever this host's
+/// default is: `~/.config/sapphire-agent/config.toml`.
+///
+/// `ProjectDirs` already puts the default there on Linux, so this only differs
+/// from [`Config::default_path`] on hosts whose default lives elsewhere —
+/// macOS (`~/Library/Application Support`) above all.
+fn linux_style_config_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    Some(
+        PathBuf::from(home)
+            .join(".config")
+            .join("sapphire-agent")
+            .join("config.toml"),
+    )
+}
+
+/// Warn when the config being read is not the one this host would default to,
+/// and another config is sitting at the path that would be.
+///
+/// A config at a path nothing reads is the quiet kind of mistake: the server
+/// comes up, answers, and simply runs on different settings than the file the
+/// operator edited. Saying so at load time costs one line and names both
+/// paths. It is a warning, never an error — the config in use is the one that
+/// was asked for, and the other one may be intentional.
+fn warn_if_stray_config(config_path: &Path) {
+    let Some(stray) = linux_style_config_path() else {
+        return;
+    };
+    if stray == config_path || !stray.is_file() {
+        return;
+    }
+    tracing::warn!(
+        "Config in use is {}, but a config also exists at {} which this host does not read by \
+         default. Pass it explicitly (`sapphire-agent serve --config {}`) or move it to the \
+         path in use.",
+        config_path.display(),
+        stray.display(),
+        stray.display()
+    );
+}
+
 /// Load the layered config, refusing one that uses removed settings.
 fn load_config(
     config_path: &std::path::Path,
@@ -448,6 +489,7 @@ pub async fn acp_stdio() -> Result<()> {
 
 async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
     let config_path = config.unwrap_or_else(Config::default_path);
+    warn_if_stray_config(&config_path);
     // The framework's selected workspace decides which workspace the agent
     // serves; `workspace_dir` is only where a first start migrates it from.
     let selection = app_server::selection()?;
@@ -2163,6 +2205,17 @@ fn migrate_pre_namespace_layout(workspace_dir: &std::path::Path) -> anyhow::Resu
 
 #[cfg(test)]
 mod tests {
+    /// HOME is process-global, so the tests that move it take this in turn.
+    ///
+    /// Anything else that reads `$HOME` while they run has to take it too —
+    /// `tempfile::tempdir_in(&home)` in `attachment_tools`, for one.
+    pub(super) fn home_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     use super::*;
 
     /// R1: a heartbeat/autonomous task names the profile that governs its run. An
@@ -2713,5 +2766,82 @@ mod tests {
             std::fs::read_to_string(ns.join("cross-device/uuid-text.jsonl")).unwrap(),
             "pre-existing"
         );
+    }
+
+    #[test]
+    fn a_stray_linux_shaped_config_is_named_when_the_default_lives_elsewhere() {
+        // Both tests move HOME, and the test harness runs them at once, so
+        // the two must not share a process-global.
+        let _serial = tests::home_lock();
+        let previous_home = std::env::var_os("HOME");
+
+        let home = tempfile::tempdir().unwrap();
+        let stray = home
+            .path()
+            .join(".config")
+            .join("sapphire-agent")
+            .join("config.toml");
+        std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+        std::fs::write(&stray, "").unwrap();
+
+        // The path this host would default to, and the one being read.
+        let in_use = home.path().join("Library").join("config.toml");
+        std::fs::create_dir_all(in_use.parent().unwrap()).unwrap();
+        std::fs::write(&in_use, "").unwrap();
+
+        unsafe { std::env::set_var("HOME", home.path()) };
+        assert_eq!(
+            linux_style_config_path().as_deref(),
+            Some(stray.as_path()),
+            "the stray path is the Linux one regardless of the host default"
+        );
+        // Both paths exist and differ, so the warning has something to say.
+        assert!(stray.is_file() && in_use.is_file());
+        assert_ne!(stray, in_use);
+
+        // No HOME: nothing to compare against, and no panic.
+        unsafe { std::env::remove_var("HOME") };
+        assert_eq!(linux_style_config_path(), None);
+        warn_if_stray_config(&in_use);
+
+        // Hand HOME back exactly as it was, not to a tempdir: another test
+        // resolving `~` while this one holds the lock must still find the
+        // real home.
+        unsafe {
+            match previous_home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        drop(_serial);
+    }
+
+    #[test]
+    fn the_config_in_use_is_never_its_own_stray() {
+        let _serial = tests::home_lock();
+        let previous_home = std::env::var_os("HOME");
+
+        let home = tempfile::tempdir().unwrap();
+        let stray = home
+            .path()
+            .join(".config")
+            .join("sapphire-agent")
+            .join("config.toml");
+        std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+        std::fs::write(&stray, "").unwrap();
+        unsafe { std::env::set_var("HOME", home.path()) };
+
+        // Reading the Linux path on a Linux host is the normal case, not a
+        // stray one: the warning must stay quiet there.
+        assert_eq!(linux_style_config_path().as_deref(), Some(stray.as_path()));
+        warn_if_stray_config(&stray);
+
+        // Same as above: hand HOME back as it was.
+        unsafe {
+            match previous_home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+        }
     }
 }

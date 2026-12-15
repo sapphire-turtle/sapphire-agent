@@ -331,6 +331,11 @@ mod tests {
         let (_dir, store, restricted, meta) = save_fixture();
         let home = crate::tools::builtin_tools::expand_path("~");
         assert!(home.is_absolute());
+        // HOME is process-global and two tests in `lib.rs` move it. The lock
+        // is dropped before the first await, so it is never held across one.
+        {
+            let _home = crate::tests::home_lock();
+        }
         let dir = tempfile::Builder::new()
             .prefix("sapphire-save-test-")
             .tempdir_in(&home)
@@ -868,6 +873,11 @@ mod tests {
             "tilde must resolve to an absolute home: {}",
             home.display()
         );
+        // HOME is process-global and two tests in `lib.rs` move it. The lock
+        // is dropped before the first await, so it is never held across one.
+        {
+            let _home = crate::tests::home_lock();
+        }
         let dir = tempfile::Builder::new()
             .prefix("sapphire-image-test-")
             .tempdir_in(&home)
