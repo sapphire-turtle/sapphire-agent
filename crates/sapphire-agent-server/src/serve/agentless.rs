@@ -9,10 +9,10 @@
 //! is fixed.
 //!
 //! The reason is held by the tunnels that serve the agent's methods
-//! ([`Agentless`]), set once when the agentless server is built, and read by
+//! ([`Agentless`]), built once when the agentless server starts, and read by
 //! every method that needs the agent through [`Agentless::unavailable`]. The
 //! same value is the server's own row in `status`, through
-//! [`Agentless::status_rows`].
+//! [`ChatTunnel::status_rows`](crate::serve::chat_ipc::ChatTunnel::status_rows).
 
 use sapphire_framework::ipc::{RpcError, codes};
 use sapphire_framework_server_api::StatusRow;
@@ -99,9 +99,16 @@ pub fn config_reason(
     )
 }
 
-/// `text` with every `Failed to load config from <path>` taken out.
+/// `text` with the config path taken out of the wordings that name it.
+///
+/// The path is named once, in the wrapper `config_reason` builds, so a layer
+/// that repeats it in its own wording loses that repetition rather than
+/// printing it twice. `load_config` wraps with "Failed to load config from
+/// <path>"; the removed-settings and `standby_mode` checks say "config at
+/// <path> …".
 fn strip_path(text: String, path: &str) -> String {
     text.replace(&format!("Failed to load config from {path}"), "")
+        .replace(&format!("config at {path} "), "")
         .trim()
         .to_owned()
 }
@@ -142,6 +149,28 @@ mod tests {
             rows[0].value.contains("/nope/config.toml"),
             "{}",
             rows[0].value
+        );
+    }
+
+    #[test]
+    fn a_removed_settings_error_does_not_repeat_the_path_either() {
+        let error = anyhow::anyhow!(
+            "config at /nope/config.toml uses settings that were removed: \n  - standby_mode"
+        );
+        let reason = config_reason(
+            "sapphire-agent",
+            std::path::Path::new("/nope/config.toml"),
+            &error,
+        );
+        assert_eq!(
+            reason.matches("/nope/config.toml").count(),
+            1,
+            "the path is named twice: {reason}"
+        );
+        assert!(reason.contains("standby_mode"), "{reason}");
+        assert!(
+            !reason.contains("config at /nope"),
+            "the wrapper's wording came back: {reason}"
         );
     }
 
