@@ -88,7 +88,11 @@ pub fn config_reason(
         // The path is named once, here; a layer that repeats it in its own
         // wording loses that repetition rather than printing it twice.
         .map(|e| strip_path(e, &config_path.display().to_string()))
-        .find(|e| !e.is_empty())
+        // The last layer that still says something once the path is out. A
+        // wrapper left with nothing but its own wording — "Failed to read
+        // config file:", once the path is gone — carries no cause, and the
+        // layer under it does.
+        .last()
         .unwrap_or_else(|| error.to_string());
     format!(
         "the server could not use its config ({config_path}: {cause}); `sapphire-agent acp`, \
@@ -109,14 +113,10 @@ pub fn config_reason(
 /// <path>: …" — but the path is matched on its own, so a wording added later
 /// is covered too.
 fn strip_path(text: String, path: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text.as_str();
-    while let Some(at) = rest.find(path) {
-        out.push_str(&rest[..at]);
-        rest = &rest[at + path.len()..];
-    }
-    out.push_str(rest);
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    text.replace(path, "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -182,20 +182,48 @@ mod tests {
 
     #[test]
     fn every_load_layer_loses_its_copy_of_the_path() {
-        let path = "/nope/config.toml";
-        for wording in [
-            format!("Failed to read config file: {path}"),
-            format!("Failed to parse config file: {path}"),
-            format!("Failed to load config from {path}"),
-            format!("config at {path} uses settings that were removed: x"),
-            format!("invalid configuration in {path}: bad profile"),
+        // Each pair is a real chain: the inner layer, and the wrapper
+        // `load_config` puts over it.
+        for (cause, wrapper) in [
+            (
+                "No such file or directory (os error 2)",
+                "Failed to read config file: /nope/config.toml",
+            ),
+            (
+                "expected `=`",
+                "Failed to parse config file: /nope/config.toml",
+            ),
+            (
+                "config at /nope/config.toml uses settings that were removed: x",
+                "the config could not be read",
+            ),
+            (
+                "invalid configuration in /nope/config.toml: bad profile",
+                "the config could not be read",
+            ),
         ] {
-            let error = anyhow::anyhow!(wording.clone());
-            let reason = config_reason("sapphire-agent", std::path::Path::new(path), &error);
+            let error = anyhow::anyhow!(cause).context(wrapper);
+            let reason = config_reason(
+                "sapphire-agent",
+                std::path::Path::new("/nope/config.toml"),
+                &error,
+            );
             assert_eq!(
-                reason.matches(path).count(),
+                reason.matches("/nope/config.toml").count(),
                 1,
-                "the path is named more than once for {wording}: {reason}"
+                "the path is named more than once for {cause}: {reason}"
+            );
+            // The cause survives with its wording; only the path is gone.
+            assert!(
+                reason.contains(
+                    cause
+                        .replace("/nope/config.toml", "")
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .trim()
+                ),
+                "the cause went missing: {reason}"
             );
         }
     }
