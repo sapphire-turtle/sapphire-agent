@@ -47,14 +47,10 @@ where
     P: for<'de> Deserialize<'de> + Send + 'static,
     T: Into<Value> + Send + 'static,
 {
-    let store = cell.get().cloned().ok_or_else(|| {
-        rpc_error(
-            codes::INTERNAL_ERROR,
-            "the agent is still starting; try again once `sapphire-agent status` shows it \
-             serving"
-                .to_owned(),
-        )
-    })?;
+    let store = cell
+        .get()
+        .cloned()
+        .ok_or_else(crate::serve::agentless::agent_unavailable)?;
     let params: P = serde_json::from_value(ctx.params).map_err(|e| {
         rpc_error(
             codes::INVALID_PARAMS,
@@ -68,12 +64,9 @@ where
         .map_err(store_error)
 }
 
+/// The error an avatar method returns before the agent has been built.
 fn still_starting() -> RpcError {
-    rpc_error(
-        codes::INTERNAL_ERROR,
-        "the agent is still starting; try again once `sapphire-agent status` shows it serving"
-            .to_owned(),
-    )
+    crate::serve::agentless::agent_unavailable()
 }
 
 #[derive(Deserialize)]
@@ -326,6 +319,12 @@ mod tests {
 
     #[tokio::test]
     async fn before_the_agent_is_attached_the_methods_say_it_is_starting() {
+        let _guard = crate::serve::agentless::tests::no_reason_yet().await;
+        let Some(_guard) = _guard else {
+            // Another test in this process recorded a reason first; its own
+            // test checks that wording.
+            return;
+        };
         let tunnel = ChatTunnel::default();
         let chat = crate::serve::chat_ipc::tests::connected(&tunnel).await;
         let err = chat.avatar_manifest().await.unwrap_err();
@@ -385,6 +384,10 @@ mod tests {
 
     #[tokio::test]
     async fn install_default_before_attach_is_an_error() {
+        let _guard = crate::serve::agentless::tests::no_reason_yet().await;
+        let Some(_guard) = _guard else {
+            return;
+        };
         let tunnel = ChatTunnel::default();
         let chat = crate::serve::chat_ipc::tests::connected(&tunnel).await;
         let err = chat

@@ -207,12 +207,10 @@ impl ChatTunnel {
     }
 
     fn agent(&self) -> std::result::Result<Arc<ServeState>, RpcError> {
-        self.state.get().cloned().ok_or_else(|| {
-            failed(
-                "the agent is still starting; try again once `sapphire-agent status` shows it \
-                 serving",
-            )
-        })
+        self.state
+            .get()
+            .cloned()
+            .ok_or_else(crate::serve::agentless::agent_unavailable)
     }
 
     async fn open(&self, ctx: RequestCtx) -> std::result::Result<Value, RpcError> {
@@ -783,11 +781,31 @@ pub(super) mod tests {
         assert_eq!(reply["content"], "hello back");
     }
 
-    /// Until the agent is attached, every method says it is still starting.
+    /// Until the agent is attached, every method says it is still starting —
+    /// and on a server that came up without one, it says why instead.
     #[tokio::test]
     async fn a_tunnel_without_an_agent_says_it_is_starting() {
+        let _guard = crate::serve::agentless::tests::lock().await;
         let chat = connected(&ChatTunnel::default()).await;
         let err = chat.open(None).await.unwrap_err();
-        assert!(format!("{err:#}").contains("still starting"), "{err:#}");
+        let err = format!("{err:#}");
+        match crate::serve::agentless::reason() {
+            Some(why) => assert!(err.contains(why), "got {err}, want it to name {why}"),
+            None => assert!(err.contains("still starting"), "got {err}"),
+        }
+    }
+
+    /// The reason an agentless server recorded reaches the chat client.
+    #[tokio::test]
+    async fn an_agentless_server_names_the_config_that_failed() {
+        let _guard = crate::serve::agentless::tests::lock().await;
+        crate::serve::agentless::set(
+            "the server could not use its config (/nope/config.toml: No such file or directory)",
+        );
+        let chat = connected(&ChatTunnel::default()).await;
+        let err = chat.open(None).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("/nope/config.toml"), "got {err}");
+        assert!(!err.contains("still starting"), "got {err}");
     }
 }
