@@ -427,6 +427,11 @@ impl AutonomousLoop {
         rows
     }
 
+    /// `runs_background` is the caller's placement snapshot at spawn time;
+    /// it only drives the startup notice. The loop re-evaluates placement
+    /// every tick, so a snapshot that drifts (an election landing between
+    /// the caller's check and here) self-corrects within one tick — worst
+    /// case is one spurious or missed startup line.
     pub fn spawn(mut self, runs_background: bool) {
         if !runs_background {
             self.report_secondary();
@@ -1229,6 +1234,11 @@ mod tests {
             AutonomousLoop::new(Arc::clone(&state), None).spawn(false);
             assert_eq!(secondary_notices(), 3);
             assert_eq!(read_state(), primary_status);
+
+            // A restart while primary logs nothing at startup.
+            let before = secondary_notices();
+            AutonomousLoop::new(Arc::clone(&state), None).spawn(true);
+            assert_eq!(secondary_notices(), before);
         }
         .with_subscriber(subscriber)
         .await;
