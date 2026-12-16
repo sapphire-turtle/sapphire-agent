@@ -360,6 +360,7 @@ pub struct AutonomousLoop {
     /// Which host runs autonomous sessions once the workspace is synced:
     /// the primary device only (`placement`).
     placement: Arc<crate::placement::Placement>,
+    skipped_as_secondary: bool,
     /// Called with `(task, session_id)` right after a fresh session is
     /// created, so a test can register a background task for a session
     /// whose id it cannot know in advance (the scripted provider calls no
@@ -387,6 +388,7 @@ impl AutonomousLoop {
             marked: HashSet::new(),
             task_file_missing: HashSet::new(),
             placement: crate::placement::Placement::alone(),
+            skipped_as_secondary: false,
             #[cfg(test)]
             on_session_created: None,
         }
@@ -424,7 +426,10 @@ impl AutonomousLoop {
         rows
     }
 
-    pub fn spawn(self) {
+    pub fn spawn(mut self, runs_background: bool) {
+        if !runs_background {
+            self.report_secondary();
+        }
         tokio::spawn(self.run());
     }
 
@@ -444,15 +449,28 @@ impl AutonomousLoop {
         tick.tick().await;
         loop {
             tick.tick().await;
-            // Before the cycle, not inside it: an idle cycle still writes
-            // `state/autonomous.json`, which every host would otherwise
-            // keep rewriting in the synced workspace.
-            if !self.placement.runs_background().await {
-                continue;
-            }
-            if let Err(e) = self.run_cycle().await {
+            let runs_background = self.placement.runs_background().await;
+            if let Err(e) = self.run_placed_cycle(runs_background).await {
                 warn!("autonomous cycle failed: {e:#}");
             }
+        }
+    }
+
+    async fn run_placed_cycle(&mut self, runs_background: bool) -> anyhow::Result<()> {
+        if !runs_background {
+            self.report_secondary();
+            return Ok(());
+        }
+        self.skipped_as_secondary = false;
+        self.run_cycle().await
+    }
+
+    fn report_secondary(&mut self) {
+        // This file can sync; don't compete with the primary on every poll.
+        if !self.skipped_as_secondary {
+            info!("autonomous: idle on this device: not primary (role: Member, primary: false)");
+            write_state(&self.workspace_dir, "idle", "not primary".to_string());
+            self.skipped_as_secondary = true;
         }
     }
 
@@ -1149,6 +1167,37 @@ mod tests {
             other => panic!("expected text, got {other:?}"),
         };
         assert_eq!(second, format!("[Autonomous: journal]\n{CONTINUE_PROMPT}"));
+    }
+
+    #[tokio::test]
+    async fn secondary_reports_why_it_skips_work_without_rewriting_each_poll() {
+        let state = crate::serve::ServeState::for_test(false);
+        let ws = state.workspace.dir();
+        let path = ws.join("state/autonomous.json");
+        let read_state = || -> AutonomousState {
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
+        };
+        write_task(&state, "journal", "");
+        write_state(ws, "idle", "no tasks".to_string());
+        let mut lp = AutonomousLoop::new(Arc::clone(&state), None);
+
+        lp.run_placed_cycle(false).await.unwrap();
+        let skipped = read_state();
+        assert_eq!(skipped.status, "idle");
+        assert_eq!(skipped.reason, "not primary");
+        assert!(state.autonomous_session_store.session_rows().is_empty());
+
+        // If the primary's status syncs here, don't write over it every poll.
+        write_state(ws, "idle", "nothing due".to_string());
+        lp.run_placed_cycle(false).await.unwrap();
+        assert_eq!(read_state().reason, "nothing due");
+
+        // Election changes are picked up without restarting the loop.
+        std::fs::remove_file(ws.join("autonomous/journal.md")).unwrap();
+        lp.run_placed_cycle(true).await.unwrap();
+        assert_eq!(read_state().reason, "no tasks");
+        lp.run_placed_cycle(false).await.unwrap();
+        assert_eq!(read_state().reason, "not primary");
     }
 
     /// A cycle for a task inside its cooldown: nothing is created, and the
