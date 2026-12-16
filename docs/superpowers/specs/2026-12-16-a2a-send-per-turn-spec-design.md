@@ -86,11 +86,23 @@ future caller cannot hit it by accident.
 
 ### 4. Where the listing comes from
 
-`A2aSendTool` keeps `config` (it already holds a clone) and exposes the
-listing it would build for a given name set, so the description string is
-built in one place and cannot drift from the enum. Concretely: a private
-`fn listing(&self, names: &[String]) -> String` used by both `new()` and
-`specialize_specs`.
+`A2aSendTool` keeps `config` (it already holds a clone). The listing and
+the enum are derived from **one** helper, a pure function taking
+`&Config` and the profile name:
+
+```rust
+/// The sorted, deduplicated remote-agent names a profile may use, and the
+/// description lines built from them. Both `new()` (full listing) and
+/// `specialize_specs` (narrowed listing) call this, so the description
+/// string and the enum cannot drift apart.
+fn remote_agent_listing(config: &Config, names: &[String]) -> String
+```
+
+`new()` builds the description **before** constructing `Self`, so the
+formatter must not take `&self` — it takes `&Config` and the name set.
+The name set is sorted and deduplicated: the profile allowlist is a `Vec`
+and validation does not reject duplicates, while the registered enum is
+unique by construction, so duplicates would show up as repeated lines.
 
 ## Tests
 
@@ -107,6 +119,14 @@ In `a2a_tools.rs`'s test module, which already has a two-agent config
    through untouched.
 4. Existing `refuses_*` tests keep passing unchanged: the execute-time
    boundary is untouched.
+5. **Provider-boundary regressions, one per turn loop.** The unit tests
+   above can all pass while a turn path still advertises the full listing,
+   so each loop gets one: a restricted profile's provider sees a spec whose
+   description and enum both hold only its agents, and a profile with no
+   remote agents is not offered the tool at all. `ScriptedProvider`'s
+   `ChatLog` currently records tool *names* only
+   (`serve/mod.rs:4228-4240`); it gains a test-only capture of the full
+   specs so the assertion can read the description and enum.
 
 ## Not in scope
 
@@ -114,18 +134,26 @@ In `a2a_tools.rs`'s test module, which already has a two-agent config
   decision: whether config reload should reach tools at all. Doing it here
   would mean re-reading `Config` per call, which touches every tool that
   snapshots config, not just this one. Left as its own issue.
-- **Hiding the tool from a profile whose agents have no token.** Today
-  `agents` drops tokenless agents and `send()` says so at execute time.
-  Specializing the enum to only tokened agents would be tidier, but it makes
-  the spec depend on process environment at turn time; not worth it.
+- **Hiding the tool from a profile whose agents have no token.** Not a
+  live branch: startup rejects a config whose profile-listed agents lack a
+  token (see Decisions #2), so a turn never offers `a2a_send` to a profile
+  whose agents are all tokenless. The execute-time branch stays as-is.
 
-## Open questions for Fumito
+## Decisions (settled 2026-12-16, from the spec review)
 
-1. Is "remote agent names are private per profile" the right default, or
-   should the listing stay full and only the enum narrow? (The design above
-   narrows both.)
-2. Should `a2a_send` be dropped from a profile that lists agents but none of
-   them has a token, rather than offered and refused at execute time?
+1. **Both the description and the enum narrow.** An enum-only change would
+   leave the names and descriptions disclosed — the very thing the issue
+   asks about. Private-per-profile is the default, matching the existing
+   `NO_REMOTE_AGENTS` refusal that hides the tool entirely from a profile
+   with no remote agents.
+2. **The token question is moot, not a design choice.** Startup rejects the
+   config when a profile-listed agent's token env var is unset or empty
+   (`lib.rs` load path calls `missing_remote_agent_tokens` and bails), so
+   a configured turn never meets a tokenless agent. The execute-time
+   missing-token branch in `send()` is a belt-and-braces path for callers
+   that skip the startup check; the spec does not change it, and does not
+   offer a "drop the tool for tokenless profiles" variant on a premise
+   that cannot occur in practice.
 
 ## Exact call sites
 
@@ -158,7 +186,13 @@ Checked the spec's claims against `origin/main`:
   :738-748, not :748, and the serve path's profile binding is at :3343, not
   :3542. Both are now stated above.
 
-The subagent review gate was attempted and did not run — the reviewer
-subagent's API returned 402 (in-flight budget). This is a spec-only draft
-PR, which the rules exempt from the gate; flagged here so the next round can
-re-run it if the spec is promoted.
+The subagent review gate ran on 2026-12-16 and returned **Issues Found**
+(three findings, all addressed above): the open questions reopened the
+core decision and mis-stated the token premise; the shared formatter had
+no receiver reachable from a free function and no dedup story; and the
+unit tests could pass while a turn path still advertised the full listing.
+The formatter is now a pure `&Config` function with sorted, deduplicated
+names; the questions are settled as Decisions; and each turn loop gets a
+provider-boundary regression. This was a spec-only draft PR, which the
+rules exempt from the gate; flagged here so the next round can re-run it
+if the spec is promoted.
