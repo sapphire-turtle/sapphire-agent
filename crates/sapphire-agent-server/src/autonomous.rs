@@ -458,7 +458,8 @@ impl AutonomousLoop {
     }
 
     async fn run_placed_cycle(&mut self, runs_background: bool) -> anyhow::Result<()> {
-        // Gate before the cycle, not inside it: even idle cycles write synced status.
+        // Gate before the cycle, not inside it: a non-primary device must not
+        // touch the shared status file at all, not even on an idle cycle.
         if !runs_background {
             self.report_secondary();
             return Ok(());
