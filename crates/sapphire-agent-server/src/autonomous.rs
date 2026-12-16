@@ -362,6 +362,12 @@ pub struct AutonomousLoop {
     placement: Arc<crate::placement::Placement>,
     /// Whether this secondary period has already been logged.
     skipped_as_secondary: bool,
+    /// Whether this secondary period has already written the skip reason
+    /// into `state/autonomous.json` (#438). Same once-per-period rule as
+    /// `skipped_as_secondary`, but a separate flag: the log line and the
+    /// state file are independent sinks, and one must not suppress the
+    /// other.
+    state_written: bool,
     /// Called with `(task, session_id)` right after a fresh session is
     /// created, so a test can register a background task for a session
     /// whose id it cannot know in advance (the scripted provider calls no
@@ -390,6 +396,7 @@ impl AutonomousLoop {
             task_file_missing: HashSet::new(),
             placement: crate::placement::Placement::alone(),
             skipped_as_secondary: false,
+            state_written: false,
             #[cfg(test)]
             on_session_created: None,
         }
@@ -467,9 +474,11 @@ impl AutonomousLoop {
         // touch the shared status file at all, not even on an idle cycle.
         if !runs_background {
             self.report_secondary();
+            self.write_secondary_state();
             return Ok(());
         }
         self.skipped_as_secondary = false;
+        self.state_written = false;
         self.run_cycle().await
     }
 
@@ -478,6 +487,22 @@ impl AutonomousLoop {
             info!("autonomous: idle on this device: not primary");
             self.skipped_as_secondary = true;
         }
+    }
+
+    /// Record the skip in `state/autonomous.json` (#438), once per
+    /// continuous non-primary period, so a second device can tell from the
+    /// synced file why the loop is not running here. Best-effort like every
+    /// other state write: a device that cannot write it still skips.
+    fn write_secondary_state(&mut self) {
+        if self.state_written {
+            return;
+        }
+        write_state(
+            &self.workspace_dir,
+            "skipped",
+            "not primary: the loop runs on the workspace's primary device".to_string(),
+        );
+        self.state_written = true;
     }
 
     /// One pass: idle? task? run it. Separated from `run` so a test can
@@ -1176,7 +1201,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn secondary_logs_once_per_period_without_writing_state() {
+    async fn secondary_logs_once_and_writes_the_skip_reason_once() {
         use tracing::instrument::WithSubscriber as _;
 
         let log = tempfile::NamedTempFile::new().unwrap();
@@ -1202,19 +1227,26 @@ mod tests {
             lp.run_placed_cycle(false).await.unwrap();
             assert_eq!(secondary_notices(), 1);
             assert!(
-                !path.exists(),
-                "a secondary must not create the status file"
+                path.exists(),
+                "a secondary must record why it skipped (#438)"
+            );
+            let skipped: AutonomousState = serde_json::from_str(&read_state()).unwrap();
+            assert_eq!(skipped.status, "skipped");
+            assert!(
+                skipped.reason.contains("not primary"),
+                "the reason must name the cause: {}",
+                skipped.reason
             );
             assert!(state.autonomous_session_store.session_rows().is_empty());
 
-            // A status synced from the primary remains byte-for-byte unchanged.
-            write_state(ws, "idle", "nothing due".to_string());
-            let synced_status = read_state();
+            // A further secondary cycle in the same period changes nothing:
+            // one log line, one state write.
+            let first_write = read_state();
             lp.run_placed_cycle(false).await.unwrap();
             assert_eq!(secondary_notices(), 1);
-            assert_eq!(read_state(), synced_status);
+            assert_eq!(read_state(), first_write);
 
-            // A primary cycle still writes its usual status and re-arms the notice.
+            // A primary cycle still writes its usual status and re-arms both.
             std::fs::remove_file(ws.join("autonomous/journal.md")).unwrap();
             lp.run_placed_cycle(true).await.unwrap();
             assert_eq!(secondary_notices(), 1);
@@ -1223,17 +1255,29 @@ mod tests {
             assert_eq!(status.status, "idle");
             assert_eq!(status.reason, "no tasks");
 
+            // The next secondary period logs again and replaces the status.
             lp.run_placed_cycle(false).await.unwrap();
             assert_eq!(secondary_notices(), 2);
-            assert_eq!(read_state(), primary_status);
+            let second: AutonomousState = serde_json::from_str(&read_state()).unwrap();
+            assert_eq!(second.status, "skipped");
             lp.run_placed_cycle(false).await.unwrap();
             assert_eq!(secondary_notices(), 2);
-            assert_eq!(read_state(), primary_status);
+            assert_eq!(
+                serde_json::from_str::<AutonomousState>(&read_state())
+                    .unwrap()
+                    .status,
+                "skipped"
+            );
 
-            // A restart while secondary reports immediately without replacing status.
+            // A restart while secondary reports and writes immediately.
             AutonomousLoop::new(Arc::clone(&state), None).spawn(false);
             assert_eq!(secondary_notices(), 3);
-            assert_eq!(read_state(), primary_status);
+            assert_eq!(
+                serde_json::from_str::<AutonomousState>(&read_state())
+                    .unwrap()
+                    .status,
+                "skipped"
+            );
 
             // A restart while primary logs nothing at startup.
             let before = secondary_notices();
