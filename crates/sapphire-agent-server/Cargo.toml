@@ -235,6 +235,7 @@ libc = "0.2"
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 tokio-tungstenite = "0.30.0"
+tracing-subscriber.workspace = true
 
 # `ServiceExt::oneshot` to drive an axum `Router` directly in tests,
 # without binding a real listener.

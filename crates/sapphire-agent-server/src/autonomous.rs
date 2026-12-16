@@ -360,6 +360,7 @@ pub struct AutonomousLoop {
     /// Which host runs autonomous sessions once the workspace is synced:
     /// the primary device only (`placement`).
     placement: Arc<crate::placement::Placement>,
+    /// Whether this secondary period has already been logged.
     skipped_as_secondary: bool,
     /// Called with `(task, session_id)` right after a fresh session is
     /// created, so a test can register a background task for a session
@@ -457,6 +458,7 @@ impl AutonomousLoop {
     }
 
     async fn run_placed_cycle(&mut self, runs_background: bool) -> anyhow::Result<()> {
+        // Gate before the cycle, not inside it: even idle cycles write synced status.
         if !runs_background {
             self.report_secondary();
             return Ok(());
@@ -466,10 +468,8 @@ impl AutonomousLoop {
     }
 
     fn report_secondary(&mut self) {
-        // This file can sync; don't compete with the primary on every poll.
         if !self.skipped_as_secondary {
-            info!("autonomous: idle on this device: not primary (role: Member, primary: false)");
-            write_state(&self.workspace_dir, "idle", "not primary".to_string());
+            info!("autonomous: idle on this device: not primary");
             self.skipped_as_secondary = true;
         }
     }
@@ -1170,34 +1170,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn secondary_reports_why_it_skips_work_without_rewriting_each_poll() {
-        let state = crate::serve::ServeState::for_test(false);
-        let ws = state.workspace.dir();
-        let path = ws.join("state/autonomous.json");
-        let read_state = || -> AutonomousState {
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
+    async fn secondary_logs_once_per_period_without_writing_state() {
+        use tracing::instrument::WithSubscriber as _;
+
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        let secondary_notices = || {
+            std::fs::read_to_string(log.path())
+                .unwrap()
+                .matches("autonomous: idle on this device: not primary")
+                .count()
         };
-        write_task(&state, "journal", "");
-        write_state(ws, "idle", "no tasks".to_string());
-        let mut lp = AutonomousLoop::new(Arc::clone(&state), None);
 
-        lp.run_placed_cycle(false).await.unwrap();
-        let skipped = read_state();
-        assert_eq!(skipped.status, "idle");
-        assert_eq!(skipped.reason, "not primary");
-        assert!(state.autonomous_session_store.session_rows().is_empty());
+        async {
+            let state = crate::serve::ServeState::for_test(false);
+            let ws = state.workspace.dir();
+            let path = ws.join("state/autonomous.json");
+            let read_state = || std::fs::read_to_string(&path).unwrap();
+            write_task(&state, "journal", "");
+            let mut lp = AutonomousLoop::new(Arc::clone(&state), None);
 
-        // If the primary's status syncs here, don't write over it every poll.
-        write_state(ws, "idle", "nothing due".to_string());
-        lp.run_placed_cycle(false).await.unwrap();
-        assert_eq!(read_state().reason, "nothing due");
+            lp.run_placed_cycle(false).await.unwrap();
+            assert_eq!(secondary_notices(), 1);
+            assert!(
+                !path.exists(),
+                "a secondary must not create the status file"
+            );
+            assert!(state.autonomous_session_store.session_rows().is_empty());
 
-        // Election changes are picked up without restarting the loop.
-        std::fs::remove_file(ws.join("autonomous/journal.md")).unwrap();
-        lp.run_placed_cycle(true).await.unwrap();
-        assert_eq!(read_state().reason, "no tasks");
-        lp.run_placed_cycle(false).await.unwrap();
-        assert_eq!(read_state().reason, "not primary");
+            // A status synced from the primary remains byte-for-byte unchanged.
+            write_state(ws, "idle", "nothing due".to_string());
+            let synced_status = read_state();
+            lp.run_placed_cycle(false).await.unwrap();
+            assert_eq!(secondary_notices(), 1);
+            assert_eq!(read_state(), synced_status);
+
+            // A primary cycle still writes its usual status and re-arms the notice.
+            std::fs::remove_file(ws.join("autonomous/journal.md")).unwrap();
+            lp.run_placed_cycle(true).await.unwrap();
+            assert_eq!(secondary_notices(), 1);
+            let primary_status = read_state();
+            let status: AutonomousState = serde_json::from_str(&primary_status).unwrap();
+            assert_eq!(status.status, "idle");
+            assert_eq!(status.reason, "no tasks");
+
+            lp.run_placed_cycle(false).await.unwrap();
+            assert_eq!(secondary_notices(), 2);
+            assert_eq!(read_state(), primary_status);
+            lp.run_placed_cycle(false).await.unwrap();
+            assert_eq!(secondary_notices(), 2);
+            assert_eq!(read_state(), primary_status);
+
+            // A restart while secondary reports immediately without replacing status.
+            AutonomousLoop::new(Arc::clone(&state), None).spawn(false);
+            assert_eq!(secondary_notices(), 3);
+            assert_eq!(read_state(), primary_status);
+        }
+        .with_subscriber(subscriber)
+        .await;
     }
 
     /// A cycle for a task inside its cooldown: nothing is created, and the
