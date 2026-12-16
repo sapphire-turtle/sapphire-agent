@@ -2596,6 +2596,20 @@ api_key = "test"
             .unwrap_or(DEFAULT_NAMESPACE_NAME)
     }
 
+    /// Whether turns under session profile `session_profile` may write
+    /// outside the workspace: its permission profile lists `shell` or
+    /// `fs` but not `admin`. The worker shape — autonomous and heartbeat
+    /// sessions, maintenance tasks — whose unattended turns make
+    /// prompt-injected file writes a permission-persistence vector
+    /// (#436). The system-prompt guard names the host's runtime paths for
+    /// exactly this shape.
+    pub fn guards_host_paths(&self, session_profile: &str) -> bool {
+        let profile =
+            self.permission_profile(&self.permission_profile_name_for_session(session_profile));
+        (profile.lists(ToolGroup::Shell) || profile.lists(ToolGroup::Fs))
+            && !profile.lists(ToolGroup::Admin)
+    }
+
     /// Whether turns under session profile `session_profile` are offered
     /// the skill tools: its permission profile lists `skills`.
     ///
@@ -5308,6 +5322,35 @@ allow_private = true
         assert_eq!(cfg.tools.page_fetch.max_bytes, 8192);
         assert!(cfg.tools.page_fetch.allow_private);
         assert_eq!(cfg.tools.page_fetch.timeout_secs, 30);
+    }
+
+    /// #436: the host-path guard fires for worker-shaped profiles —
+    /// `shell` or `fs` without `admin` — and not for the others.
+    #[test]
+    fn the_host_path_guard_tracks_the_worker_shape() {
+        let cfg = Config::parse_for_test(
+            "[anthropic]\napi_key = \"test\"\n\
+             [permission_profile.worker]\ntools = [\"fs\", \"shell\", \"mcp\"]\n\
+             [permission_profile.fsworker]\ntools = [\"fs\"]\n\
+             [permission_profile.shellonly]\ntools = [\"shell\"]\n\
+             [session_profile.aut]
+profile = \"default\"\npermission = \"worker\"\n\
+             [session_profile.fsw]
+profile = \"default\"\npermission = \"fsworker\"\n\
+             [session_profile.sh]
+profile = \"default\"\npermission = \"shellonly\"\n\
+             [session_profile.adm]
+profile = \"default\"\npermission = \"admin\"\n\
+             [session_profile.def]
+profile = \"default\"\n",
+        );
+        assert!(cfg.guards_host_paths("aut"));
+        assert!(cfg.guards_host_paths("fsw"));
+        assert!(cfg.guards_host_paths("sh"));
+        assert!(!cfg.guards_host_paths("adm"), "admin may write anywhere");
+        // `default` lists fs (and mcp) without admin — the guard fires for
+        // it too: fs-only is still a worker shape.
+        assert!(cfg.guards_host_paths("def"));
     }
 
     /// Skills follow the session's permission profile, not its memory

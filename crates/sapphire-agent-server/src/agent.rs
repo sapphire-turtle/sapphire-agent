@@ -545,6 +545,7 @@ impl Agent {
                         config,
                     }
                 }),
+                self.config.guards_host_paths(profile_name),
             )
             .await;
 
