@@ -5342,7 +5342,13 @@ profile = \"default\"\npermission = \"shellonly\"\n\
              [session_profile.adm]
 profile = \"default\"\npermission = \"admin\"\n\
              [session_profile.def]
-profile = \"default\"\n",
+profile = \"default\"\n\
+             [permission_profile.mcponly]
+tools = [\"mcp\"]\n\
+             [session_profile.mcp]
+profile = \"default\"\npermission = \"mcponly\"\n\
+             [session_profile.chatroom]
+profile = \"default\"\npermission = \"chat\"\n",
         );
         assert!(cfg.guards_host_paths("aut"));
         assert!(cfg.guards_host_paths("fsw"));
@@ -5351,6 +5357,16 @@ profile = \"default\"\n",
         // `default` lists fs (and mcp) without admin — the guard fires for
         // it too: fs-only is still a worker shape.
         assert!(cfg.guards_host_paths("def"));
+        // Neither shell nor fs listed: nothing to guard. `chat` is the
+        // built-in empty preset; `mcp` an operator profile with mcp only.
+        assert!(
+            !cfg.guards_host_paths("chatroom"),
+            "the chat preset lists no tools"
+        );
+        assert!(
+            !cfg.guards_host_paths("mcp"),
+            "mcp-only is not a worker shape"
+        );
     }
 
     /// Skills follow the session's permission profile, not its memory
