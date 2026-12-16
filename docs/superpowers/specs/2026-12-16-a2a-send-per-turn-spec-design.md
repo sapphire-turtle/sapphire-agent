@@ -125,13 +125,40 @@ In `a2a_tools.rs`'s test module, which already has a two-agent config
    should the listing stay full and only the enum narrow? (The design above
    narrows both.)
 2. Should `a2a_send` be dropped from a profile that lists agents but none of
-   them has a token, rather than offered and refused at execute time?## Exact call sites
+   them has a token, rather than offered and refused at execute time?
 
-- `crates/sapphire-agent-server/src/serve/mod.rs:3557` — immediately after
-  the `avatar_tools::specialize_specs` call, with the `session_profile`
-  already resolved at :3542.
-- `crates/sapphire-agent-server/src/agent.rs:748` — immediately after the
-  `turn_offers` `retain` block, with `profile_name` in scope (resolved at
-  :631-633). This is the first per-turn spec narrowing on the channel path
-  (avatar specialization exists only on the serve path today), so the new
-  call is additive there.
+## Exact call sites
+
+Verified against `origin/main` at the time of writing; the anchor is the
+surrounding code, not the line number.
+
+- `crates/sapphire-agent-server/src/serve/mod.rs`, in `run_llm_turn`
+  (starts :3320): immediately after the `crate::tools::avatar_tools::
+  specialize_specs(&mut tool_specs, …)` call at :3557, with `session_profile`
+  already resolved at :3343 and the `turn_offers` retain just above at :3546.
+- `crates/sapphire-agent-server/src/agent.rs`, in
+  `handle_message_with_origin`: immediately after the `specs.retain(…
+  turn_offers …)` block at :738-748, with `profile_name` resolved at :631-633.
+  Avatar specialization does not run on this path today, so the new call is
+  additive here rather than a second narrowing of an existing one.
+
+## Review notes (self-review, 2026-12-16)
+
+Checked the spec's claims against `origin/main`:
+
+- The two narrowing sites and the resolved-profile bindings exist as cited.
+- `profile_offers` (`tools/mod.rs:428`) already hides `a2a_send` from a
+  profile with no `remote_agents`, so the "empty enum" case genuinely cannot
+  reach a turn; the spec's decision to leave such a spec untouched is a
+  belt-and-braces rule, not a live branch.
+- The test fixtures the plan leans on exist in `a2a_tools.rs` (`config()`
+  defines `peer`/`other` and profiles `liaison`/`default`), so tests 1-3 are
+  writable without new fixtures.
+- One correction to the draft: the channel path's narrowing block is at
+  :738-748, not :748, and the serve path's profile binding is at :3343, not
+  :3542. Both are now stated above.
+
+The subagent review gate was attempted and did not run — the reviewer
+subagent's API returned 402 (in-flight budget). This is a spec-only draft
+PR, which the rules exempt from the gate; flagged here so the next round can
+re-run it if the spec is promoted.
