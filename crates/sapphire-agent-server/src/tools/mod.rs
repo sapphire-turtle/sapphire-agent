@@ -249,6 +249,7 @@ impl ToolSet {
     }
 
     /// The connected client for the MCP server called `name`, if it connected.
+    #[allow(dead_code)] // No caller since the timer moved back into the agent.
     pub fn mcp_client(&self, name: &str) -> Option<Arc<McpClient>> {
         self.mcp_clients.iter().find(|c| c.name() == name).cloned()
     }

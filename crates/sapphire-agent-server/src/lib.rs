@@ -766,31 +766,12 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
             )
             .await;
 
-            // ── Timer notifications (sapphire-timer over MCP) ───────────────
-            // The timer runs in the MCP server `[timer] server` names; the
-            // LLM drives it through that server's `mcp__<server>__timer_*`
-            // tools. The bridge records where each run was started from and
-            // announces its step / finish events there. The agent and
-            // serve_state refs are installed into the dispatcher below, once
-            // those exist (Weak both ways).
+            // ── Timer (single-slot, in memory) ──────────────────────────────
+            // Its tools are registered below; the agent and serve_state refs
+            // are installed into the dispatcher once those exist (Weak both
+            // ways).
             let timer_dispatch = timer::ChannelDispatch::new();
-            if let Some(server) = &config.timer.server {
-                match tool_set.mcp_client(server) {
-                    Some(client) => {
-                        timer::TimerBridge::new(Arc::clone(&timer_dispatch) as _).spawn(client)
-                    }
-                    None if config.tools.mcp_servers.iter().any(|s| &s.name == server) => {
-                        tracing::warn!(
-                            "[timer] server '{server}' did not connect at start-up; timer \
-                             notifications are off until the agent restarts"
-                        )
-                    }
-                    None => tracing::warn!(
-                        "[timer] server '{server}' names no entry in [[tools.mcp_servers]]; \
-                         timer notifications are off"
-                    ),
-                }
-            }
+            let timer_manager = timer::TimerManager::new(Arc::clone(&timer_dispatch) as _);
 
             // ── Subagents ─────────────────────────────────────────────────
             // Loaded from `<workspace>/agents/*.md` — same shape as

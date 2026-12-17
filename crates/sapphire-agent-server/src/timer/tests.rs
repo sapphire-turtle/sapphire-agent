@@ -1,220 +1,10 @@
 use super::*;
-use crate::config::{McpServerConfig, McpTransportConfig, McpTrust};
-use crate::mcp_client::build_tools_for_client;
-use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, ContentBlock, ListToolsResult, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ResourceContents,
-    ServerCapabilities, ServerConfig, Tool as RemoteTool,
-};
-use rmcp::service::{RequestContext, RoleServer, SubscriptionContext};
-use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
-use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
-use rmcp::{ErrorData as McpError, ServerHandler};
-use serde_json::json;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-// ---------------------------------------------------------------------------
-// Pure parts
-// ---------------------------------------------------------------------------
-
-fn event(seq: u64, kind: EventKind, run_id: &str) -> TimerEvent {
-    TimerEvent {
-        seq,
-        kind,
-        run_id: run_id.to_string(),
-        label: "Pomodoro".to_string(),
-        ended_step: None,
-        step: None,
-    }
-}
-
-fn state(seq: u64, event: Option<TimerEvent>) -> TimerState {
-    TimerState {
-        seq,
-        run: None,
-        last_event: event,
-    }
-}
-
-/// The shapes sapphire-timer serializes, read with fields the agent does
-/// not use present and absent alike.
-#[test]
-fn the_servers_state_json_parses() {
-    let json = r#"{
-        "seq": 2,
-        "run": {
-            "id": "abc12", "label": "Pomodoro", "preset": "Pomodoro",
-            "started_at": "2026-10-15T09:00:00+09:00",
-            "cycle": 1, "total_cycles": 4, "step_index": 1, "total_steps": 2,
-            "step": {"label": "Break", "minutes": 5.0},
-            "step_started_at": "2026-10-15T09:25:00+09:00",
-            "step_ends_at": "2026-10-15T09:30:00+09:00",
-            "next_step": "Focus"
-        },
-        "last_event": {
-            "seq": 2, "kind": "step_changed", "run_id": "abc12", "label": "Pomodoro",
-            "at": "2026-10-15T09:25:00+09:00", "ended_step": "Focus", "step": "Break"
-        }
-    }"#;
-    let state: TimerState = serde_json::from_str(json).expect("parse");
-    let event = state.last_event.as_ref().expect("event");
-    assert_eq!(event.kind, EventKind::StepChanged);
-    assert_eq!(event.run_id, "abc12");
-    let run = state.run.as_ref().expect("run");
-    assert_eq!((run.cycle, run.total_cycles), (1, 4));
-
-    let empty: TimerState = serde_json::from_str(r#"{"seq": 0}"#).expect("parse empty");
-    assert_eq!(empty, TimerState::default());
-
-    let future: TimerState = serde_json::from_str(
-        r#"{"seq":1,"last_event":{"seq":1,"kind":"paused","run_id":"x","label":"T","at":"2026-10-15T09:00:00Z"}}"#,
-    )
-    .expect("an unknown kind still parses");
-    assert_eq!(future.last_event.expect("event").kind, EventKind::Unknown);
-}
-
-#[test]
-fn a_step_change_tells_the_user_to_switch_and_not_to_restart() {
-    let mut e = event(2, EventKind::StepChanged, "r1");
-    e.ended_step = Some("Focus".into());
-    e.step = Some("Break".into());
-    let run = TimerRun {
-        id: "r1".into(),
-        label: "Pomodoro".into(),
-        cycle: 2,
-        total_cycles: 4,
-        step_index: 1,
-        total_steps: 2,
-        next_step: Some("Focus".into()),
-    };
-    let prompt = prompt_for(&e, Some(&run)).expect("a message");
-    assert!(
-        prompt.contains("'Focus' finished; 'Break' started"),
-        "{prompt}"
-    );
-    assert!(prompt.contains("step 2/2 of cycle 2/4"), "{prompt}");
-    assert!(prompt.contains("do NOT start another timer"), "{prompt}");
-
-    // The run in the state belongs to someone else's later event: no
-    // position rather than a wrong one.
-    let other = TimerRun {
-        id: "r2".into(),
-        ..run
-    };
-    let prompt = prompt_for(&e, Some(&other)).expect("a message");
-    assert!(!prompt.contains("cycle"), "{prompt}");
-}
-
-#[test]
-fn a_finish_wraps_up_a_single_timer_and_a_preset_run_differently() {
-    let mut single = event(2, EventKind::Finished, "r1");
-    single.label = "Tea".into();
-    single.ended_step = Some("Tea".into());
-    let prompt = prompt_for(&single, None).expect("a message");
-    assert!(prompt.starts_with("[Timer] 'Tea' elapsed"), "{prompt}");
-
-    let mut preset = event(9, EventKind::Finished, "r1");
-    preset.ended_step = Some("Break".into());
-    let prompt = prompt_for(&preset, None).expect("a message");
-    assert!(prompt.contains("final 'Break' step"), "{prompt}");
-    assert!(prompt.contains("whole run is complete"), "{prompt}");
-}
-
-/// The user's own actions are answered by the turn that took them.
-#[test]
-fn starts_cancels_and_replacements_are_not_announced() {
-    for kind in [
-        EventKind::Started,
-        EventKind::Cancelled,
-        EventKind::Replaced,
-        EventKind::Unknown,
-    ] {
-        assert_eq!(prompt_for(&event(1, kind, "r1"), None), None, "{kind:?}");
-    }
-}
-
-#[test]
-fn the_run_id_is_read_from_the_start_result() {
-    let ok = CallToolResult::success(vec![ContentBlock::text(
-        json!({"run": {"id": "r7", "label": "T"}, "resource": ACTIVE_TIMER_URI}).to_string(),
-    )]);
-    assert_eq!(started_run_id(&ok).as_deref(), Some("r7"));
-
-    let structured = CallToolResult::structured(json!({"run": {"id": "r8"}}));
-    assert_eq!(started_run_id(&structured).as_deref(), Some("r8"));
-
-    let failed = CallToolResult::error(vec![ContentBlock::text(r#"{"run":{"id":"r9"}}"#)]);
-    assert_eq!(
-        started_run_id(&failed),
-        None,
-        "an error result started nothing"
-    );
-
-    let prose = CallToolResult::success(vec![ContentBlock::text("started")]);
-    assert_eq!(started_run_id(&prose), None);
-}
-
-#[test]
-fn only_the_newest_origins_are_kept() {
-    let mut origins = Origins::default();
-    for i in 0..ORIGINS_KEPT + 2 {
-        origins.record(
-            format!("r{i}"),
-            TimerOrigin::Chat {
-                room_id: format!("!{i}"),
-            },
-        );
-    }
-    assert!(origins.get("r0").is_none());
-    assert!(origins.get("r1").is_none());
-    assert_eq!(
-        origins.get(&format!("r{}", ORIGINS_KEPT + 1)),
-        Some(&TimerOrigin::Chat {
-            room_id: format!("!{}", ORIGINS_KEPT + 1)
-        })
-    );
-    origins.forget("r2");
-    assert!(origins.get("r2").is_none());
-}
-
-#[test]
-fn the_cursor_takes_the_first_read_as_history_and_counts_gaps() {
-    let mut cursor = Cursor::default();
-    assert_eq!(
-        cursor.observe(&state(5, Some(event(5, EventKind::Finished, "old")))),
-        Seen::Old,
-        "what happened before the agent watched is not news"
-    );
-    assert_eq!(
-        cursor.observe(&state(5, Some(event(5, EventKind::Finished, "old")))),
-        Seen::Old
-    );
-    assert_eq!(
-        cursor.observe(&state(6, Some(event(6, EventKind::Started, "r")))),
-        Seen::New { missed: 0 }
-    );
-    assert_eq!(
-        cursor.observe(&state(9, Some(event(9, EventKind::StepChanged, "r")))),
-        Seen::New { missed: 2 }
-    );
-    // A restarted stdio server counts from 1 again.
-    assert_eq!(
-        cursor.observe(&state(1, Some(event(1, EventKind::Started, "s")))),
-        Seen::New { missed: 0 }
-    );
-
-    let mut fresh = Cursor::default();
-    assert_eq!(fresh.observe(&TimerState::default()), Seen::Old);
-    assert_eq!(
-        fresh.observe(&state(1, Some(event(1, EventKind::Started, "r")))),
-        Seen::New { missed: 0 },
-        "an empty slot is a baseline of 0"
-    );
-}
+use crate::timer_config::{TimerPreset, TimerStep};
+use std::sync::Mutex as StdMutex;
 
 /// Records what would have been sent.
 #[derive(Default)]
-struct Recorder(Mutex<Vec<(String, String, TimerOrigin)>>);
+struct Recorder(StdMutex<Vec<(String, String, TimerOrigin)>>);
 
 impl TimerDispatch for Recorder {
     fn dispatch(&self, task_name: &str, prompt: &str, origin: &TimerOrigin) {
@@ -232,253 +22,213 @@ impl Recorder {
     }
 }
 
-#[test]
-fn an_event_goes_to_the_origin_its_run_was_started_from() {
+fn room() -> TimerOrigin {
+    TimerOrigin::Chat {
+        room_id: "!r".into(),
+    }
+}
+
+fn manager() -> (Arc<Recorder>, Arc<TimerManager>) {
     let recorder = Arc::new(Recorder::default());
-    let bridge = TimerBridge::new(Arc::clone(&recorder) as Arc<dyn TimerDispatch>);
-    let voice = TimerOrigin::Voice {
-        device_id: "kitchen".into(),
-    };
-    bridge
-        .origins
-        .lock()
-        .unwrap()
-        .record("r1".into(), voice.clone());
+    let manager = TimerManager::new(Arc::clone(&recorder) as Arc<dyn TimerDispatch>);
+    (recorder, manager)
+}
 
-    bridge.handle_state(&TimerState::default());
-    let mut step = event(2, EventKind::StepChanged, "r1");
-    step.ended_step = Some("Focus".into());
-    step.step = Some("Break".into());
-    bridge.handle_state(&state(2, Some(step)));
-    // Seen already: not sent twice.
-    let mut again = event(2, EventKind::StepChanged, "r1");
-    again.ended_step = Some("Focus".into());
-    bridge.handle_state(&state(2, Some(again)));
-    // A run nobody here started.
-    bridge.handle_state(&state(3, Some(event(3, EventKind::Finished, "elsewhere"))));
-    bridge.handle_state(&state(4, Some(event(4, EventKind::Finished, "r1"))));
-    // Finished forgets the run.
-    bridge.handle_state(&state(5, Some(event(5, EventKind::Finished, "r1"))));
+fn preset(steps: &[(&str, f64)], cycles: u32, body: &str) -> TimerPreset {
+    TimerPreset {
+        name: "pomodoro".into(),
+        cycles,
+        steps: steps
+            .iter()
+            .map(|(label, minutes)| TimerStep {
+                label: (*label).into(),
+                minutes: *minutes,
+            })
+            .collect(),
+        body: body.into(),
+    }
+}
 
+/// Let spawned timer tasks run after the clock moves.
+async fn advance(d: Duration) {
+    tokio::time::advance(d).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_single_timer_fires_once_to_its_origin_and_clears() {
+    let (recorder, m) = manager();
+    m.set_single(1.0, "tea".into(), room()).await.unwrap();
+    advance(Duration::from_secs(59)).await;
+    assert!(recorder.sent().is_empty());
+    advance(Duration::from_secs(2)).await;
     let sent = recorder.sent();
-    assert_eq!(sent.len(), 2, "{sent:?}");
-    assert!(
-        sent.iter()
-            .all(|(task, _, origin)| task == "Pomodoro" && *origin == voice)
-    );
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "tea");
+    assert!(sent[0].1.contains("'tea'"), "{}", sent[0].1);
+    assert_eq!(sent[0].2, room());
+    assert!(m.current().await.is_none());
+    advance(Duration::from_secs(600)).await;
+    assert_eq!(recorder.sent().len(), 1);
 }
 
-#[test]
-fn a_start_is_recorded_only_from_a_scoped_turn() {
-    let bridge = TimerBridge::new(Arc::new(Recorder::default()) as Arc<dyn TimerDispatch>);
-    let started = CallToolResult::success(vec![ContentBlock::text(
-        json!({"run": {"id": "r1"}}).to_string(),
-    )]);
-
-    bridge.tool_called("timer_start", &started);
-    assert!(bridge.origins.lock().unwrap().get("r1").is_none());
-
-    let chat = TimerOrigin::Chat {
-        room_id: "!room".into(),
-    };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("runtime");
-    rt.block_on(scope_timer_origin(chat.clone(), async {
-        bridge.tool_called("timer_status", &started);
-        assert!(bridge.origins.lock().unwrap().get("r1").is_none());
-        bridge.tool_called("timer_start_preset", &started);
-    }));
-    assert_eq!(bridge.origins.lock().unwrap().get("r1"), Some(&chat));
+#[tokio::test(start_paused = true)]
+async fn a_new_timer_replaces_the_old_one() {
+    let (recorder, m) = manager();
+    m.set_single(1.0, "a".into(), room()).await.unwrap();
+    m.set_single(2.0, "b".into(), room()).await.unwrap();
+    advance(Duration::from_secs(181)).await;
+    let names: Vec<String> = recorder.sent().into_iter().map(|s| s.0).collect();
+    assert_eq!(names, vec!["b"]);
 }
 
-// ---------------------------------------------------------------------------
-// End to end, against a server shaped like sapphire-timer
-// ---------------------------------------------------------------------------
-
-/// A stand-in for sapphire-timer: `timer_start` and the active resource,
-/// with `subscriptions/listen` firing on every change of `state`.
-#[derive(Clone)]
-struct FakeTimer {
-    state: Arc<tokio::sync::watch::Sender<String>>,
-    listening: Arc<AtomicUsize>,
+#[tokio::test(start_paused = true)]
+async fn cancel_returns_the_snapshot_and_nothing_fires() {
+    let (recorder, m) = manager();
+    m.set_single(1.0, "tea".into(), room()).await.unwrap();
+    let snap = m.cancel().await.expect("a timer was running");
+    assert_eq!(snap.label, "tea");
+    assert!(m.cancel().await.is_none());
+    advance(Duration::from_secs(120)).await;
+    assert!(recorder.sent().is_empty());
 }
 
-impl FakeTimer {
-    fn new() -> Self {
-        Self {
-            state: Arc::new(tokio::sync::watch::channel(r#"{"seq":0}"#.to_string()).0),
-            listening: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-
-    fn set(&self, state: Value) {
-        self.state.send_replace(state.to_string());
-    }
-}
-
-impl ServerHandler for FakeTimer {
-    fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_resources()
-                .enable_resources_subscribe()
-                .build(),
+#[tokio::test(start_paused = true)]
+async fn a_preset_announces_each_step_and_a_final_wrap_up() {
+    let (recorder, m) = manager();
+    let snap = m
+        .set_preset(
+            preset(&[("Focus", 1.0), ("Break", 0.5)], 2, ""),
+            None,
+            room(),
         )
-    }
-
-    async fn list_tools(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, McpError> {
-        let Value::Object(schema) = json!({"type": "object"}) else {
-            unreachable!()
-        };
-        Ok(ListToolsResult::with_all_items(vec![RemoteTool::new(
-            "timer_start",
-            "Start a timer",
-            schema,
-        )]))
-    }
-
-    async fn call_tool(
-        &self,
-        _request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResponse, McpError> {
-        let run = json!({"id": "run1", "label": "Pomodoro", "cycle": 1, "total_cycles": 2,
-                         "step_index": 0, "total_steps": 2});
-        self.set(json!({"seq": 1, "run": run,
-            "last_event": {"seq": 1, "kind": "started", "run_id": "run1", "label": "Pomodoro",
-                           "at": "2026-10-15T09:00:00Z", "step": "Focus"}}));
-        Ok(CallToolResponse::Complete(CallToolResult::success(vec![
-            ContentBlock::text(json!({"run": run, "resource": ACTIVE_TIMER_URI}).to_string()),
-        ])))
-    }
-
-    async fn read_resource(
-        &self,
-        request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResponse, McpError> {
-        let text = self.state.borrow().clone();
-        Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
-            vec![ResourceContents::text(text, request.uri)],
-        )))
-    }
-
-    fn accepted_subscription_filter(
-        &self,
-        requested: &SubscriptionFilter,
-    ) -> Option<SubscriptionFilter> {
-        Some(requested.clone())
-    }
-
-    async fn listen(&self, context: SubscriptionContext) -> Result<(), McpError> {
-        let mut changes = self.state.subscribe();
-        changes.mark_unchanged();
-        self.listening.fetch_add(1, Ordering::SeqCst);
-        let sink = context.sink().clone();
-        loop {
-            tokio::select! {
-                () = context.cancelled() => return Ok(()),
-                changed = changes.changed() => {
-                    if changed.is_err()
-                        || sink.notify_resource_updated(ACTIVE_TIMER_URI).await.is_err()
-                    {
-                        return Ok(());
-                    }
-                }
-            }
-        }
-    }
-}
-
-async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !ok() {
-        assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-/// The whole path: a scoped `mcp__timer__timer_start` call records the
-/// origin, the server's updates arrive over `subscriptions/listen`, and the
-/// step change and finish — not the start — go to the room it came from.
-#[tokio::test]
-async fn timer_events_reach_the_room_the_timer_was_started_from() {
-    let fake = FakeTimer::new();
-    let server = fake.clone();
-    let service = StreamableHttpService::new(
-        move || Ok(server.clone()),
-        Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default(),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, axum::Router::new().route_service("/mcp", service)).await;
-    });
+        .unwrap();
+    assert_eq!(snap.label, "Focus");
 
-    let config = McpServerConfig {
-        name: "timer".into(),
-        trust: McpTrust::Edit,
-        transport: McpTransportConfig::Http {
-            url: format!("http://{addr}/mcp"),
-            api_key: None,
-        },
-    };
-    let client = Arc::new(McpClient::new(&config, "/tmp"));
-    client.connect().await.expect("connect");
-    let tools = build_tools_for_client(&client, client.list_tools().await.expect("tools"));
-
-    let recorder = Arc::new(Recorder::default());
-    TimerBridge::new(Arc::clone(&recorder) as Arc<dyn TimerDispatch>).spawn(Arc::clone(&client));
-    eventually("the bridge subscribes", || {
-        fake.listening.load(Ordering::SeqCst) > 0
-    })
-    .await;
-
-    let room = TimerOrigin::Chat {
-        room_id: "!study".into(),
-    };
-    let start = tools
-        .iter()
-        .find(|t| t.spec().name == "mcp__timer__timer_start")
-        .expect("timer_start registered");
-    scope_timer_origin(room.clone(), start.execute(&json!({"minutes": 25})))
-        .await
-        .expect("timer_start");
-
-    fake.set(json!({"seq": 2,
-        "run": {"id": "run1", "label": "Pomodoro", "cycle": 1, "total_cycles": 2,
-                "step_index": 1, "total_steps": 2},
-        "last_event": {"seq": 2, "kind": "step_changed", "run_id": "run1", "label": "Pomodoro",
-                       "at": "2026-10-15T09:25:00Z", "ended_step": "Focus", "step": "Break"}}));
-    eventually("the step change is announced", || {
-        recorder.sent().len() == 1
-    })
-    .await;
-
-    fake.set(json!({"seq": 3,
-        "last_event": {"seq": 3, "kind": "finished", "run_id": "run1", "label": "Pomodoro",
-                       "at": "2026-10-15T09:30:00Z", "ended_step": "Break"}}));
-    eventually("the finish is announced", || recorder.sent().len() == 2).await;
+    advance(Duration::from_secs(61)).await;
+    match m.current().await.expect("running").kind {
+        TimerKind::Preset {
+            step_index, cycle, ..
+        } => assert_eq!((step_index, cycle), (1, 1)),
+        other => panic!("{other:?}"),
+    }
+    advance(Duration::from_secs(31)).await;
+    match m.current().await.expect("running").kind {
+        TimerKind::Preset {
+            step_index, cycle, ..
+        } => assert_eq!((step_index, cycle), (0, 2)),
+        other => panic!("{other:?}"),
+    }
+    advance(Duration::from_secs(92)).await;
 
     let sent = recorder.sent();
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    for s in &sent[..3] {
+        assert!(s.1.contains("Next step"), "{}", s.1);
+    }
     assert!(
-        sent.iter().all(|(_, _, origin)| *origin == room),
-        "{sent:?}"
-    );
-    assert!(
-        sent[0].1.contains("'Focus' finished; 'Break' started"),
+        sent[3].1.contains("All 2 cycle(s) complete"),
         "{}",
-        sent[0].1
+        sent[3].1
     );
-    assert!(sent[0].1.contains("step 2/2 of cycle 1/2"), "{}", sent[0].1);
-    assert!(sent[1].1.contains("whole run is complete"), "{}", sent[1].1);
+    assert!(m.current().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_cycles_override_applies_and_zero_means_one() {
+    let (recorder, m) = manager();
+    m.set_preset(preset(&[("Focus", 1.0)], 3, ""), Some(0), room())
+        .await
+        .unwrap();
+    advance(Duration::from_secs(300)).await;
+    assert_eq!(recorder.sent().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn preset_notes_are_added_to_the_prompts() {
+    let (recorder, m) = manager();
+    m.set_preset(
+        preset(&[("Focus", 1.0), ("Break", 1.0)], 1, "stretch"),
+        None,
+        room(),
+    )
+    .await
+    .unwrap();
+    advance(Duration::from_secs(121)).await;
+    let sent = recorder.sent();
+    assert_eq!(sent.len(), 2);
+    for s in &sent {
+        assert!(s.1.contains("stretch"), "{}", s.1);
+    }
+}
+
+/// The old run fires, then waits for the slot while a newer timer moves
+/// in (as when the turn its message triggered starts one). Its clean-up
+/// must leave the newer timer alone.
+#[tokio::test(start_paused = true)]
+async fn a_timer_started_after_a_fire_is_not_cleared_by_the_old_run() {
+    let (recorder, m) = manager();
+    m.set_single(1.0, "a".into(), room()).await.unwrap();
+    let mut slot = m.inner.lock().await;
+    advance(Duration::from_secs(61)).await;
+    assert_eq!(
+        recorder.sent().len(),
+        1,
+        "a fired and now waits for the slot"
+    );
+    *slot = Some(ActiveTimer {
+        generation: u64::MAX,
+        handle: tokio::spawn(async {}),
+        snapshot: TimerSnapshot {
+            label: "b".into(),
+            fires_at: jiff::ZonedDateTime::now(),
+            kind: TimerKind::Single,
+        },
+    });
+    drop(slot);
+    advance(Duration::from_secs(1)).await;
+    assert_eq!(m.current().await.expect("b survives").label, "b");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_running_preset_is_a_copy() {
+    let (recorder, m) = manager();
+    let mut p = preset(&[("Focus", 1.0), ("Break", 1.0)], 1, "");
+    m.set_preset(p.clone(), None, room()).await.unwrap();
+    p.steps.clear();
+    drop(p);
+    advance(Duration::from_secs(121)).await;
+    assert_eq!(recorder.sent().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn huge_or_invalid_minutes_are_errors_not_panics() {
+    let (_, m) = manager();
+    for minutes in [1e20, f64::NAN, f64::INFINITY, 0.0, -1.0] {
+        assert!(
+            m.set_single(minutes, "x".into(), room()).await.is_err(),
+            "{minutes} was accepted"
+        );
+    }
+    assert!(
+        m.set_preset(preset(&[("Focus", 1e20)], 1, ""), None, room())
+            .await
+            .is_err()
+    );
+    assert!(
+        m.set_preset(preset(&[], 1, ""), None, room())
+            .await
+            .is_err()
+    );
+    assert!(m.current().await.is_none());
+}
+
+#[tokio::test]
+async fn a_start_from_a_scoped_turn_sees_its_origin() {
+    assert_eq!(current_origin(), None);
+    let seen = scope_timer_origin(room(), async { current_origin() }).await;
+    assert_eq!(seen, Some(room()));
 }
