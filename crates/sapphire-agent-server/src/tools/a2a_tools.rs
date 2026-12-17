@@ -87,7 +87,7 @@ fn remote_agent_listing(config: &Config, names: &[String]) -> String {
 /// (`profile_offers` already hides it), so the spec is left untouched
 /// rather than given an empty enum — belt-and-braces for a future caller
 /// that skips the filter.
-pub(crate) fn specialize_specs(specs: &mut Vec<ToolSpec>, config: &Config, session_profile: &str) {
+pub(crate) fn specialize_specs(specs: &mut [ToolSpec], config: &Config, session_profile: &str) {
     let names = profile_agents(config, session_profile);
     if names.is_empty() {
         return;
