@@ -57,18 +57,19 @@ Picked 1 by the user.
   today.
 - Before each provider call after the first, drain the inbox: append each
   message (`build_user_message`, persisted) to history. When the model answers
-  with no tool calls, drain once more under the same lock that clears the
-  active record; if anything was there, append it and loop instead of ending.
-  Draining and deregistering under one lock closes the race with a message
-  arriving at the end.
+  with no tool calls, drain once more; if anything was there, append it and
+  loop instead of ending. The drain and the clearing of the active record are
+  separate steps (`drain_inbox`, then `leave_and_redispatch`), not one lock.
 - Cancellation: the provider call, the compaction pass and the join of tool
   handles run under `select!` with the token, and the loop head checks the
   token before steering or compressing. On cancel, abort the tool handles
   (shell children die through `kill_on_drop`), push a `tool_result` saying the
   user stopped the turn for each outstanding call, persist, stop typing, send
   `⏹ Stopped.`. A cancelled or reset-marked turn drains no inbox: what is
-  queued stays for the next turn, so nothing sent to the room goes
-  unanswered.
+  queued stays for the next turn, so a message arriving before the cancel is
+  seen is not lost. A message drained in the window before the cancel is
+  noticed is answered only when the room sends its next message — a narrow,
+  pre-existing race, not one this design closes.
 - A panicking tool task still pushes a `tool_result` (saying the tool
   panicked), so no `tool_use` is ever left unpaired.
 - The reset itself runs in `leave_and_redispatch`, while the record still
