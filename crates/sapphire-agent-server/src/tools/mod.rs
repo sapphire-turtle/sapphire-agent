@@ -15,6 +15,7 @@ pub mod policy;
 pub mod session_tools;
 pub mod skill_tools;
 pub mod subagent;
+pub mod timer_tools;
 pub mod workspace_tools;
 
 use crate::config::{Config, McpServerConfig, ToolGroup};
