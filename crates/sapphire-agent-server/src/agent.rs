@@ -659,10 +659,30 @@ impl Agent {
             return Ok(());
         };
         let result = Arc::clone(&self)
-            .run_turn(incoming, unattended_profile, cancel)
+            .run_turn_guarded(incoming, unattended_profile, cancel)
             .await;
         self.leave_and_redispatch(&key).await;
         result
+    }
+
+    /// `run_turn`, with a panic caught and logged so the caller still
+    /// reaches `leave_and_redispatch`: a record left behind by an unwind
+    /// would queue every later message in the room forever.
+    async fn run_turn_guarded(
+        self: Arc<Self>,
+        incoming: crate::channel::IncomingMessage,
+        unattended_profile: Option<String>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<()> {
+        use futures_util::FutureExt;
+        let room = incoming.room_id.clone();
+        std::panic::AssertUnwindSafe(self.run_turn(incoming, unattended_profile, cancel))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| {
+                error!("A turn in {room} panicked; the room is released");
+                Ok(())
+            })
     }
 
     /// Register a turn for `key`, or queue `incoming` in the one already
@@ -674,12 +694,19 @@ impl Agent {
         incoming: crate::channel::IncomingMessage,
         profile: Option<String>,
     ) -> Option<tokio_util::sync::CancellationToken> {
+        let resolved = profile
+            .clone()
+            .unwrap_or_else(|| self.config.session_profile_name(None, &incoming.room_id));
         let mut turns = self.active_turns.lock().await;
         if let Some(turn) = turns.get_mut(key) {
-            turn.inbox.push(Queued { incoming, profile });
+            turn.inbox.push(Queued {
+                incoming,
+                profile,
+                resolved,
+            });
             return None;
         }
-        let turn = ActiveTurn::new(profile, Vec::new());
+        let turn = ActiveTurn::new(resolved, Vec::new());
         let cancel = turn.cancel.clone();
         turns.insert(key.clone(), turn);
         Some(cancel)
@@ -697,11 +724,11 @@ impl Agent {
         }
     }
 
-    /// Take the queued messages the running turn may read: those sent
-    /// under the turn's own profile. A heartbeat running under a task's
-    /// declared profile is not steered by the room's messages, which would
-    /// otherwise be handled with that profile's permissions; they wait for
-    /// a turn of their own.
+    /// Take the queued messages the running turn may read: those that
+    /// resolve to the turn's own session profile. A heartbeat running under
+    /// a task's declared profile other than the room's is not steered by
+    /// the room's messages, which would otherwise be handled with that
+    /// profile's permissions; they wait for a turn of their own.
     async fn drain_inbox(&self, key: &ConversationKey) -> Vec<crate::channel::IncomingMessage> {
         let mut turns = self.active_turns.lock().await;
         let Some(turn) = turns.get_mut(key) else {
@@ -709,7 +736,7 @@ impl Agent {
         };
         let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut turn.inbox)
             .into_iter()
-            .partition(|q| q.profile == turn.profile);
+            .partition(|q| q.resolved == turn.resolved);
         turn.inbox = rest;
         mine.into_iter().map(|q| q.incoming).collect()
     }
@@ -755,7 +782,7 @@ impl Agent {
                 let Some(first) = leftover.next() else {
                     return;
                 };
-                let turn = ActiveTurn::new(first.profile.clone(), leftover.collect());
+                let turn = ActiveTurn::new(first.resolved.clone(), leftover.collect());
                 let cancel = turn.cancel.clone();
                 turns.insert(key.clone(), turn);
                 (first, cancel)
@@ -765,7 +792,7 @@ impl Agent {
             let key = key.clone();
             tokio::spawn(async move {
                 if let Err(e) = Arc::clone(&agent)
-                    .run_turn(first.incoming, first.profile, cancel)
+                    .run_turn_guarded(first.incoming, first.profile, cancel)
                     .await
                 {
                     error!("Error handling message: {e:#}");
@@ -927,6 +954,13 @@ impl Agent {
             .tool_rounds
             .limit(crate::serve::RoundBudget::Unattended);
         loop {
+            // Before the steer below: a message drained into a turn that
+            // then stops for its budget would sit in history unanswered,
+            // where left queued it starts the next turn.
+            if round_limit.is_some_and(|max| round >= max) {
+                warn!("Reached max tool rounds ({round}), stopping");
+                break;
+            }
             // Messages sent to the room since the last round go in ahead
             // of the next call, so the model reads them now rather than
             // after the turn.
@@ -939,11 +973,6 @@ impl Agent {
                     .cloned()
                     .unwrap_or_default()
             };
-
-            if round_limit.is_some_and(|max| round >= max) {
-                warn!("Reached max tool rounds ({round}), stopping");
-                break;
-            }
 
             // Check if context compression is needed
             let provider = if unattended_profile.is_some() {
@@ -1208,6 +1237,16 @@ impl Agent {
                                 // (`kill_on_drop`).
                                 stopped = true;
                                 for (id, handle) in std::iter::once((id, handle)).chain(pending.by_ref()) {
+                                    // One that already finished keeps its
+                                    // real result: a write the model is
+                                    // told never finished gets repeated.
+                                    if handle.is_finished() {
+                                        match handle.await {
+                                            Ok(r) => results.push(r),
+                                            Err(e) => warn!("Tool task panicked: {e}"),
+                                        }
+                                        continue;
+                                    }
                                     handle.abort();
                                     results.push((id, crate::tools::ToolOutput::from(STOPPED_TOOL_RESULT.to_string())));
                                 }
@@ -1336,22 +1375,23 @@ fn is_stop_word(content: &str) -> bool {
 struct Queued {
     incoming: crate::channel::IncomingMessage,
     profile: Option<String>,
+    /// The session profile `profile` resolves to in this room.
+    resolved: String,
 }
 
 /// The turn running in one conversation: see `Agent::active_turns`.
 struct ActiveTurn {
-    /// The profile the turn runs under, as `handle_message_with_origin`
-    /// was given it.
-    profile: Option<String>,
+    /// The session profile the turn runs under.
+    resolved: String,
     inbox: Vec<Queued>,
     /// Cancelled to stop the turn.
     cancel: tokio_util::sync::CancellationToken,
 }
 
 impl ActiveTurn {
-    fn new(profile: Option<String>, inbox: Vec<Queued>) -> Self {
+    fn new(resolved: String, inbox: Vec<Queued>) -> Self {
         Self {
-            profile,
+            resolved,
             inbox,
             cancel: tokio_util::sync::CancellationToken::new(),
         }
@@ -1818,12 +1858,9 @@ mod tests {
         (TestAgentHandles, crate::serve::ChatLog),
         Arc<crate::session::SessionStore>,
     ) {
-        build_test_agent_on(
-            crate::serve::StubProvider::new(responses),
-            fail_first,
-            custom,
-            image_cache,
-        )
+        let provider = crate::serve::StubProvider::new(responses);
+        let log = provider.call_log();
+        build_test_agent_on(Arc::new(provider), log, fail_first, custom, image_cache)
     }
 
     /// Like `build_test_agent_with_tools`, on a provider the test made —
@@ -1832,11 +1869,13 @@ mod tests {
         provider: crate::serve::StubProvider,
         custom: Option<(crate::config::Config, Arc<crate::tools::ToolSet>)>,
     ) -> (TestAgentHandles, crate::serve::ChatLog) {
-        build_test_agent_on(provider, false, custom, None).0
+        let log = provider.call_log();
+        build_test_agent_on(Arc::new(provider), log, false, custom, None).0
     }
 
     fn build_test_agent_on(
-        provider: crate::serve::StubProvider,
+        provider: Arc<dyn crate::provider::Provider>,
+        log: crate::serve::ChatLog,
         fail_first: bool,
         custom: Option<(crate::config::Config, Arc<crate::tools::ToolSet>)>,
         image_cache: Option<Arc<crate::image_cache::ImageCache>>,
@@ -1857,14 +1896,11 @@ api_key = "test"
 "#,
         );
 
-        let log = provider.call_log();
         // Registered under both names, as `ServeState::build_for_test_with`
         // does: the fallback path (no session_profile match) resolves the
         // built-in "anthropic" key.
-        let registry = crate::provider::registry::ProviderRegistry::for_test(
-            &["anthropic", "stub"],
-            Arc::new(provider),
-        );
+        let registry =
+            crate::provider::registry::ProviderRegistry::for_test(&["anthropic", "stub"], provider);
 
         let sent = Arc::new(Mutex::new(Vec::new()));
         let typing_started_after = Arc::new(Mutex::new(Vec::new()));
@@ -3561,6 +3597,152 @@ profile = "chat"
         assert_eq!(to("test-room"), vec!["done".to_string()]);
     }
 
+    /// A panic inside a turn must not leave the room's record behind: the
+    /// old per-room lock was released on unwind, and a record that is not
+    /// would queue every later message forever.
+    #[tokio::test]
+    async fn a_panicking_turn_does_not_lock_the_room() {
+        struct PanicOnce(crate::serve::StubProvider, std::sync::atomic::AtomicBool);
+        #[async_trait::async_trait]
+        impl crate::provider::Provider for PanicOnce {
+            fn name(&self) -> &str {
+                "stub"
+            }
+            async fn chat(
+                &self,
+                system: Option<&str>,
+                messages: &[crate::provider::ChatMessage],
+                tools: Option<&[crate::provider::ToolSpec]>,
+            ) -> anyhow::Result<crate::provider::ChatResponse> {
+                if !self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    panic!("provider bug");
+                }
+                self.0.chat(system, messages, tools).await
+            }
+        }
+        let stub = crate::serve::StubProvider::new(vec![reply("ok")]);
+        let log = stub.call_log();
+        let provider = Arc::new(PanicOnce(stub, std::sync::atomic::AtomicBool::new(false)));
+        let ((agent, sent, _typing), _log) =
+            build_test_agent_on(provider, log, false, None, None).0;
+
+        let _ = tokio::spawn(Arc::clone(&agent).handle_message(incoming("first"))).await;
+        let mut second = incoming("second");
+        second.id = "m2".to_string();
+        let _ = Arc::clone(&agent).handle_message(second).await;
+
+        wait_until(|| bodies(&sent).contains(&"ok".to_string())).await;
+    }
+
+    /// A message queued while the last allowed round runs is not swallowed
+    /// by the round limit: it starts the next turn.
+    #[tokio::test]
+    async fn a_message_at_the_round_limit_starts_the_next_turn() {
+        let gate = GateTool::new();
+        let ((agent, sent, _typing), log) = build_test_agent_with_tools(
+            vec![
+                tool_call("call-1", "gate", serde_json::json!({})),
+                reply("answered"),
+            ],
+            false,
+            Some(gate.custom_with("[tools.tool_rounds]\nunattended = 1\n")),
+        );
+
+        let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("first")));
+        gate.wait_started().await;
+        let mut late = incoming("late");
+        late.id = "m2".to_string();
+        Arc::clone(&agent).handle_message(late).await.unwrap();
+        gate.release();
+        turn.await.unwrap().unwrap();
+
+        wait_until(|| bodies(&sent).contains(&"answered".to_string())).await;
+        let calls = log.messages();
+        assert!(mentions(calls.last().unwrap(), "late"));
+    }
+
+    /// The cron names the profile it runs under even when it is the
+    /// room's own, and the room can still steer that turn.
+    #[tokio::test]
+    async fn a_cron_heartbeat_is_steered_by_the_room() {
+        let gate = GateTool::new();
+        let ((agent, _sent, _typing), log) = build_test_agent_with_tools(
+            vec![
+                tool_call("call-1", "gate", serde_json::json!({})),
+                reply("done"),
+            ],
+            false,
+            Some(gate.custom()),
+        );
+
+        let beat = {
+            let agent = Arc::clone(&agent);
+            tokio::spawn(async move {
+                agent
+                    .trigger(
+                        "scan",
+                        "look around",
+                        "test-room",
+                        Some(crate::config::DEFAULT_PROFILE_NAME),
+                    )
+                    .await
+            })
+        };
+        gate.wait_started().await;
+        let mut note = incoming("user note");
+        note.id = "m2".to_string();
+        Arc::clone(&agent).handle_message(note).await.unwrap();
+        gate.release();
+        beat.await.unwrap().unwrap();
+
+        let calls = log.messages();
+        assert_eq!(calls.len(), 2);
+        assert!(mentions(&calls[1], "user note"));
+    }
+
+    /// A tool that had already finished when `!stop` arrived keeps its real
+    /// result: telling the model a finished write never finished invites
+    /// it to write again.
+    #[tokio::test]
+    async fn a_tool_finished_before_the_stop_keeps_its_result() {
+        let gate = GateTool::new();
+        let mut both = tool_call("call-1", "gate", serde_json::json!({}));
+        both.tool_calls.push(crate::provider::ToolCall {
+            id: "call-2".to_string(),
+            name: "echo".to_string(),
+            input: serde_json::json!({ "text": "ping" }),
+        });
+        let ((agent, _sent, _typing), log) =
+            build_test_agent_with_tools(vec![both, reply("ok")], false, Some(gate.custom()));
+
+        let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("go")));
+        gate.wait_started().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let mut stop = incoming("!stop");
+        stop.id = "m2".to_string();
+        Arc::clone(&agent).handle_message(stop).await.unwrap();
+        turn.await.unwrap().unwrap();
+        let mut next = incoming("next");
+        next.id = "m3".to_string();
+        Arc::clone(&agent).handle_message(next).await.unwrap();
+
+        let calls = log.messages();
+        let result = calls
+            .last()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .find_map(|p| match p {
+                crate::provider::ContentPart::ToolResult {
+                    tool_use_id,
+                    content,
+                } if tool_use_id == "call-2" => Some(content.clone()),
+                _ => None,
+            })
+            .expect("call-2 has a result");
+        assert_eq!(result, "ping");
+    }
+
     fn reply(text: &str) -> crate::provider::ChatResponse {
         crate::provider::ChatResponse {
             prompt_usage: None,
@@ -3636,12 +3818,17 @@ profile = "chat"
 
         /// The test agent's config and a tool set of `echo` plus this gate.
         fn custom(&self) -> (crate::config::Config, Arc<crate::tools::ToolSet>) {
-            let config = crate::config::Config::parse_for_test(
+            self.custom_with("")
+        }
+
+        /// Same, with `extra` appended to the config.
+        fn custom_with(&self, extra: &str) -> (crate::config::Config, Arc<crate::tools::ToolSet>) {
+            let config = crate::config::Config::parse_for_test(&format!(
                 r#"
 [anthropic]
 api_key = "test"
-"#,
-            );
+{extra}"#
+            ));
             let tools = Arc::new(crate::tools::ToolSet::new(
                 vec![
                     Box::new(crate::serve::EchoTool::new()),
