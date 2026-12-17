@@ -632,6 +632,22 @@ impl Agent {
         unattended_profile: Option<String>,
     ) -> anyhow::Result<()> {
         let key: ConversationKey = (incoming.room_id.clone(), incoming.thread_id.clone());
+        if is_stop_word(&incoming.content) {
+            // The stopped turn says so itself, after it has stopped, so
+            // only the case with nothing to stop is answered here.
+            if !self.stop_turn(&key).await {
+                let _ = self
+                    .channels
+                    .send(&OutgoingMessage {
+                        content: NOTHING_RUNNING.to_string(),
+                        room_id: incoming.room_id.clone(),
+                        thread_id: incoming.thread_id.clone(),
+                        reply_to: None,
+                    })
+                    .await;
+            }
+            return Ok(());
+        }
         let Some(cancel) = self
             .enter_turn(&key, incoming.clone(), unattended_profile.clone())
             .await
@@ -667,6 +683,18 @@ impl Agent {
         let cancel = turn.cancel.clone();
         turns.insert(key.clone(), turn);
         Some(cancel)
+    }
+
+    /// Stop the turn running in `key`. `false` when none is.
+    async fn stop_turn(&self, key: &ConversationKey) -> bool {
+        match self.active_turns.lock().await.get(key) {
+            Some(turn) => {
+                info!("Stopping the turn in {key:?} at the room's request");
+                turn.cancel.cancel();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Take the queued messages the running turn may read: those sent
@@ -753,7 +781,7 @@ impl Agent {
         self: Arc<Self>,
         incoming: crate::channel::IncomingMessage,
         unattended_profile: Option<String>,
-        _cancel: tokio_util::sync::CancellationToken,
+        cancel: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<()> {
         let profile_name = unattended_profile
             .clone()
@@ -887,9 +915,12 @@ impl Agent {
         // each time — and every copy would reach the room; a round whose
         // text matches the one just sent sends nothing instead.
         let mut last_sent: Option<String> = None;
-        // Matrix and Discord have no way to cancel a turn in flight, so
-        // they are judged `unattended` — the same budget every route
-        // without an interrupt gets. See `[tools.tool_rounds]`.
+        // Set when `!stop` cancelled the turn; the loop has already
+        // closed every tool call it opened.
+        let mut stopped = false;
+        // A channel turn usually runs with nobody watching it, so it is
+        // judged `unattended` even though the room can now `!stop` it.
+        // See `[tools.tool_rounds]`.
         let round_limit = self
             .config
             .tools
@@ -967,13 +998,17 @@ impl Agent {
                 &messages_for_provider,
                 tool_specs.as_deref(),
             );
-            let response = provider
-                .chat(
+            let response = tokio::select! {
+                r = provider.chat(
                     system_with_context.as_deref(),
                     &messages_for_provider,
                     tool_specs.as_deref(),
-                )
-                .await;
+                ) => r,
+                () = cancel.cancelled() => {
+                    stopped = true;
+                    break;
+                }
+            };
             if let Ok(resp) = &response {
                 record_prompt_usage(estimated, resp.prompt_usage.as_ref());
             }
@@ -1114,6 +1149,7 @@ impl Agent {
                     }
 
                     let mut handles = Vec::with_capacity(tool_calls.len());
+                    let call_ids: Vec<String> = tool_calls.iter().map(|c| c.id.clone()).collect();
                     for call in tool_calls {
                         // An offered call implies a registered ToolSet.
                         let tools = Arc::clone(tools.as_ref().expect("offered tool set"));
@@ -1159,10 +1195,23 @@ impl Agent {
                     }
 
                     let mut results = Vec::with_capacity(handles.len());
-                    for handle in handles {
-                        match handle.await {
-                            Ok(r) => results.push(r),
-                            Err(e) => warn!("Tool task panicked: {e}"),
+                    let mut pending = call_ids.into_iter().zip(handles);
+                    while let Some((id, mut handle)) = pending.next() {
+                        tokio::select! {
+                            r = &mut handle => match r {
+                                Ok(r) => results.push(r),
+                                Err(e) => warn!("Tool task panicked: {e}"),
+                            },
+                            () = cancel.cancelled() => {
+                                // Aborting drops the tool's future; a
+                                // local shell child dies with it
+                                // (`kill_on_drop`).
+                                stopped = true;
+                                for (id, handle) in std::iter::once((id, handle)).chain(pending.by_ref()) {
+                                    handle.abort();
+                                    results.push((id, crate::tools::ToolOutput::from(STOPPED_TOOL_RESULT.to_string())));
+                                }
+                            }
                         }
                     }
 
@@ -1192,6 +1241,9 @@ impl Agent {
                     if tool_use_persisted {
                         let _ = self.persist(&session_id, &msg);
                     }
+                    if stopped {
+                        break;
+                    }
                 }
             }
         }
@@ -1211,6 +1263,11 @@ impl Agent {
 
         typing_keepalive.stop().await;
         let _ = self.channels.stop_typing(&incoming.room_id).await;
+        if stopped {
+            info!("The turn in {key:?} stopped at the room's request");
+            self.send_turn_message(&incoming, STOPPED_REPLY, false)
+                .await;
+        }
 
         // The turn has answered, so nothing more will be written to this
         // session: the reset `session_reset` asked for can happen now. The
@@ -1218,6 +1275,10 @@ impl Agent {
         if reset_requested.load(std::sync::atomic::Ordering::SeqCst) {
             info!("Resetting session {session_id} for {key:?} at the model's request");
             self.reset_conversation(&key, &session_id).await;
+            return Ok(());
+        }
+
+        if stopped {
             return Ok(());
         }
 
@@ -1254,6 +1315,21 @@ impl Agent {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Sent to the room when `!stop` ended its turn.
+const STOPPED_REPLY: &str = "⏹ Stopped.";
+/// Sent when `!stop` found no turn to end.
+const NOTHING_RUNNING: &str = "Nothing is running.";
+/// The result a tool call gets when `!stop` cut it off: every `tool_use`
+/// still owes the model a `tool_result`.
+const STOPPED_TOOL_RESULT: &str = "The user stopped this turn before the tool finished.";
+
+/// Whether a room message is the stop word: `!stop` or `/stop`, alone,
+/// in any case. Anything more is an ordinary message.
+fn is_stop_word(content: &str) -> bool {
+    let word = content.trim();
+    word.eq_ignore_ascii_case("!stop") || word.eq_ignore_ascii_case("/stop")
+}
 
 /// A message waiting for the turn running in its conversation, with the
 /// profile it arrived under (`None` for one from the room itself).
@@ -1742,6 +1818,32 @@ mod tests {
         (TestAgentHandles, crate::serve::ChatLog),
         Arc<crate::session::SessionStore>,
     ) {
+        build_test_agent_on(
+            crate::serve::StubProvider::new(responses),
+            fail_first,
+            custom,
+            image_cache,
+        )
+    }
+
+    /// Like `build_test_agent_with_tools`, on a provider the test made —
+    /// a hanging one, say.
+    fn build_test_agent_with_provider(
+        provider: crate::serve::StubProvider,
+        custom: Option<(crate::config::Config, Arc<crate::tools::ToolSet>)>,
+    ) -> (TestAgentHandles, crate::serve::ChatLog) {
+        build_test_agent_on(provider, false, custom, None).0
+    }
+
+    fn build_test_agent_on(
+        provider: crate::serve::StubProvider,
+        fail_first: bool,
+        custom: Option<(crate::config::Config, Arc<crate::tools::ToolSet>)>,
+        image_cache: Option<Arc<crate::image_cache::ImageCache>>,
+    ) -> (
+        (TestAgentHandles, crate::serve::ChatLog),
+        Arc<crate::session::SessionStore>,
+    ) {
         let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
         let base = dir.path().to_path_buf();
 
@@ -1755,7 +1857,6 @@ api_key = "test"
 "#,
         );
 
-        let provider = crate::serve::StubProvider::new(responses);
         let log = provider.call_log();
         // Registered under both names, as `ServeState::build_for_test_with`
         // does: the fallback path (no session_profile match) resolves the
@@ -3330,6 +3431,134 @@ profile = "chat"
         let calls = log.messages();
         assert_eq!(calls.len(), 1);
         assert!(mentions(&calls[0], "queued"));
+    }
+
+    #[test]
+    fn stop_words_are_exact() {
+        assert!(super::is_stop_word("!stop"));
+        assert!(super::is_stop_word(" /STOP \n"));
+        assert!(!super::is_stop_word("stop"));
+        assert!(!super::is_stop_word("!stop now"));
+        assert!(!super::is_stop_word("please !stop"));
+    }
+
+    /// `!stop` while a tool runs ends the turn at once, and the history
+    /// the next turn reads still pairs the tool call with a result.
+    #[tokio::test]
+    async fn stop_mid_tool_leaves_paired_history() {
+        let gate = GateTool::new();
+        let ((agent, sent, _typing), log) = build_test_agent_with_tools(
+            vec![
+                tool_call("call-1", "gate", serde_json::json!({})),
+                reply("after"),
+                reply("ok"),
+            ],
+            false,
+            Some(gate.custom()),
+        );
+
+        let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("investigate")));
+        gate.wait_started().await;
+        let mut stop = incoming("!stop");
+        stop.id = "m2".to_string();
+        Arc::clone(&agent).handle_message(stop).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), turn)
+            .await
+            .expect("the stopped turn ends without the gate opening")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(bodies(&sent), vec!["⏹ Stopped.".to_string()]);
+        assert_eq!(log.messages().len(), 1);
+
+        let mut next = incoming("next");
+        next.id = "m3".to_string();
+        Arc::clone(&agent).handle_message(next).await.unwrap();
+        let calls = log.messages();
+        let history = calls.last().unwrap();
+        let result = history
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .find_map(|p| match p {
+                crate::provider::ContentPart::ToolResult {
+                    tool_use_id,
+                    content,
+                } if tool_use_id == "call-1" => Some(content.clone()),
+                _ => None,
+            })
+            .expect("the cut-off call has a result");
+        assert_eq!(
+            result,
+            "The user stopped this turn before the tool finished."
+        );
+        assert!(!mentions(history, "!stop"), "the stop word is not history");
+    }
+
+    /// `!stop` while the model is answering drops the provider call.
+    #[tokio::test]
+    async fn stop_during_the_provider_call() {
+        let (provider, hanging) = crate::serve::StubProvider::new_hanging();
+        let (agent, sent, _typing) = build_test_agent_with_provider(provider, None).0;
+
+        let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("investigate")));
+        crate::serve::HangingChat::wait_for(&hanging.entered, 1, "the provider call").await;
+        let mut stop = incoming("!stop");
+        stop.id = "m2".to_string();
+        Arc::clone(&agent).handle_message(stop).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), turn)
+            .await
+            .expect("the stopped turn ends")
+            .unwrap()
+            .unwrap();
+
+        crate::serve::HangingChat::wait_for(&hanging.dropped, 1, "the call to be dropped").await;
+        assert_eq!(bodies(&sent), vec!["⏹ Stopped.".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn stop_with_nothing_running() {
+        let ((agent, sent, _typing), log) = build_test_agent_with_tools(Vec::new(), false, None);
+
+        Arc::clone(&agent)
+            .handle_message(incoming("!stop"))
+            .await
+            .unwrap();
+
+        assert_eq!(bodies(&sent), vec!["Nothing is running.".to_string()]);
+        assert!(log.messages().is_empty());
+    }
+
+    /// `!stop` in one room leaves another room's turn alone.
+    #[tokio::test]
+    async fn stop_only_reaches_its_own_room() {
+        let gate = GateTool::new();
+        let ((agent, sent, _typing), _log) = build_test_agent_with_tools(
+            vec![
+                tool_call("call-1", "gate", serde_json::json!({})),
+                reply("done"),
+            ],
+            false,
+            Some(gate.custom()),
+        );
+
+        let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("investigate")));
+        gate.wait_started().await;
+        let mut stop = incoming("!stop");
+        stop.id = "m2".to_string();
+        stop.room_id = "other-room".to_string();
+        Arc::clone(&agent).handle_message(stop).await.unwrap();
+        gate.release();
+        turn.await.unwrap().unwrap();
+
+        let sent = sent.lock().unwrap();
+        let to = |room: &str| -> Vec<String> {
+            sent.iter()
+                .filter(|m| m.room_id == room)
+                .map(|m| m.content.clone())
+                .collect()
+        };
+        assert_eq!(to("other-room"), vec!["Nothing is running.".to_string()]);
+        assert_eq!(to("test-room"), vec!["done".to_string()]);
     }
 
     fn reply(text: &str) -> crate::provider::ChatResponse {
