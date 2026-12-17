@@ -1068,8 +1068,7 @@ impl Agent {
                     break;
                 }
             };
-            let messages = match compressed
-            {
+            let messages = match compressed {
                 Ok(Some(result)) => {
                     // Replace in-memory history with compressed version
                     *self.history.lock().await.entry(key.clone()).or_default() =
