@@ -1178,7 +1178,7 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                     Some(Arc::clone(&channel_session_store)),
                 )
                 .with_placement(Arc::clone(&placement))
-                .spawn();
+                .spawn(placement.runs_background().await);
             } else {
                 tracing::info!("Autonomous sessions disabled by config");
             }
