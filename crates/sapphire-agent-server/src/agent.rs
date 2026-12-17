@@ -648,6 +648,10 @@ impl Agent {
             }
             return Ok(());
         }
+        if is_reset_word(&incoming.content) {
+            self.reset_by_room(&key).await;
+            return Ok(());
+        }
         let Some(cancel) = self
             .enter_turn(&key, incoming.clone(), unattended_profile.clone())
             .await
@@ -710,6 +714,47 @@ impl Agent {
         let cancel = turn.cancel.clone();
         turns.insert(key.clone(), turn);
         Some(cancel)
+    }
+
+    /// `!reset`: start the room's conversation over. A running turn is
+    /// stopped first, and the reset happens as it leaves, so nothing it
+    /// still writes lands in the new session; with none running, a record
+    /// of its own is taken and left at once. Either way the reset runs in
+    /// `leave_and_redispatch`, and messages queued meanwhile run in the
+    /// new session.
+    async fn reset_by_room(self: &Arc<Self>, key: &ConversationKey) {
+        {
+            let mut turns = self.active_turns.lock().await;
+            if let Some(turn) = turns.get_mut(key) {
+                info!("Resetting {key:?} at the room's request; stopping its turn first");
+                turn.reset_by_room = true;
+                turn.cancel.cancel();
+                return;
+            }
+            let mut turn = ActiveTurn::new(String::new(), Vec::new());
+            turn.reset_by_room = true;
+            turns.insert(key.clone(), turn);
+        }
+        self.leave_and_redispatch(key).await;
+    }
+
+    /// Close the room's session and say so: the body of `!reset`.
+    async fn reset_room(&self, key: &ConversationKey) {
+        info!("Resetting {key:?} at the room's request");
+        let session_id = self.active_sessions.lock().await.get(key).cloned();
+        if let Some(session_id) = session_id {
+            self.reset_conversation(key, &session_id).await;
+        }
+        let _ = self.channels.stop_typing(&key.0).await;
+        let _ = self
+            .channels
+            .send(&OutgoingMessage {
+                content: RESET_REPLY.to_string(),
+                room_id: key.0.clone(),
+                thread_id: key.1.clone(),
+                reply_to: None,
+            })
+            .await;
     }
 
     /// Stop the turn running in `key`. `false` when none is.
@@ -775,6 +820,18 @@ impl Agent {
         Box::pin(async move {
             let next = {
                 let mut turns = self.active_turns.lock().await;
+                let Some(turn) = turns.get_mut(key) else {
+                    return;
+                };
+                // A `!reset` is carried out here, while the record still
+                // holds the room, so no turn starts halfway through it —
+                // and one that arrived as the turn was finishing is not
+                // missed.
+                if std::mem::take(&mut turn.reset_by_room) {
+                    drop(turns);
+                    self.reset_room(key).await;
+                    turns = self.active_turns.lock().await;
+                }
                 let Some(turn) = turns.remove(key) else {
                     return;
                 };
@@ -1302,6 +1359,16 @@ impl Agent {
 
         typing_keepalive.stop().await;
         let _ = self.channels.stop_typing(&incoming.room_id).await;
+        let room_reset = self
+            .active_turns
+            .lock()
+            .await
+            .get(&key)
+            .is_some_and(|t| t.reset_by_room);
+        if room_reset {
+            // `leave_and_redispatch` resets the room and says so.
+            return Ok(());
+        }
         if stopped {
             info!("The turn in {key:?} stopped at the room's request");
             self.send_turn_message(&incoming, STOPPED_REPLY, false)
@@ -1363,6 +1430,16 @@ const NOTHING_RUNNING: &str = "Nothing is running.";
 /// still owes the model a `tool_result`.
 const STOPPED_TOOL_RESULT: &str = "The user stopped this turn before the tool finished.";
 
+/// Sent to the room when `!reset` started its conversation over.
+const RESET_REPLY: &str = "🔄 Session reset.";
+
+/// Whether a room message is the reset word: `!reset` or `/reset`, alone,
+/// in any case.
+fn is_reset_word(content: &str) -> bool {
+    let word = content.trim();
+    word.eq_ignore_ascii_case("!reset") || word.eq_ignore_ascii_case("/reset")
+}
+
 /// Whether a room message is the stop word: `!stop` or `/stop`, alone,
 /// in any case. Anything more is an ordinary message.
 fn is_stop_word(content: &str) -> bool {
@@ -1386,6 +1463,8 @@ struct ActiveTurn {
     inbox: Vec<Queued>,
     /// Cancelled to stop the turn.
     cancel: tokio_util::sync::CancellationToken,
+    /// Set by `!reset`: the turn starts the room over once it has stopped.
+    reset_by_room: bool,
 }
 
 impl ActiveTurn {
@@ -1394,6 +1473,7 @@ impl ActiveTurn {
             resolved,
             inbox,
             cancel: tokio_util::sync::CancellationToken::new(),
+            reset_by_room: false,
         }
     }
 }
@@ -3741,6 +3821,97 @@ profile = "chat"
             })
             .expect("call-2 has a result");
         assert_eq!(result, "ping");
+    }
+
+    #[test]
+    fn reset_words_are_exact() {
+        assert!(super::is_reset_word("!reset"));
+        assert!(super::is_reset_word(" /RESET \n"));
+        assert!(!super::is_reset_word("reset"));
+        assert!(!super::is_reset_word("!reset please"));
+    }
+
+    /// `!reset` with nothing running starts the room's conversation over:
+    /// the next turn sees none of what came before, nor the command.
+    #[tokio::test]
+    async fn reset_when_idle_starts_the_room_over() {
+        let ((agent, sent, _typing), log) =
+            build_test_agent_with_tools(vec![reply("a"), reply("b")], false, None);
+
+        Arc::clone(&agent)
+            .handle_message(incoming("old topic"))
+            .await
+            .unwrap();
+        let mut reset = incoming("!reset");
+        reset.id = "m2".to_string();
+        Arc::clone(&agent).handle_message(reset).await.unwrap();
+        let mut next = incoming("new topic");
+        next.id = "m3".to_string();
+        Arc::clone(&agent).handle_message(next).await.unwrap();
+
+        assert_eq!(
+            bodies(&sent),
+            vec![
+                "a".to_string(),
+                "🔄 Session reset.".to_string(),
+                "b".to_string()
+            ]
+        );
+        let calls = log.messages();
+        let last = calls.last().unwrap();
+        assert!(!mentions(last, "old topic"));
+        assert!(!mentions(last, "!reset"));
+    }
+
+    /// `!reset` mid-turn — a turn stuck in a loop — stops it and starts the
+    /// room over once it has stopped.
+    #[tokio::test]
+    async fn reset_mid_turn_stops_and_starts_the_room_over() {
+        let gate = GateTool::new();
+        let ((agent, sent, _typing), log) = build_test_agent_with_tools(
+            vec![
+                tool_call("call-1", "gate", serde_json::json!({})),
+                reply("fresh"),
+            ],
+            false,
+            Some(gate.custom()),
+        );
+
+        let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("loop forever")));
+        gate.wait_started().await;
+        let mut reset = incoming("!reset");
+        reset.id = "m2".to_string();
+        Arc::clone(&agent).handle_message(reset).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), turn)
+            .await
+            .expect("the reset turn ends without the gate opening")
+            .unwrap()
+            .unwrap();
+        let mut next = incoming("new topic");
+        next.id = "m3".to_string();
+        Arc::clone(&agent).handle_message(next).await.unwrap();
+
+        assert_eq!(
+            bodies(&sent),
+            vec!["🔄 Session reset.".to_string(), "fresh".to_string()]
+        );
+        let calls = log.messages();
+        assert_eq!(calls.len(), 2);
+        assert!(!mentions(&calls[1], "loop forever"));
+    }
+
+    /// A `!reset` that lands after the turn checked for one — while it is
+    /// finishing — is still carried out when the turn leaves.
+    #[tokio::test]
+    async fn a_reset_arriving_as_the_turn_ends_still_resets() {
+        let (agent, sent, _typing) = agent_with_scripted_provider(Vec::new());
+        let key = ("test-room".to_string(), None);
+
+        assert!(agent.enter_turn(&key, incoming("a"), None).await.is_some());
+        agent.reset_by_room(&key).await;
+        agent.leave_and_redispatch(&key).await;
+
+        assert_eq!(bodies(&sent), vec!["🔄 Session reset.".to_string()]);
     }
 
     fn reply(text: &str) -> crate::provider::ChatResponse {
