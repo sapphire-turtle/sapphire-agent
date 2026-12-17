@@ -163,8 +163,9 @@ impl TimerPresetTool {
                         },
                         "cycles": {
                             "type": "integer",
-                            "description": "Override the preset's own cycle count. Optional.",
-                            "minimum": 1
+                            "description": "Override the preset's own cycle count. Optional; at most 24.",
+                            "minimum": 1,
+                            "maximum": 24
                         }
                     },
                     "required": ["name"]
@@ -187,7 +188,9 @@ impl Tool for TimerPresetTool {
             .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
         let preset = find_preset(&self.dir, name)?;
         let origin = origin_for("timer_preset")?;
-        let total_cycles = cycles_override.unwrap_or(preset.cycles).max(1);
+        let total_cycles = cycles_override
+            .unwrap_or(preset.cycles)
+            .clamp(1, crate::timer_config::MAX_CYCLES);
         let total_min: f64 =
             preset.steps.iter().map(|s| s.minutes).sum::<f64>() * f64::from(total_cycles);
         let (preset_name, steps) = (preset.name.clone(), preset.steps.len());

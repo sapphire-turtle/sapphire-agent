@@ -22,6 +22,15 @@ use serde::Deserialize;
 use std::path::Path;
 use tracing::warn;
 
+/// The shortest step a preset may have, in minutes. Any room can write a
+/// preset and each step's end is one model turn, so steps of seconds
+/// would make one start into a flood of turns.
+pub const MIN_STEP_MINUTES: f64 = 1.0;
+
+/// The most cycles one run may have, from the file or from the
+/// `timer_preset` override.
+pub const MAX_CYCLES: u32 = 24;
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TimerStep {
@@ -65,16 +74,16 @@ pub fn parse_definition(name: &str, raw: &str) -> Result<TimerPreset, String> {
         .ok_or_else(|| "no YAML frontmatter: the file must start with a `---` line".to_string())?;
     let meta: TimerPresetMeta =
         serde_norway::from_str(fm).map_err(|e| format!("invalid frontmatter: {e}"))?;
-    if meta.cycles == 0 {
-        return Err("`cycles` must be at least 1".to_string());
+    if meta.cycles == 0 || meta.cycles > MAX_CYCLES {
+        return Err(format!("`cycles` must be between 1 and {MAX_CYCLES}"));
     }
     if meta.steps.is_empty() {
         return Err("`steps` is empty: a preset needs at least one step".to_string());
     }
     for step in &meta.steps {
-        if !step.minutes.is_finite() || step.minutes <= 0.0 {
+        if !step.minutes.is_finite() || step.minutes < MIN_STEP_MINUTES {
             return Err(format!(
-                "step '{}' has invalid minutes {}: must be a positive number",
+                "step '{}' has invalid minutes {}: must be a number of at least {MIN_STEP_MINUTES}",
                 step.label, step.minutes
             ));
         }
@@ -196,10 +205,27 @@ mod tests {
                 "unknown key",
                 "---\ncycle: 2\nsteps:\n  - { label: A, minutes: 1 }\n---\n",
             ),
+            (
+                "step under a minute",
+                "---\nsteps:\n  - { label: A, minutes: 0.5 }\n---\n",
+            ),
+            (
+                "too many cycles",
+                "---\ncycles: 25\nsteps:\n  - { label: A, minutes: 1 }\n---\n",
+            ),
         ];
         for (what, raw) in bad {
             assert!(parse_definition("x", raw).is_err(), "{what} was accepted");
         }
+    }
+
+    /// The bounds are inclusive: a one-minute step and 24 cycles are fine.
+    #[test]
+    fn the_bounds_themselves_are_accepted() {
+        let raw = format!(
+            "---\ncycles: {MAX_CYCLES}\nsteps:\n  - {{ label: A, minutes: {MIN_STEP_MINUTES} }}\n---\n"
+        );
+        assert!(parse_definition("x", &raw).is_ok());
     }
 
     #[test]

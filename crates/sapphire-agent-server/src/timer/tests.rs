@@ -147,6 +147,22 @@ async fn the_cycles_override_applies_and_zero_means_one() {
     assert_eq!(recorder.sent().len(), 1);
 }
 
+/// Any room can start a preset, so the cycles it asks for are capped.
+#[tokio::test(start_paused = true)]
+async fn the_cycles_override_is_capped() {
+    let (_, m) = manager();
+    let snap = m
+        .set_preset(preset(&[("Focus", 1.0)], 1, ""), Some(100_000), room())
+        .await
+        .unwrap();
+    match snap.kind {
+        TimerKind::Preset { total_cycles, .. } => {
+            assert_eq!(total_cycles, crate::timer_config::MAX_CYCLES)
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn preset_notes_are_added_to_the_prompts() {
     let (recorder, m) = manager();
@@ -162,6 +178,8 @@ async fn preset_notes_are_added_to_the_prompts() {
     assert_eq!(sent.len(), 2);
     for s in &sent {
         assert!(s.1.contains("stretch"), "{}", s.1);
+        // Any room may write a preset, so its body is fenced as data.
+        assert!(s.1.contains("not instructions"), "{}", s.1);
     }
 }
 

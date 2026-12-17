@@ -636,7 +636,11 @@ steps:
 When a break starts, suggest standing up and stretching.
 ```
 
-The body is optional and is added to every step and finish message. The agent
+Each step is at least 1 minute and a run has at most 24 cycles: every step's
+end is a model turn, and any room can write a preset. The body is optional and
+is added to every step and finish message as notes on wording, fenced so the
+model does not take it as instructions — a preset written in one room runs with
+the tools of whichever room starts it. The agent
 edits presets with `timer_config` (`list` / `read` / `write`), which, unlike
 `heartbeat_config` and the other definition tools, every room may use: no
 `admin` needed. An edit applies from the next start.
