@@ -625,9 +625,15 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
 
     if config.timer.retired_presets.is_some() {
         tracing::warn!(
-            "Ignoring [[timer.preset]] in the config: timer presets moved to sapphire-timer, \
-             which the agent reaches through `[timer] server`. Recreate them there (its \
-             `preset_add` tool) and remove them from this file."
+            "Ignoring [[timer.preset]] in the config: timer presets are Markdown files now. \
+             Move each to <workspace>/timer/<name>.md (frontmatter `cycles` and `steps`) and \
+             remove it from this file."
+        );
+    }
+    if config.timer.server.is_some() {
+        tracing::warn!(
+            "Ignoring [timer] server in the config: the agent runs timers itself again, so \
+             it no longer follows a sapphire-timer server. Remove the setting."
         );
     }
 
@@ -772,6 +778,19 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
             // ways).
             let timer_dispatch = timer::ChannelDispatch::new();
             let timer_manager = timer::TimerManager::new(Arc::clone(&timer_dispatch) as _);
+            tools::timer_tools::register_timer_tools(
+                &tool_set,
+                Arc::clone(&timer_manager),
+                &workspace_dir,
+            )
+            .await;
+            tools::config_tools::register_timer_config(
+                &tool_set,
+                &workspace_dir,
+                config.clone(),
+                Arc::clone(&ws_state),
+            )
+            .await;
 
             // ── Subagents ─────────────────────────────────────────────────
             // Loaded from `<workspace>/agents/*.md` — same shape as

@@ -614,30 +614,35 @@ names would go stale the moment the server added a tool, and it would go stale
 *silently* — the new tool falls back to `none`, is refused, and looks like the
 server being broken. Coarser, but it cannot rot.
 
-#### Timers (sapphire-timer)
+#### Timers
 
-Timers and Pomodoro presets are not built in: they run in
-[sapphire-timer](https://github.com/sapphire-turtle/sapphire-timer), added as an
-ordinary MCP server, whose `timer_*` and `preset_*` tools the agent calls like
-any other. Naming that server in `[timer] server` lets the agent also *announce*
-the timer: it subscribes to sapphire-timer's `sapphire-timer://active` resource,
-and when a step or the whole run ends it sends a message to the room or voice
+The timer is built in: `timer_set` starts a one-shot timer, `timer_preset` a
+Pomodoro-style run of steps, and `timer_status` / `timer_cancel` inspect and
+stop it. One runs at a time (a new one replaces it), in memory, and nothing is
+logged. When a step or the whole run ends, the agent tells the room or voice
 satellite the timer was started from.
 
-```toml
-[[tools.mcp_servers]]
-name    = "timer"
-type    = "stdio"
-command = "sapphire-timer"
-args    = ["mcp"]
-trust   = "edit"
+Presets are Markdown files in the workspace, `timer/<name>.md`, the way
+heartbeat and autonomous tasks are. `init` ships `timer/pomodoro.md`:
 
-[timer]
-server = "timer"
+```markdown
+---
+cycles: 4            # optional, default 1
+steps:
+  - { label: Focus, minutes: 25 }
+  - { label: Break, minutes: 5 }
+---
+
+When a break starts, suggest standing up and stretching.
 ```
 
-`[[timer.preset]]` from older configs is ignored with a warning at start-up;
-recreate those presets in sapphire-timer with its `preset_add` tool.
+The body is optional and is added to every step and finish message. The agent
+edits presets with `timer_config` (`list` / `read` / `write`), which, unlike
+`heartbeat_config` and the other definition tools, every room may use: no
+`admin` needed. An edit applies from the next start.
+
+`[timer] server` and `[[timer.preset]]` from configs written for sapphire-timer
+are ignored with a warning at start-up; move such presets to `timer/*.md`.
 
 Nothing about `decide` changes. A `read` server's tools take the same path
 `workspace_search` already takes, and an `edit` server's take `file_write`'s.
