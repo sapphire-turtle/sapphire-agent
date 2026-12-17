@@ -121,7 +121,9 @@ host-local, so rather than writing that file `init` prints it for you to place
 at `~/.config/sapphire-agent/config.toml` (on Linux). Everything else —
 providers, profiles, channels, MCP servers — can go in either file; the
 workspace's `.sapphire-agent/config.toml` refuses only credentials,
-`workspace_dir`, `[tools.fs] / [tools.shell]` and `[serve]`. See `config.example.toml`.
+`workspace_dir`, the host-only switches — `[tools.fs]`, `[tools.shell]`,
+`[tools.mcp]`, `[tools.admin]`, `[tools.skills]`, `[tools.page_fetch].
+allow_private` — and `[serve]` / `[remote_agent]`. See `config.example.toml`.
 
 Then:
 

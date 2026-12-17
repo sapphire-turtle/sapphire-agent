@@ -509,6 +509,30 @@ system_prompt = "You are a helpful personal assistant."
 #     is the recommended way to do it once it is on.
 #   - `tavily_api_key` — enables the `web_search` tool. Omit to leave
 #     the tool unregistered.
+#   - `[tools.page_fetch]` — knobs for the `page_fetch` tool, the
+#     read-permission alternative to `curl` through the shell. The tool
+#     is ungrouped and its kind is `Fetch`, so the permission gate
+#     already treats it as safe and these are not access controls —
+#     they bound the fetch itself.
+#       - `max_bytes` (default 524288) — body bytes read from the
+#         response before the tool stops. The tool result is capped
+#         again at the shared output cap; this bounds what the network
+#         read costs.
+#       - `timeout_secs` (default 30) — the whole fetch, redirects
+#         included.
+#       - `user_agent` (default "sapphire-agent/page_fetch").
+#       - `allow_private` (default false) — re-admit the private
+#         ranges the tool refuses: LAN, CGNAT and ULA addresses, for
+#         self-hosted dashboards and local docs. Loopback and
+#         link-local stay refused either way — nothing legitimate on
+#         the web serves from the agent's own machine. **Host-only**:
+#         a synced workspace file may not set it, because it decides
+#         what "the agent's own network" means from this machine's
+#         point of view.
+#
+#     Registration follows the `fs` group's host switch, and
+#     `outbound_tools = false` on a session profile hides it like
+#     `web_search`.
 #   - `[tools.tool_rounds]` — how many tool rounds one turn may spend,
 #     split by whether the route can cancel a turn in flight. `interactive`
 #     covers ACP, which has `session/cancel` (the editor's Escape), and
@@ -607,6 +631,12 @@ system_prompt = "You are a helpful personal assistant."
 #
 # [tools.shell]
 # enabled = false
+#
+# [tools.page_fetch]
+# max_bytes     = 524288                  # body bytes read per fetch
+# timeout_secs  = 30                      # whole fetch, redirects incl.
+# user_agent    = "sapphire-agent/page_fetch"
+# allow_private = false                   # host-only; LAN/CGNAT/ULA
 #
 # [tools.tool_rounds]
 # interactive = 0                           # ACP; 0 = unbounded

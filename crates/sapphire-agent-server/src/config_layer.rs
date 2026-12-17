@@ -48,6 +48,12 @@ pub const CREDENTIAL_SUFFIXES: &[&str] = &["_api_key", "_token", "_secret", "_pa
 /// - `remote_agent` names where the agent sends text and which environment
 ///   variable holds the token it sends: a synced file must not redirect that
 ///   on every host at once.
+/// - `tools.page_fetch.allow_private` re-admits the private ranges the
+///   fetch tool refuses: it decides what "the agent's own network" means
+///   from this machine's point of view, which is not the same fact on
+///   every host sharing the workspace. The rest of `[tools.page_fetch]`
+///   stays synced — they bound the fetch's own cost, not what it may
+///   reach.
 /// - `serve` is the HTTP bind address, which belongs to one machine and one
 ///   OS user: two agents syncing the same workspace on one host would
 ///   otherwise both try to listen on the port it names.
@@ -58,6 +64,7 @@ pub const HOST_ONLY_PATHS: &[&[&str]] = &[
     &["tools", "mcp"],
     &["tools", "admin"],
     &["tools", "skills"],
+    &["tools", "page_fetch", "allow_private"],
     &["serve"],
     &["remote_agent"],
 ];
