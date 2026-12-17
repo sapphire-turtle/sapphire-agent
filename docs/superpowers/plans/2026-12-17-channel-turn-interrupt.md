@@ -136,3 +136,32 @@ Expected: PASS, no warnings.
 git add crates/sapphire-agent-server/src/agent.rs crates/sapphire-agent-server/config.example.toml
 git commit -m "feat(channel): !stop cancels the turn running in the room"
 ```
+
+### Task 3: Review fixes — races at the turn's edges (post-review)
+
+**Files:**
+- Modify: `crates/sapphire-agent-server/src/agent.rs`
+- Modify: `docs/superpowers/specs/2026-12-17-channel-turn-interrupt-design.md`
+- Modify: `README.md`
+
+**Findings addressed (from the PR #462 review):**
+
+1. *Critical — steered messages lost when `!stop`/`!reset` races `steer()`.*
+   A message drained into a turn that is already cancelled (or reset-marked)
+   lands in a history that is about to be dropped or left unanswered. Fix:
+   `drain_inbox` returns nothing while `turn.cancel.is_cancelled() ||
+   turn.reset_by_room`, so the messages stay queued and `leave_and_redispatch`
+   starts the next turn with them — after `!reset`, in the fresh session.
+2. *A panicking tool left an unpaired `tool_use`.* Both join arms now push a
+   `tool_result` (`The tool panicked: {e}`), keeping the pairing invariant.
+3. *`!stop` could not interrupt compaction.* The loop head checks
+   `cancel.is_cancelled()` before steering or compressing, and
+   `maybe_compress` runs under `select!` with the token.
+4. *Docs.* The spec now describes `ActiveTurn` (not `turn_locks`), the reset
+   word, the no-drain rule and the panic result; the README's Channels bullet
+   documents steer / `!stop` / `!reset`.
+
+**Tests:** `a_cancelled_turn_drains_nothing`,
+`a_message_queued_before_the_stop_starts_the_next_turn`,
+`a_message_queued_before_the_reset_runs_in_the_new_session`,
+`a_panicked_tool_leaves_a_paired_history`.

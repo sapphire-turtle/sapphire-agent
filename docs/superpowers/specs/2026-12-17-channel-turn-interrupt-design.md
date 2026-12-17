@@ -43,24 +43,37 @@ Picked 1 by the user.
 
 ## Design
 
-- Per `ConversationKey`, an *active turn* record: an inbox
-  (`Vec<IncomingMessage>`) and a `CancellationToken`, held in a map on `Agent`
-  beside `turn_locks`.
+- Per `ConversationKey`, an *active turn* record (`ActiveTurn`): an inbox
+  (`Vec<Queued>`), a `CancellationToken`, and a `reset_by_room` flag, held in a
+  map on `Agent` (`active_turns`). The record replaces the old per-room
+  `turn_locks` mutex: it is what makes the room's state visible to a stop or
+  reset arriving mid-turn.
 - `handle_message_with_origin` on entry: if the content is a stop word, cancel
-  the key's active turn (or say none is running) and return. Otherwise, if a
-  turn is active for the key, push into its inbox and return. Otherwise
-  register itself as active and run as today.
+  the key's active turn (or say none is running) and return. If it is a reset
+  word (`!reset` / `/reset`), mark the key's record `reset_by_room` and cancel
+  it — or, with no turn running, take a record of its own and leave at once,
+  so the reset still runs. Otherwise, if a turn is active for the key, push
+  into its inbox and return. Otherwise register itself as active and run as
+  today.
 - Before each provider call after the first, drain the inbox: append each
   message (`build_user_message`, persisted) to history. When the model answers
   with no tool calls, drain once more under the same lock that clears the
   active record; if anything was there, append it and loop instead of ending.
   Draining and deregistering under one lock closes the race with a message
   arriving at the end.
-- Cancellation: the provider call and the join of tool handles run under
-  `select!` with the token. On cancel, abort the tool handles (shell children
-  die through `kill_on_drop`), push a `tool_result` saying the user stopped
-  the turn for each outstanding call, persist, stop typing, send
-  `⏹ Stopped.`.
+- Cancellation: the provider call, the compaction pass and the join of tool
+  handles run under `select!` with the token, and the loop head checks the
+  token before steering or compressing. On cancel, abort the tool handles
+  (shell children die through `kill_on_drop`), push a `tool_result` saying the
+  user stopped the turn for each outstanding call, persist, stop typing, send
+  `⏹ Stopped.`. A cancelled or reset-marked turn drains no inbox: what is
+  queued stays for the next turn, so nothing sent to the room goes
+  unanswered.
+- A panicking tool task still pushes a `tool_result` (saying the tool
+  panicked), so no `tool_use` is ever left unpaired.
+- The reset itself runs in `leave_and_redispatch`, while the record still
+  holds the room, so no turn starts halfway through it; messages queued
+  before the reset then run in the fresh session.
 - On any exit other than the final drain (error, round limit, cancel), leftover
   inbox messages are re-dispatched as a fresh turn after the record is cleared.
 - Heartbeat/timer turns share the key and so are steerable and stoppable too.

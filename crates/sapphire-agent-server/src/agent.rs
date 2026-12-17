@@ -779,6 +779,14 @@ impl Agent {
         let Some(turn) = turns.get_mut(key) else {
             return Vec::new();
         };
+        // A cancelled or reset-marked turn reads nothing more: what it
+        // drains would land in a history that is about to be dropped (by
+        // `!reset`) or left unanswered (by `!stop`). Left queued, the same
+        // messages start the next turn instead — after `!reset`, in the
+        // fresh session.
+        if turn.cancel.is_cancelled() || turn.reset_by_room {
+            return Vec::new();
+        }
         let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut turn.inbox)
             .into_iter()
             .partition(|q| q.resolved == turn.resolved);
@@ -1011,6 +1019,13 @@ impl Agent {
             .tool_rounds
             .limit(crate::serve::RoundBudget::Unattended);
         loop {
+            // A turn `!stop` cancelled ends here, before it steers or
+            // compresses: what is queued starts the next turn, and a
+            // cancelled turn spends no more provider calls.
+            if cancel.is_cancelled() {
+                stopped = true;
+                break;
+            }
             // Before the steer below: a message drained into a turn that
             // then stops for its budget would sit in history unanswered,
             // where left queued it starts the next turn.
@@ -1038,14 +1053,22 @@ impl Agent {
             } else {
                 self.provider_for(&incoming.room_id)
             };
-            let messages = match maybe_compress(
-                &*provider,
-                system_with_context.as_deref(),
-                &messages,
-                tool_specs.as_deref(),
-                compression_config,
-            )
-            .await
+            // Compaction is a provider call of its own, so a `!stop`
+            // during it ends the turn instead of waiting the summary out.
+            let compressed = tokio::select! {
+                r = maybe_compress(
+                    &*provider,
+                    system_with_context.as_deref(),
+                    &messages,
+                    tool_specs.as_deref(),
+                    compression_config,
+                ) => r,
+                () = cancel.cancelled() => {
+                    stopped = true;
+                    break;
+                }
+            };
+            let messages = match compressed
             {
                 Ok(Some(result)) => {
                     // Replace in-memory history with compressed version
@@ -1286,7 +1309,20 @@ impl Agent {
                         tokio::select! {
                             r = &mut handle => match r {
                                 Ok(r) => results.push(r),
-                                Err(e) => warn!("Tool task panicked: {e}"),
+                                Err(e) => {
+                                    // Every tool_use owes the model a
+                                    // tool_result; a panic leaves the
+                                    // call open otherwise, and the next
+                                    // provider call in this session
+                                    // rejects the unpaired id.
+                                    warn!("Tool task panicked: {e}");
+                                    results.push((
+                                        id,
+                                        crate::tools::ToolOutput::from(format!(
+                                            "The tool panicked: {e}"
+                                        )),
+                                    ));
+                                }
                             },
                             () = cancel.cancelled() => {
                                 // Aborting drops the tool's future; a
@@ -1300,7 +1336,15 @@ impl Agent {
                                     if handle.is_finished() {
                                         match handle.await {
                                             Ok(r) => results.push(r),
-                                            Err(e) => warn!("Tool task panicked: {e}"),
+                                            Err(e) => {
+                                                warn!("Tool task panicked: {e}");
+                                                results.push((
+                                                    id,
+                                                    crate::tools::ToolOutput::from(format!(
+                                                        "The tool panicked: {e}"
+                                                    )),
+                                                ));
+                                            }
                                         }
                                         continue;
                                     }
@@ -3528,6 +3572,36 @@ profile = "chat"
         );
     }
 
+    /// A cancelled or reset-marked turn drains nothing: what it would
+    /// have taken lands in a history about to be dropped, so it stays
+    /// queued for the next turn instead.
+    #[tokio::test]
+    async fn a_cancelled_turn_drains_nothing() {
+        let (agent, _sent, _typing) = agent_with_scripted_provider(Vec::new());
+        let key = ("test-room".to_string(), None);
+
+        assert!(agent.enter_turn(&key, incoming("a"), None).await.is_some());
+        assert!(agent.enter_turn(&key, incoming("b"), None).await.is_none());
+
+        // A stop cancels the turn: its inbox stays put.
+        assert!(agent.stop_turn(&key).await);
+        assert!(
+            agent.drain_inbox(&key).await.is_empty(),
+            "a cancelled turn reads nothing"
+        );
+        assert!(
+            agent.enter_turn(&key, incoming("c"), None).await.is_none(),
+            "the cancelled turn still holds the room"
+        );
+
+        // A reset-marked turn likewise, even before its cancel lands.
+        let key2 = ("other-room".to_string(), None);
+        assert!(agent.enter_turn(&key2, incoming("d"), None).await.is_some());
+        agent.reset_by_room(&key2).await;
+        assert!(agent.drain_inbox(&key2).await.is_empty());
+        agent.leave_and_redispatch(&key2).await;
+    }
+
     /// A message that arrives while a failing provider call is open is
     /// never drained by that turn, so its error exit hands it on to a new
     /// turn rather than dropping it.
@@ -3608,6 +3682,54 @@ profile = "chat"
             "The user stopped this turn before the tool finished."
         );
         assert!(!mentions(history, "!stop"), "the stop word is not history");
+    }
+
+    /// A message queued before `!stop` is not swallowed by the stopping
+    /// turn: it starts the next turn instead, so nothing sent to the room
+    /// goes unanswered.
+    #[tokio::test]
+    async fn a_message_queued_before_the_stop_starts_the_next_turn() {
+        let gate = GateTool::new();
+        let ((agent, sent, _typing), log) = build_test_agent_with_tools(
+            vec![
+                tool_call("call-1", "gate", serde_json::json!({})),
+                reply("follow-up answered"),
+            ],
+            false,
+            Some(gate.custom()),
+        );
+
+        let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("first")));
+        gate.wait_started().await;
+        let mut queued = incoming("queued note");
+        queued.id = "m2".to_string();
+        Arc::clone(&agent).handle_message(queued).await.unwrap();
+        let mut stop = incoming("!stop");
+        stop.id = "m3".to_string();
+        Arc::clone(&agent).handle_message(stop).await.unwrap();
+        gate.release();
+        tokio::time::timeout(std::time::Duration::from_secs(10), turn)
+            .await
+            .expect("the stopped turn ends")
+            .unwrap()
+            .unwrap();
+
+        wait_until(|| bodies(&sent).contains(&"follow-up answered".to_string())).await;
+        let sent = bodies(&sent);
+        assert!(
+            sent.contains(&"⏹ Stopped.".to_string()),
+            "the stop is acknowledged: {sent:?}"
+        );
+        assert!(
+            sent.contains(&"follow-up answered".to_string()),
+            "the queued message is answered by the next turn: {sent:?}"
+        );
+        let calls = log.messages();
+        assert_eq!(calls.len(), 2, "one stopped turn, one follow-up turn");
+        assert!(
+            mentions(&calls[1], "queued note"),
+            "the queued message reaches the new turn"
+        );
     }
 
     /// `!stop` while the model is answering drops the provider call.
@@ -3712,6 +3834,71 @@ profile = "chat"
         let _ = Arc::clone(&agent).handle_message(second).await;
 
         wait_until(|| bodies(&sent).contains(&"ok".to_string())).await;
+    }
+
+    /// A tool whose task panics still owes the model a `tool_result`:
+    /// the unpaired `tool_use` would make the next provider call in this
+    /// session reject the whole history.
+    #[tokio::test]
+    async fn a_panicked_tool_leaves_a_paired_history() {
+        struct PanicTool(crate::provider::ToolSpec);
+        #[async_trait::async_trait]
+        impl crate::tools::Tool for PanicTool {
+            fn spec(&self) -> &crate::provider::ToolSpec {
+                &self.0
+            }
+            async fn execute(&self, _: &serde_json::Value) -> anyhow::Result<String> {
+                panic!("tool blew up")
+            }
+        }
+        let config = crate::config::Config::parse_for_test(
+            r#"
+[anthropic]
+api_key = "test"
+"#,
+        );
+        let tools = Arc::new(crate::tools::ToolSet::new(
+            vec![Box::new(PanicTool(crate::provider::ToolSpec {
+                kind: crate::tools::ToolKind::Read,
+                group: None,
+                name: "panicker".into(),
+                description: "Panics.".into(),
+                input_schema: serde_json::json!({ "type": "object", "properties": {} }),
+            }))],
+            Vec::new(),
+            &crate::config::Config::for_test(),
+        ));
+        let ((agent, _sent, _typing), log) = build_test_agent_with_tools(
+            vec![
+                tool_call("call-1", "panicker", serde_json::json!({})),
+                reply("after the panic"),
+            ],
+            false,
+            Some((config, tools)),
+        );
+
+        Arc::clone(&agent)
+            .handle_message(incoming("go"))
+            .await
+            .unwrap();
+
+        let calls = log.messages();
+        assert_eq!(calls.len(), 2, "the turn continues after the panic");
+        let result = calls[1]
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .find_map(|p| match p {
+                crate::provider::ContentPart::ToolResult {
+                    tool_use_id,
+                    content,
+                } if tool_use_id == "call-1" => Some(content.clone()),
+                _ => None,
+            })
+            .expect("the panicked call has a result");
+        assert!(
+            result.contains("panicked"),
+            "the result says what happened: {result}"
+        );
     }
 
     /// A message queued while the last allowed round runs is not swallowed
@@ -3898,6 +4085,55 @@ profile = "chat"
         let calls = log.messages();
         assert_eq!(calls.len(), 2);
         assert!(!mentions(&calls[1], "loop forever"));
+    }
+
+    /// A message queued before `!reset` runs in the fresh session, not in
+    /// the one being torn down: the reset happens as the turn leaves, and
+    /// the queued message starts after it.
+    #[tokio::test]
+    async fn a_message_queued_before_the_reset_runs_in_the_new_session() {
+        let gate = GateTool::new();
+        let ((agent, sent, _typing), log) = build_test_agent_with_tools(
+            vec![
+                tool_call("call-1", "gate", serde_json::json!({})),
+                reply("fresh answer"),
+            ],
+            false,
+            Some(gate.custom()),
+        );
+
+        let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("old topic")));
+        gate.wait_started().await;
+        let mut queued = incoming("queued note");
+        queued.id = "m2".to_string();
+        Arc::clone(&agent).handle_message(queued).await.unwrap();
+        let mut reset = incoming("!reset");
+        reset.id = "m3".to_string();
+        Arc::clone(&agent).handle_message(reset).await.unwrap();
+        gate.release();
+        tokio::time::timeout(std::time::Duration::from_secs(10), turn)
+            .await
+            .expect("the reset turn ends")
+            .unwrap()
+            .unwrap();
+
+        wait_until(|| bodies(&sent).contains(&"fresh answer".to_string())).await;
+        let sent = bodies(&sent);
+        assert!(
+            sent.contains(&"🔄 Session reset.".to_string()),
+            "the reset is acknowledged: {sent:?}"
+        );
+        let calls = log.messages();
+        assert_eq!(calls.len(), 2, "one reset turn, one fresh turn");
+        let fresh = &calls[1];
+        assert!(
+            mentions(fresh, "queued note"),
+            "the queued message runs in the new session"
+        );
+        assert!(
+            !mentions(fresh, "old topic"),
+            "the new session carries none of the old history"
+        );
     }
 
     /// A `!reset` that lands after the turn checked for one — while it is
