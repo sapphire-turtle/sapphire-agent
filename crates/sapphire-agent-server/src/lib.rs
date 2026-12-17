@@ -49,6 +49,7 @@ mod subagent_cache;
 #[cfg(test)]
 mod test_support;
 mod timer;
+mod timer_config;
 mod tool_payload_cache;
 mod tools;
 mod voice;
