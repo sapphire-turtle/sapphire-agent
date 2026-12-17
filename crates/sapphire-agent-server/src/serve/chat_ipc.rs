@@ -52,6 +52,8 @@ pub struct ChatTunnel {
     avatar: Arc<OnceLock<Arc<AvatarStore>>>,
     /// Installs the default avatar; filled once the agent is built.
     default_avatar: Arc<OnceLock<Arc<DefaultInstaller>>>,
+    /// Why there is no agent, on a server that came up without one.
+    agentless: crate::serve::agentless::Agentless,
 }
 
 #[derive(Deserialize)]
@@ -146,7 +148,7 @@ fn failed(message: impl Into<String>) -> RpcError {
 
 /// Where uploads wait until they are verified: outside the workspace, so a
 /// half-written file never syncs.
-fn avatar_staging_dir() -> PathBuf {
+pub(in crate::serve) fn avatar_staging_dir() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("sapphire-agent")
@@ -154,6 +156,14 @@ fn avatar_staging_dir() -> PathBuf {
 }
 
 impl ChatTunnel {
+    /// A tunnel for a server that came up without an agent, and why.
+    pub fn agentless(agentless: crate::serve::agentless::Agentless) -> Self {
+        Self {
+            agentless,
+            ..Self::default()
+        }
+    }
+
     /// Start answering, with the agent now built.
     pub fn attach(&self, state: Arc<ServeState>) {
         let store = AvatarStore::new(state.workspace.dir().join("avatar"), avatar_staging_dir());
@@ -186,6 +196,7 @@ impl ChatTunnel {
             router,
             Arc::clone(&self.avatar),
             Arc::clone(&self.default_avatar),
+            self.agentless.clone(),
         );
         router
             .method(OPEN, move |ctx| {
@@ -206,13 +217,17 @@ impl ChatTunnel {
             })
     }
 
+    /// The application's rows for `status`: the agent's absence, when there
+    /// is one to record.
+    pub fn status_rows(&self) -> Vec<sapphire_framework_server_api::StatusRow> {
+        self.agentless.status_rows()
+    }
+
     fn agent(&self) -> std::result::Result<Arc<ServeState>, RpcError> {
-        self.state.get().cloned().ok_or_else(|| {
-            failed(
-                "the agent is still starting; try again once `sapphire-agent status` shows it \
-                 serving",
-            )
-        })
+        self.state
+            .get()
+            .cloned()
+            .ok_or_else(|| self.agentless.unavailable())
     }
 
     async fn open(&self, ctx: RequestCtx) -> std::result::Result<Value, RpcError> {
@@ -789,5 +804,18 @@ pub(super) mod tests {
         let chat = connected(&ChatTunnel::default()).await;
         let err = chat.open(None).await.unwrap_err();
         assert!(format!("{err:#}").contains("still starting"), "{err:#}");
+    }
+
+    /// The reason an agentless server recorded reaches the chat client.
+    #[tokio::test]
+    async fn an_agentless_server_names_the_config_that_failed() {
+        let tunnel = ChatTunnel::agentless(crate::serve::agentless::Agentless::without_agent(
+            "the server could not use its config (/nope/config.toml: No such file or directory)",
+        ));
+        let chat = connected(&tunnel).await;
+        let err = chat.open(None).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("/nope/config.toml"), "got {err}");
+        assert!(!err.contains("still starting"), "got {err}");
     }
 }
