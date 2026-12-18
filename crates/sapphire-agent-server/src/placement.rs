@@ -61,6 +61,10 @@ pub enum Role {
         me: Option<Device>,
         /// Whether this host is the workspace's primary device.
         primary: bool,
+        /// The workspace's primary device, when the ledger named one.
+        /// `None` means no primary has been elected yet, or the ledger
+        /// could not be read — not "unknown".
+        primary_device: Option<Device>,
         /// The workspace's live devices, this host included.
         peers: Vec<Device>,
     },
@@ -95,31 +99,52 @@ impl Placement {
         let Some(s) = &self.synced else {
             return Role::Alone;
         };
-        // `status` also refreshes the roles `is_primary` reads.
         let status = s.runtime.status(&s.root).await;
         let (true, Some(workspace_id)) = (status.enabled, status.workspace_id) else {
             return Role::Alone;
         };
-        let primary = s.runtime.is_primary(workspace_id);
-        // The workspace's ledger, as this server's node knows it.
-        let peers: Vec<Device> = s
-            .runtime
-            .peers(workspace_id)
-            .map(|p| {
+        // The workspace's ledger, as this server's node knows it. One
+        // call answers both who this host is and who the primary is; a
+        // failed read falls back to the runtime's in-memory elected
+        // roles, so a corrupt ledger demotes nobody silently (#437 I2).
+        let ledger = s.runtime.peers(workspace_id);
+        let (peers, primary_id) = match &ledger {
+            Ok(p) => (
                 p.peers
                     .iter()
                     .map(|d| Device {
                         id: d.device_id,
                         name: d.name.clone(),
                     })
-                    .collect()
-            })
-            .unwrap_or_default();
+                    .collect::<Vec<_>>(),
+                p.roles_for(workspace_id).and_then(|r| r.primary),
+            ),
+            Err(e) => {
+                warn!("placement: cannot read the device ledger: {e:#}");
+                // No retry: an empty peer list cannot name a primary
+                // anyway, and the in-memory fallback below is the
+                // recovery the comment promises.
+                (Vec::new(), None)
+            }
+        };
         let me = s
             .runtime
             .this_device(workspace_id)
             .and_then(|id| peers.iter().find(|d| d.id == id).cloned());
-        Role::Member { me, primary, peers }
+        let primary = match primary_id {
+            Some(id) => me.as_ref().is_some_and(|m| m.id == id),
+            // The ledger read failed: fall back to the runtime's
+            // in-memory election, which is what runs_background used.
+            None if ledger.is_err() => s.runtime.is_primary(workspace_id),
+            None => false,
+        };
+        let primary_device = primary_id.and_then(|id| peers.iter().find(|d| d.id == id).cloned());
+        Role::Member {
+            me,
+            primary,
+            primary_device,
+            peers,
+        }
     }
 
     /// Whether this host runs the work that must happen once and has no
@@ -188,7 +213,10 @@ pub enum Runner {
 /// another host is not visible from here, and falling back across hosts
 /// could deliver twice.
 pub fn heartbeat_runner(target: &HeartbeatTarget, view: &HostView<'_>) -> Runner {
-    let Role::Member { me, primary, peers } = view.role else {
+    let Role::Member {
+        me, primary, peers, ..
+    } = view.role
+    else {
         return Runner::Here;
     };
     let primary = *primary;
@@ -500,6 +528,7 @@ mod tests {
                 let role = Role::Member {
                     me: Some(me.clone()),
                     primary,
+                    primary_device: None,
                     peers: peers.clone(),
                 };
                 let local: HashMap<String, String> =
@@ -618,6 +647,7 @@ mod tests {
         let role = Role::Member {
             me: Some(w.laptop.clone()),
             primary: false,
+            primary_device: None,
             peers,
         };
         let local = HashMap::new();
