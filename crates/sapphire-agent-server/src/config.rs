@@ -164,8 +164,7 @@ pub struct Config {
     /// satellite regardless of which session profile they connect to.
     #[serde(default)]
     pub voice: VoiceConfig,
-    /// Which MCP server is the timer (sapphire-timer), for announcing its
-    /// events. Presets live in sapphire-timer.
+    /// Retired: accepted so an old config loads (see [`TimerConfig`]).
     #[serde(default)]
     pub timer: TimerConfig,
     /// Ambient (always-on) audio capture ingest configuration.
@@ -1639,20 +1638,15 @@ fn default_preserve_recent() -> usize {
 // Digest config
 // ---------------------------------------------------------------------------
 
-/// Timer notifications. The timer itself runs in sapphire-timer, reached as
-/// one of `[[tools.mcp_servers]]`; this names which one, so the agent can
-/// announce its step and finish events on the channel each timer was set
-/// from.
+/// `[timer]`, retired. The agent runs its timer itself and reads presets
+/// from `<workspace>/timer/*.md`; both keys are accepted only so an old
+/// config still loads, and start-up warns that each is ignored.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct TimerConfig {
-    /// Name of the `[[tools.mcp_servers]]` entry that is a sapphire-timer
-    /// server. Unset: no timer notifications (the server's tools, if
-    /// configured, still work).
-    #[serde(default)]
+    /// The sapphire-timer MCP server the agent used to follow.
+    #[serde(default, skip_serializing)]
     pub server: Option<String>,
-    /// `[[timer.preset]]` from before presets moved to sapphire-timer.
-    /// Accepted so an old config still loads, never used: start-up warns
-    /// that it is ignored.
+    /// `[[timer.preset]]`, from before presets were Markdown files.
     #[serde(default, rename = "preset", skip_serializing)]
     pub retired_presets: Option<toml::Value>,
 }
@@ -4738,8 +4732,8 @@ reasoning_effort = "low"
         assert_eq!(loaded.config.session_profiles["default"].profile, "local");
     }
 
-    /// An old config with `[[timer.preset]]` still loads. The presets moved
-    /// to sapphire-timer; they are kept aside (start-up warns about them
+    /// An old config with `[timer] server` and `[[timer.preset]]` still
+    /// loads. Neither is used any more; they are kept aside (start-up warns about them
     /// once, by name) rather than reported as unknown keys one by one.
     #[test]
     fn retired_timer_presets_load_and_are_set_aside() {

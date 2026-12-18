@@ -10,6 +10,63 @@ Changes up to `0.8.0`, when this crate was a binary of its own, are recorded in
 
 ## [Unreleased]
 
+## [0.16.0](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-server-v0.15.3...sapphire-agent-server-v0.16.0) - 2026-12-18
+
+### Added
+
+- [**breaking**] *(tools)* Grant skills per permission profile, not per memory namespace
+- *(tools)* Add a host-only [tools.skills] switch, on by default
+- *(tools)* Add page_fetch, a read-permission page fetch tool ([#266](https://github.com/sapphire-turtle/sapphire-agent/pull/266))
+- *(config)* Warn when a config sits where this host does not read it ([#456](https://github.com/sapphire-turtle/sapphire-agent/pull/456))
+- *(channel)* A message sent mid-turn reaches the turn in progress
+- *(channel)* !stop cancels the turn running in the room
+- *(channel)* !reset starts the room's conversation over
+- *(timer)* Load timer presets from <workspace>/timer/*.md
+- [**breaking**] *(timer)* Run timers in the agent again
+- *(timer)* Timer_set, timer_preset, timer_cancel and timer_status
+- *(timer)* Timer_config edits presets from any room
+- *(timer)* Wire the built-in timer, ship a pomodoro preset and document it
+
+### Changed
+
+- *(server)* The agentless reason travels with the tunnels, not a global
+- Cargo fmt on the compression match
+
+### Documentation
+
+- *(autonomous)* Clarify the pre-cycle placement gate comment
+
+### Fixed
+
+- *(tools)* Warn when a remote-agent session profile lists skills
+- *(tools)* Check and pin every redirect hop before sending
+- *(tools)* Page_fetch review round 2 — pinning test, gate seam, host-only opt-in
+- *(tools)* Page_fetch review round 3 — proxy pinning, test gaps, cap budget
+- *(tools)* Page_fetch review round 4 — gate review findings
+- *(tools)* Page_fetch review round 5 — gate seam coherence, config-driven opt-in
+- *(tools)* Page_fetch review round 6 — verdict seam, no socket in opt-in test
+- *(server)* Acknowledge rustls 0.23.48's ring-provider deprecation
+- *(server)* An agentless server says why it has no agent ([#401](https://github.com/sapphire-turtle/sapphire-agent/pull/401))
+- *(server)* Strip the path from the removed-settings wording too
+- *(server)* Strip the config path wherever a load layer names it
+- *(server)* The reason keeps the real cause, not the wrapper's wording
+- *(config)* The stray-config check is a pure helper, and says the right thing
+- *(autonomous)* Report when this device is not primary
+- *(autonomous)* Keep secondary placement diagnostics log-only
+- *(channel)* Keep steering and stop safe at a turn's edges
+- *(channel)* Keep steer/stop/reset safe at the turn's edges
+- *(timer)* Fence preset notes and bound what a preset can start
+
+### Testing
+
+- Test_support cache dirs are per user and per process ([#446](https://github.com/sapphire-turtle/sapphire-agent/pull/446))
+- *(config)* Pin how a nested [tools.<sub>] fragment is read ([#447](https://github.com/sapphire-turtle/sapphire-agent/pull/447))
+- Route the last four cache dirs through test_support (#446 review)
+- *(autonomous)* A primary startup logs nothing; doc the spawn snapshot
+- *(tools)* The timer tools are in the registry classification tests
+
+
+
 ## [0.15.3](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-server-v0.15.2...sapphire-agent-server-v0.15.3) - 2026-12-10
 
 ### Added
