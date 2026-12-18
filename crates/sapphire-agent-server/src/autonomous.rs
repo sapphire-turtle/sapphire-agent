@@ -87,9 +87,8 @@ pub fn marker(task: &str) -> String {
 ///
 /// `status` is `"idle"` or `"running"`, `reason` is the one-line human
 /// answer to "why", and `updated_at` is how a human tells a live loop from
-/// a stopped one. A skip record is written once and never refreshed, so a
-/// stale `updated_at` together with a placement reason means "skipping",
-/// not "dead" (#437). Nothing machine-reads this file.
+/// a stopped one. Nothing machine-reads this file. A non-primary device
+/// never writes it — its skips go to its own log (#437, #458).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutonomousState {
     pub status: String,
@@ -363,8 +362,8 @@ pub struct AutonomousLoop {
     /// the primary device only (`placement`).
     placement: Arc<crate::placement::Placement>,
     /// The skip reason of the last cycle that was skipped for placement,
-    /// so an unchanged skip is logged and written once, not every tick
-    /// (#437). `None` while the loop runs background work.
+    /// so an unchanged skip is logged once, not every tick (#437).
+    /// `None` while the loop runs background work.
     last_skip_reason: Option<String>,
     /// Called with `(task, session_id)` right after a fresh session is
     /// created, so a test can register a background task for a session
@@ -431,12 +430,7 @@ impl AutonomousLoop {
         rows
     }
 
-    /// `runs_background` is the caller's placement snapshot at spawn time;
-    /// it is unused now — the loop re-evaluates placement every tick and
-    /// logs its own skip reason, so a snapshot that drifts (an election
-    /// landing between the caller's check and here) self-corrects within
-    /// one tick. Kept for the call sites' sake.
-    pub fn spawn(self, _runs_background: bool) {
+    pub fn spawn(self) {
         tokio::spawn(self.run());
     }
 
