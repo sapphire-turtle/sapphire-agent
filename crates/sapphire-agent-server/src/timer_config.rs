@@ -95,9 +95,6 @@ pub fn parse_definition(name: &str, raw: &str) -> Result<TimerPreset, String> {
         .ok_or_else(|| "no YAML frontmatter: the file must start with a `---` line".to_string())?;
     let meta: TimerPresetMeta =
         serde_norway::from_str(fm).map_err(|e| format!("invalid frontmatter: {e}"))?;
-    if meta.cycles == 0 || meta.cycles > MAX_CYCLES {
-        return Err(format!("`cycles` must be between 1 and {MAX_CYCLES}"));
-    }
     for step in &meta.steps {
         if !step.minutes.is_finite() || step.minutes < MIN_STEP_MINUTES {
             return Err(format!(

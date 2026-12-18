@@ -147,12 +147,27 @@ async fn the_cycles_override_applies_and_zero_means_one() {
     assert_eq!(recorder.sent().len(), 1);
 }
 
-/// Any room can start a preset, so the cycles it asks for are capped.
+/// Any room can start a preset, so an oversized cycles override is
+/// refused at the sink rather than silently rewritten.
 #[tokio::test(start_paused = true)]
 async fn the_cycles_override_is_capped() {
     let (_, m) = manager();
-    let snap = m
+    let err = m
         .set_preset(preset(&[("Focus", 1.0)], 1, ""), Some(100_000), room())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("cycles"),
+        "the refusal names the problem: {err}"
+    );
+    // The cap itself is inclusive: MAX_CYCLES is accepted.
+    let snap = m
+        .set_preset(
+            preset(&[("Focus", 1.0)], 1, ""),
+            Some(crate::timer_config::MAX_CYCLES),
+            room(),
+        )
         .await
         .unwrap();
     match snap.kind {

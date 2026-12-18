@@ -296,19 +296,18 @@ impl TimerManager {
         cycles_override: Option<u32>,
         origin: TimerOrigin,
     ) -> Result<TimerSnapshot> {
-        let cycles = cycles_override
-            .unwrap_or(preset.cycles)
-            .clamp(1, crate::timer_config::MAX_CYCLES);
+        // A zero override means "one cycle", not "no cycles"; the cap
+        // itself is `check_preset`'s, below.
+        let cycles = match cycles_override {
+            Some(0) => 1,
+            Some(c) => c,
+            None => preset.cycles,
+        };
         // The bounds live here, at the sink, so no caller — a file read
         // by `find_preset` or a preset built in memory — can slip one
-        // past them.
-        if cycles > crate::timer_config::MAX_CYCLES {
-            anyhow::bail!(
-                "preset '{}': {cycles} cycles is more than the {MAX} allowed",
-                preset.name,
-                MAX = crate::timer_config::MAX_CYCLES
-            );
-        }
+        // past them. The clamp above only floors a zero override; the
+        // cycles cap itself is `check_preset`'s, so an oversized
+        // override is refused rather than silently rewritten.
         crate::timer_config::check_preset(&preset.name, cycles, &preset.steps, &preset.body)
             .map_err(anyhow::Error::msg)?;
         let Some(first) = preset.steps.first() else {
