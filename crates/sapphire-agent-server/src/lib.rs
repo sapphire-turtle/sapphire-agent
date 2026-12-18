@@ -49,6 +49,7 @@ mod subagent_cache;
 #[cfg(test)]
 mod test_support;
 mod timer;
+mod timer_config;
 mod tool_payload_cache;
 mod tools;
 mod voice;
@@ -624,9 +625,15 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
 
     if config.timer.retired_presets.is_some() {
         tracing::warn!(
-            "Ignoring [[timer.preset]] in the config: timer presets moved to sapphire-timer, \
-             which the agent reaches through `[timer] server`. Recreate them there (its \
-             `preset_add` tool) and remove them from this file."
+            "Ignoring [[timer.preset]] in the config: timer presets are Markdown files now. \
+             Move each to <workspace>/timer/<name>.md (frontmatter `cycles` and `steps`) and \
+             remove it from this file."
+        );
+    }
+    if config.timer.server.is_some() {
+        tracing::warn!(
+            "Ignoring [timer] server in the config: the agent runs timers itself again, so \
+             it no longer follows a sapphire-timer server. Remove the setting."
         );
     }
 
@@ -765,31 +772,25 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
             )
             .await;
 
-            // ── Timer notifications (sapphire-timer over MCP) ───────────────
-            // The timer runs in the MCP server `[timer] server` names; the
-            // LLM drives it through that server's `mcp__<server>__timer_*`
-            // tools. The bridge records where each run was started from and
-            // announces its step / finish events there. The agent and
-            // serve_state refs are installed into the dispatcher below, once
-            // those exist (Weak both ways).
+            // ── Timer (single-slot, in memory) ──────────────────────────────
+            // Its tools are registered below; the agent and serve_state refs
+            // are installed into the dispatcher once those exist (Weak both
+            // ways).
             let timer_dispatch = timer::ChannelDispatch::new();
-            if let Some(server) = &config.timer.server {
-                match tool_set.mcp_client(server) {
-                    Some(client) => {
-                        timer::TimerBridge::new(Arc::clone(&timer_dispatch) as _).spawn(client)
-                    }
-                    None if config.tools.mcp_servers.iter().any(|s| &s.name == server) => {
-                        tracing::warn!(
-                            "[timer] server '{server}' did not connect at start-up; timer \
-                             notifications are off until the agent restarts"
-                        )
-                    }
-                    None => tracing::warn!(
-                        "[timer] server '{server}' names no entry in [[tools.mcp_servers]]; \
-                         timer notifications are off"
-                    ),
-                }
-            }
+            let timer_manager = timer::TimerManager::new(Arc::clone(&timer_dispatch) as _);
+            tools::timer_tools::register_timer_tools(
+                &tool_set,
+                Arc::clone(&timer_manager),
+                &workspace_dir,
+            )
+            .await;
+            tools::config_tools::register_timer_config(
+                &tool_set,
+                &workspace_dir,
+                config.clone(),
+                Arc::clone(&ws_state),
+            )
+            .await;
 
             // ── Subagents ─────────────────────────────────────────────────
             // Loaded from `<workspace>/agents/*.md` — same shape as

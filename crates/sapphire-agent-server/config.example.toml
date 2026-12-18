@@ -538,8 +538,11 @@ system_prompt = "You are a helpful personal assistant."
 #     covers ACP, which has `session/cancel` (the editor's Escape), and
 #     defaults to `0` — unbounded — so a long piece of delegated work runs
 #     to its end instead of stopping every ten rounds. `unattended` covers
-#     Matrix, Discord, `/rpc`, `/a2a` and the heartbeat, none of which can
-#     be interrupted, and defaults to 25. `0` means unbounded on either
+#     Matrix, Discord, Telegram, `/rpc`, `/a2a` and the heartbeat, which
+#     usually run with nobody watching, and defaults to 25. (A chat room
+#     can still steer its turn — a message sent mid-turn is read at the
+#     next round — end it by sending `!stop`, or end it and start the
+#     conversation over with `!reset`.) `0` means unbounded on either
 #     side; subagents are always judged `unattended`, whatever their
 #     parent is. These bound spend, not context — `[compression]` is what
 #     keeps the history in the window.
@@ -878,33 +881,13 @@ system_prompt = "You are a helpful personal assistant."
 # conversations use — ambient-only devices included. The desktop app's
 # Settings › API keys does the same.
 
-# ── Timer (sapphire-timer over MCP) ─────────────────────────────────
-# Timers and Pomodoro presets live in sapphire-timer, which the agent
-# reaches as an ordinary MCP server: add it under [[tools.mcp_servers]]
-# and the LLM drives it through `mcp__<name>__timer_start`,
-# `timer_start_preset`, `timer_cancel`, `timer_status` and the
-# `preset_*` tools. Presets are sapphire-timer's (create them with its
-# `preset_add` tool); `[[timer.preset]]` here is no longer read.
-#
-# `server` names that entry so the agent can also *announce* the timer:
-# it watches sapphire-timer's `sapphire-timer://active` resource and,
-# when a step or the whole run ends, sends a message on the channel the
-# timer was started from — voice → voice, chat → chat, no fallback.
-# Without it the tools still work, but nothing is announced.
-#
-# sapphire-timer gives each MCP client one timer: over stdio the
-# `sapphire-timer mcp` process the agent launched, over HTTP the external
-# device the api_key belongs to. Starting a new one replaces the old.
-
-# [[tools.mcp_servers]]
-# name    = "timer"
-# type    = "stdio"
-# command = "sapphire-timer"
-# args    = ["mcp"]
-# trust   = "edit"                          # so chat and voice can start it
-#
-# [timer]
-# server = "timer"
+# ── Timer ───────────────────────────────────────────────────────────
+# Built in, with nothing to configure here: `timer_set`, `timer_preset`,
+# `timer_status` and `timer_cancel`, one timer at a time, announced on
+# the channel it was started from (voice → voice, chat → chat). Presets
+# are Markdown files, <workspace>/timer/<name>.md, edited by the agent
+# with `timer_config` from any room. `[timer] server` and
+# `[[timer.preset]]` are no longer read; start-up warns about them.
 
 # HTTP API (`/rpc`, `/a2a`, `/acp`, ambient ingest). Off unless this table
 # is present (or `serve --bind <addr>` is passed): the local clients —

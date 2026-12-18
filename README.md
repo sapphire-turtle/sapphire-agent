@@ -14,7 +14,7 @@ A personal AI assistant agent that works on file-based, local-first [`sapphire-f
 
 ## What it does
 
-- **Channels**: Matrix (E2EE via `matrix-sdk`) Discord (`serenity`), and Telegram (`telers`), running concurrently. An empty `rooms` list means listen everywhere the bot can see.
+- **Channels**: Matrix (E2EE via `matrix-sdk`) Discord (`serenity`), and Telegram (`telers`), running concurrently. An empty `rooms` list means listen everywhere the bot can see. A room can speak into a turn in flight — a message sent mid-turn is read by the turn at its next round — and steer it outright: `!stop` (or `/stop`) cancels the running turn, `!reset` (or `/reset`) stops it and starts the room's conversation over. Neither word enters the history; a message queued before a stop or reset is answered by the next turn rather than lost with the stopped one.
 - **Providers**: Anthropic Messages API with SSE streaming and a multi-round tool-use loop, plus OpenAI-compatible backends (local LLMs, OpenRouter, …) selectable per room/session via the `[providers]` / `[profiles]` / `[session_profile]` schema.
 - **Workspace**: backed by [`sapphire-framework`](https://github.com/sapphire-turtle/sapphire-framework) — file index, full-text + vector search (redb + tantivy, plus LanceDB vectors by default).
 - **Built-in tools**: `file_read`, `file_write`, `file_append`, `file_delete`, `dir_list`, `dir_walk`, `shell`, plus workspace memory tools and the `workspace_search` / `workspace_sync` index tools (the latter two in the `fs` group, since search reaches every file's path). The seven that touch a filesystem or a shell (`file_read`, `file_write`, `file_append`, `file_delete`, `dir_list`, `dir_walk`, `shell`) plus `shell_start` / `shell_output` / `shell_kill` for long-running commands are **session-routed: which machine they reach is decided by the session, not by the name**. Inside an ACP session they act on the machine the connected editor is running on, over `/acp`'s `fs/*` and `terminal/*` requests, and only for the capabilities that editor declared at `initialize` — with no fallback to the agent's own disk when one is missing. Everywhere else (Matrix, Discord, Telegram, `/rpc`, voice, `/a2a`, heartbeat, autonomous, subagents) they act on this agent's own machine, and are opt-in: `[tools.fs] / [tools.shell] enabled = false` by default, for every origin. Turning that on is a deliberate act; running the agent in a container is the recommended way to do it once it is. See [Shell and file tools: whose machine](#shell-and-file-tools-whose-machine) below.
@@ -614,30 +614,39 @@ names would go stale the moment the server added a tool, and it would go stale
 *silently* — the new tool falls back to `none`, is refused, and looks like the
 server being broken. Coarser, but it cannot rot.
 
-#### Timers (sapphire-timer)
+#### Timers
 
-Timers and Pomodoro presets are not built in: they run in
-[sapphire-timer](https://github.com/sapphire-turtle/sapphire-timer), added as an
-ordinary MCP server, whose `timer_*` and `preset_*` tools the agent calls like
-any other. Naming that server in `[timer] server` lets the agent also *announce*
-the timer: it subscribes to sapphire-timer's `sapphire-timer://active` resource,
-and when a step or the whole run ends it sends a message to the room or voice
+The timer is built in: `timer_set` starts a one-shot timer, `timer_preset` a
+Pomodoro-style run of steps, and `timer_status` / `timer_cancel` inspect and
+stop it. One runs at a time (a new one replaces it), in memory, and nothing is
+logged. When a step or the whole run ends, the agent tells the room or voice
 satellite the timer was started from.
 
-```toml
-[[tools.mcp_servers]]
-name    = "timer"
-type    = "stdio"
-command = "sapphire-timer"
-args    = ["mcp"]
-trust   = "edit"
+Presets are Markdown files in the workspace, `timer/<name>.md`, the way
+heartbeat and autonomous tasks are. `init` ships `timer/pomodoro.md`:
 
-[timer]
-server = "timer"
+```markdown
+---
+cycles: 4            # optional, default 1
+steps:
+  - { label: Focus, minutes: 25 }
+  - { label: Break, minutes: 5 }
+---
+
+When a break starts, suggest standing up and stretching.
 ```
 
-`[[timer.preset]]` from older configs is ignored with a warning at start-up;
-recreate those presets in sapphire-timer with its `preset_add` tool.
+Each step is at least 1 minute and a run has at most 24 cycles: every step's
+end is a model turn, and any room can write a preset. The body is optional and
+is added to every step and finish message as notes on wording, fenced so the
+model does not take it as instructions — a preset written in one room runs with
+the tools of whichever room starts it. The agent
+edits presets with `timer_config` (`list` / `read` / `write`), which, unlike
+`heartbeat_config` and the other definition tools, every room may use: no
+`admin` needed. An edit applies from the next start.
+
+`[timer] server` and `[[timer.preset]]` from configs written for sapphire-timer
+are ignored with a warning at start-up; move such presets to `timer/*.md`.
 
 Nothing about `decide` changes. A `read` server's tools take the same path
 `workspace_search` already takes, and an `edit` server's take `file_write`'s.

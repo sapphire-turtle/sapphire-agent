@@ -57,6 +57,10 @@ const TEMPLATES: &[(&str, &str)] = &[
         "autonomous/example-autonomous.md",
         include_str!("../templates/workspace/example-autonomous.md"),
     ),
+    (
+        "timer/pomodoro.md",
+        include_str!("../templates/workspace/timer-pomodoro.md"),
+    ),
 ];
 
 /// Directories created empty. The periodic-log writers fill them at their own
@@ -199,7 +203,21 @@ mod tests {
         "agents/example-reviewer.md",
         "heartbeat/example-morning.md",
         "autonomous/example-autonomous.md",
+        "timer/pomodoro.md",
     ];
+
+    /// The shipped preset is one the timer can start.
+    #[test]
+    fn the_pomodoro_preset_parses() {
+        let body = TEMPLATES
+            .iter()
+            .find(|(rel, _)| *rel == "timer/pomodoro.md")
+            .map(|(_, body)| *body)
+            .expect("timer/pomodoro.md is shipped");
+        let preset = crate::timer_config::parse_definition("pomodoro", body).unwrap();
+        assert_eq!(preset.cycles, 4);
+        assert_eq!(preset.steps.len(), 2);
+    }
 
     #[test]
     fn a_fresh_directory_gets_every_workspace_file() {
