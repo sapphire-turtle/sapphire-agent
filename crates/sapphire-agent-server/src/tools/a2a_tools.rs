@@ -83,15 +83,16 @@ fn remote_agent_listing(config: &Config, names: &[String]) -> String {
 
 /// Narrow `a2a_send` to the remote agents this turn's session profile may
 /// use (#414): the description lists only those, and so does the `agent`
-/// enum. A profile with no remote agents is not offered the tool at all
-/// (`profile_offers` already hides it), so the spec is left untouched
-/// rather than given an empty enum — belt-and-braces for a future caller
-/// that skips the filter.
+/// enum.
+///
+/// A profile with no remote agents gets an *empty* allowlist and an empty
+/// listing, not the registered spec. `profile_offers` already hides the
+/// tool for such a profile, so this is unreachable today — but leaving the
+/// registered spec in place would be fail-open: a future caller, or a
+/// refactor that reorders the calls, would silently offer every configured
+/// agent, which is exactly the bug #414 fixes. Fail closed instead.
 pub(crate) fn specialize_specs(specs: &mut [ToolSpec], config: &Config, session_profile: &str) {
     let names = profile_agents(config, session_profile);
-    if names.is_empty() {
-        return;
-    }
     let listing = remote_agent_listing(config, &names);
     for spec in specs.iter_mut() {
         if spec.name != A2A_SEND_TOOL {
@@ -775,26 +776,45 @@ mod tests {
         assert_eq!(en, &vec![json!("peer")], "{en:?}");
     }
 
+    /// The listing itself, not just the name vector: a duplicated allowlist
+    /// entry must not render as a repeated line.
     #[test]
     fn specialize_dedups_the_listing() {
         let cfg = Config::parse_for_test(
             "[remote_agent.peer]\nendpoint = \"http://peer/a2a\"\ntoken_env = \"PEER_TOKEN\"\n\
              [session_profile.liaison]\nprofile = \"default\"\nremote_agents = [\"peer\", \"peer\"]\n",
         );
-        let names = super::profile_agents(&cfg, "liaison");
-        assert_eq!(names, vec!["peer".to_string()], "{names:?}");
+        assert_eq!(
+            super::profile_agents(&cfg, "liaison"),
+            vec!["peer".to_string()],
+            "the allowlist is deduped"
+        );
+        let mut specs = vec![A2aSendTool::new(&cfg, &|_k: &str| Some(TOKEN.to_string())).spec];
+        super::specialize_specs(&mut specs, &cfg, "liaison");
+        assert_eq!(
+            specs[0].description.matches("- peer:").count(),
+            1,
+            "the listing renders the agent once: {}",
+            specs[0].description
+        );
     }
 
+    /// Fail closed: a profile with no remote agents gets an empty allowlist
+    /// and an empty listing, never the registered spec that names every
+    /// configured agent.
     #[test]
-    fn specialize_leaves_a_profile_without_agents_alone() {
+    fn a_profile_without_agents_gets_an_empty_allowlist() {
         let cfg = config("http://peer/a2a");
         let mut specs = vec![A2aSendTool::new(&cfg, &|_k: &str| Some(TOKEN.to_string())).spec];
-        let before = (specs[0].description.clone(), specs[0].input_schema.clone());
         super::specialize_specs(&mut specs, &cfg, "nobody");
-        assert_eq!(
-            (specs[0].description.clone(), specs[0].input_schema.clone()),
-            before,
-            "an empty profile leaves the spec untouched (profile_offers hides it anyway)"
+        let enum_ = specs[0].input_schema["properties"]["agent"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(enum_.is_empty(), "the allowlist must be empty: {enum_:?}");
+        assert!(
+            !specs[0].description.contains("- peer:"),
+            "no agent may be listed: {}",
+            specs[0].description
         );
     }
 }
