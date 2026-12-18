@@ -2741,13 +2741,14 @@ mod tests {
         visible_specs: Vec<ToolSpec>,
         progress: std::sync::Arc<dyn crate::serve::TurnHost>,
     ) -> std::sync::Arc<crate::serve::TurnContext> {
-        let session_profile = state
-            .config
-            .session_profiles
-            .keys()
-            .next()
-            .cloned()
-            .unwrap_or_else(|| "default".into());
+        // The fixture's only session profile, named explicitly: picking
+        // it by HashMap order would make every guard test order-dependent
+        // the moment a second profile exists (#473).
+        let session_profile = "developer".to_string();
+        assert!(
+            state.config.session_profiles.contains_key(&session_profile),
+            "the test fixture must carry the 'developer' session profile"
+        );
         std::sync::Arc::new(crate::serve::TurnContext {
             state,
             provider,
@@ -2896,7 +2897,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let admin_system = admin_provider.last_system().unwrap_or_default();
+        // `expect`, not `unwrap_or_default`: an absent call must fail the
+        // test, not degrade to "" and pass the negative assertion
+        // vacuously (#473).
+        let admin_system = admin_provider
+            .last_system()
+            .expect("a system prompt was sent");
         assert!(
             !admin_system.contains("Untouchable Runtime Paths"),
             "an admin parent's child must not carry the guard: {admin_system}"
@@ -2924,7 +2930,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let child_system = provider.last_system().unwrap_or_default();
+        let child_system = provider.last_system().expect("a system prompt was sent");
         assert!(
             child_system.contains("Untouchable Runtime Paths"),
             "a worker-shaped parent's child must see the guard: {child_system}"
