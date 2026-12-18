@@ -732,9 +732,6 @@ enabled = true
 [digest]
 daily_items = 7
 
-[timer]
-server = "timer"
-
 [profiles.default]
 provider = "anthropic"
 fallback_provider = "local"

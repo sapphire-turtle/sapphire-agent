@@ -184,14 +184,6 @@ impl Drop for Connection {
 // MCP Client
 // ---------------------------------------------------------------------------
 
-/// Told about every successful call made through one server's [`McpTool`]s.
-///
-/// Called synchronously from the tool's `execute`, so it runs inside the
-/// turn's task-locals — `timer::current_origin` included.
-pub trait ToolCallObserver: Send + Sync {
-    fn tool_called(&self, tool: &str, result: &CallToolResult);
-}
-
 /// Where a client's server comes from, and so how it is reached.
 enum McpSource {
     /// An `[[tools.mcp_servers]]` entry: spawned or dialled by the agent.
@@ -215,7 +207,6 @@ pub struct McpClient {
     connection: RwLock<Option<Arc<Connection>>>,
     /// Set to `true` when the server reports `tools/list_changed`.
     tools_changed: Arc<AtomicBool>,
-    observer: std::sync::OnceLock<Arc<dyn ToolCallObserver>>,
 }
 
 impl McpClient {
@@ -227,7 +218,6 @@ impl McpClient {
             workspace_root: workspace_root.to_string(),
             connection: RwLock::new(None),
             tools_changed: Arc::new(AtomicBool::new(false)),
-            observer: std::sync::OnceLock::new(),
         }
     }
 
@@ -249,7 +239,6 @@ impl McpClient {
             workspace_root: workspace_root.to_string(),
             connection: RwLock::new(None),
             tools_changed: Arc::new(AtomicBool::new(false)),
-            observer: std::sync::OnceLock::new(),
         }
     }
 
@@ -260,12 +249,6 @@ impl McpClient {
             McpSource::Config(_) => format!("mcp__{}__", self.name),
             McpSource::Acp { .. } => format!("acp__{}__", self.name),
         }
-    }
-
-    /// Install the observer told about this server's tool calls. One per
-    /// client; a second is refused (returns `false`).
-    pub fn set_observer(&self, observer: Arc<dyn ToolCallObserver>) -> bool {
-        self.observer.set(observer).is_ok()
     }
 
     /// The server name (used as the tool namespace prefix).
@@ -363,6 +346,9 @@ impl McpClient {
     }
 
     /// Read one resource from the remote MCP server.
+    // No caller since the timer moved back into the agent; kept, with its
+    // tests, as part of the client a resource-reading feature would use.
+    #[allow(dead_code)]
     pub async fn read_resource(&self, uri: &str) -> Result<ReadResourceResult> {
         let params = ReadResourceRequestParams::new(uri);
         self.run("resources/read", |c| {
@@ -380,6 +366,9 @@ impl McpClient {
     /// recovering from a dead transport — it ends with
     /// [`SubscriptionEnd::Abrupt`], and the caller listens again. Only a
     /// 2026-07-28 server serves this; a legacy one answers method-not-found.
+    // No caller since the timer moved back into the agent; kept, with its
+    // tests, as part of the client a resource-reading feature would use.
+    #[allow(dead_code)]
     pub async fn listen(&self, filter: SubscriptionFilter) -> Result<Subscription> {
         self.run("subscriptions/listen", |c| {
             let filter = filter.clone();
@@ -721,6 +710,7 @@ pub fn tool_result_text(result: &CallToolResult) -> Result<String> {
 
 /// The text of a resource read: the text contents joined by newlines.
 /// Binary (`blob`) contents are skipped.
+#[allow(dead_code)] // See `McpClient::read_resource`.
 pub fn resource_text(result: &ReadResourceResult) -> String {
     result
         .contents
@@ -752,9 +742,6 @@ impl Tool for McpTool {
 
     async fn execute(&self, input: &serde_json::Value) -> Result<String> {
         let result = self.client.call_tool(&self.remote_tool_name, input).await?;
-        if let Some(observer) = self.client.observer.get() {
-            observer.tool_called(&self.remote_tool_name, &result);
-        }
         tool_result_text(&result)
     }
 }
