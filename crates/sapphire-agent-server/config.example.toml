@@ -538,8 +538,11 @@ system_prompt = "You are a helpful personal assistant."
 #     covers ACP, which has `session/cancel` (the editor's Escape), and
 #     defaults to `0` — unbounded — so a long piece of delegated work runs
 #     to its end instead of stopping every ten rounds. `unattended` covers
-#     Matrix, Discord, `/rpc`, `/a2a` and the heartbeat, none of which can
-#     be interrupted, and defaults to 25. `0` means unbounded on either
+#     Matrix, Discord, Telegram, `/rpc`, `/a2a` and the heartbeat, which
+#     usually run with nobody watching, and defaults to 25. (A chat room
+#     can still steer its turn — a message sent mid-turn is read at the
+#     next round — end it by sending `!stop`, or end it and start the
+#     conversation over with `!reset`.) `0` means unbounded on either
 #     side; subagents are always judged `unattended`, whatever their
 #     parent is. These bound spend, not context — `[compression]` is what
 #     keeps the history in the window.
