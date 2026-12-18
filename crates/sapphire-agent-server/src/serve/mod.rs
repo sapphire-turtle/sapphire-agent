@@ -3450,6 +3450,7 @@ pub(crate) async fn run_llm_turn(
                         name: &session_profile,
                         config,
                     }),
+                state.config.guards_host_paths(&session_profile),
             )
             .await;
         if sp.is_empty() { None } else { Some(sp) }
