@@ -3089,7 +3089,7 @@ impl TurnLoop<'_> {
                                     crate::tools::avatar_tools::scope_avatar_turn(avatar, fut);
                                 let fut = scope_turn_context(turn_ctx, fut);
                                 // Both remaining scopes have to wrap
-                                // execution too: the timer bridge reads one
+                                // execution too: the timer tools read one
                                 // task-local and the client-side tools read
                                 // the other, and either missing breaks that
                                 // set of tools. Each arm awaits in place
