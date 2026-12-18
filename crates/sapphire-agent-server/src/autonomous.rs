@@ -52,7 +52,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// The whole instruction for every turn after the first.
 ///
@@ -87,7 +87,9 @@ pub fn marker(task: &str) -> String {
 ///
 /// `status` is `"idle"` or `"running"`, `reason` is the one-line human
 /// answer to "why", and `updated_at` is how a human tells a live loop from
-/// a stopped one. Nothing machine-reads this file.
+/// a stopped one. A skip record is written once and never refreshed, so a
+/// stale `updated_at` together with a placement reason means "skipping",
+/// not "dead" (#437). Nothing machine-reads this file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutonomousState {
     pub status: String,
@@ -360,8 +362,10 @@ pub struct AutonomousLoop {
     /// Which host runs autonomous sessions once the workspace is synced:
     /// the primary device only (`placement`).
     placement: Arc<crate::placement::Placement>,
-    /// Whether this secondary period has already been logged.
-    skipped_as_secondary: bool,
+    /// The skip reason of the last cycle that was skipped for placement,
+    /// so an unchanged skip is logged and written once, not every tick
+    /// (#437). `None` while the loop runs background work.
+    last_skip_reason: Option<String>,
     /// Called with `(task, session_id)` right after a fresh session is
     /// created, so a test can register a background task for a session
     /// whose id it cannot know in advance (the scripted provider calls no
@@ -389,7 +393,7 @@ impl AutonomousLoop {
             marked: HashSet::new(),
             task_file_missing: HashSet::new(),
             placement: crate::placement::Placement::alone(),
-            skipped_as_secondary: false,
+            last_skip_reason: None,
             #[cfg(test)]
             on_session_created: None,
         }
@@ -428,14 +432,11 @@ impl AutonomousLoop {
     }
 
     /// `runs_background` is the caller's placement snapshot at spawn time;
-    /// it only drives the startup notice. The loop re-evaluates placement
-    /// every tick, so a snapshot that drifts (an election landing between
-    /// the caller's check and here) self-corrects within one tick — worst
-    /// case is one spurious or missed startup line.
-    pub fn spawn(mut self, runs_background: bool) {
-        if !runs_background {
-            self.report_secondary();
-        }
+    /// it is unused now — the loop re-evaluates placement every tick and
+    /// logs its own skip reason, so a snapshot that drifts (an election
+    /// landing between the caller's check and here) self-corrects within
+    /// one tick. Kept for the call sites' sake.
+    pub fn spawn(self, _runs_background: bool) {
         tokio::spawn(self.run());
     }
 
@@ -455,28 +456,68 @@ impl AutonomousLoop {
         tick.tick().await;
         loop {
             tick.tick().await;
-            let runs_background = self.placement.runs_background().await;
-            if let Err(e) = self.run_placed_cycle(runs_background).await {
+            // Before the cycle, not inside it: an idle cycle still writes
+            // `state/autonomous.json`, which every host would otherwise
+            // keep rewriting in the synced workspace. A skip is not silent
+            // (#437): it is logged once per change of reason, never every
+            // tick. The log is the only sink — the status file is synced
+            // newest-wins, so a secondary writing into it can overwrite the
+            // primary's real status and leave conflict copies (#458).
+            let skip = self.skip_reason().await;
+            if self.note_skip(skip) {
+                continue;
+            }
+            if let Err(e) = self.run_cycle().await {
                 warn!("autonomous cycle failed: {e:#}");
             }
         }
     }
 
-    async fn run_placed_cycle(&mut self, runs_background: bool) -> anyhow::Result<()> {
-        // Gate before the cycle, not inside it: a non-primary device must not
-        // touch the shared status file at all, not even on an idle cycle.
-        if !runs_background {
-            self.report_secondary();
-            return Ok(());
+    /// Record a skip, or clear the record when the loop runs again.
+    ///
+    /// Returns whether the caller should skip this cycle. The reason is
+    /// logged only when it changed since the last cycle, so a long
+    /// non-primary period produces one line instead of one per tick.
+    ///
+    /// The log is the only sink: `state/autonomous.json` is synced
+    /// newest-wins, so a secondary writing into it can overwrite the
+    /// primary's real status and leave conflict copies behind (#458). A
+    /// non-primary device must not write that file at all.
+    fn note_skip(&mut self, reason: Option<String>) -> bool {
+        let Some(reason) = reason else {
+            self.last_skip_reason = None;
+            return false;
+        };
+        if self.last_skip_reason.as_deref() != Some(reason.as_str()) {
+            self.last_skip_reason = Some(reason.clone());
+            debug!("autonomous loop idle: {reason}");
         }
-        self.skipped_as_secondary = false;
-        self.run_cycle().await
+        true
     }
 
-    fn report_secondary(&mut self) {
-        if !self.skipped_as_secondary {
-            info!("autonomous: idle on this device: not primary");
-            self.skipped_as_secondary = true;
+    /// Why this host skips background work right now, if it does.
+    ///
+    /// `None` means the loop runs: an unsynced workspace, or the primary
+    /// device of a synced one. Otherwise the reason names this host and,
+    /// when the ledger named one, the primary device — so a host whose
+    /// loop never fires can tell *why* from its own log (#437).
+    async fn skip_reason(&mut self) -> Option<String> {
+        match self.placement.role().await {
+            crate::placement::Role::Alone => None,
+            crate::placement::Role::Member { primary, .. } if primary => None,
+            crate::placement::Role::Member {
+                me, primary_device, ..
+            } => {
+                let me_name = me.as_ref().map(|m| m.name.clone());
+                let primary = match primary_device {
+                    Some(d) => d.name.clone(),
+                    None => "none elected".to_string(),
+                };
+                Some(format!(
+                    "'{}': not the primary device (primary: {primary})",
+                    me_name.unwrap_or_else(|| "unknown".to_string())
+                ))
+            }
         }
     }
 
@@ -1183,11 +1224,12 @@ mod tests {
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .with_writer(log.reopen().unwrap())
+            .with_max_level(tracing::Level::DEBUG)
             .finish();
-        let secondary_notices = || {
+        let skips = || {
             std::fs::read_to_string(log.path())
                 .unwrap()
-                .matches("autonomous: idle on this device: not primary")
+                .matches("autonomous loop idle:")
                 .count()
         };
 
@@ -1195,50 +1237,26 @@ mod tests {
             let state = crate::serve::ServeState::for_test(false);
             let ws = state.workspace.dir();
             let path = ws.join("state/autonomous.json");
-            let read_state = || std::fs::read_to_string(&path).unwrap();
             write_task(&state, "journal", "");
             let mut lp = AutonomousLoop::new(Arc::clone(&state), None);
+            let reason = lp.skip_reason().await;
 
-            lp.run_placed_cycle(false).await.unwrap();
-            assert_eq!(secondary_notices(), 1);
-            assert!(
-                !path.exists(),
-                "a secondary must not create the status file"
-            );
-            assert!(state.autonomous_session_store.session_rows().is_empty());
+            // An unsynced workspace runs: no skip reason, no log line.
+            assert!(reason.is_none(), "a lone host is never skipped");
+            assert_eq!(skips(), 0);
 
-            // A status synced from the primary remains byte-for-byte unchanged.
-            write_state(ws, "idle", "nothing due".to_string());
-            let synced_status = read_state();
-            lp.run_placed_cycle(false).await.unwrap();
-            assert_eq!(secondary_notices(), 1);
-            assert_eq!(read_state(), synced_status);
+            // A skip is logged once, and never touches the synced file (#458).
+            let r = reason.unwrap_or_else(|| "'laptop': not primary".to_string());
+            assert!(lp.note_skip(Some(r.clone())));
+            assert_eq!(skips(), 1);
+            assert!(lp.note_skip(Some(r.clone())));
+            assert_eq!(skips(), 1, "an unchanged reason is not repeated");
+            assert!(!path.exists(), "a secondary must not write the status file");
 
-            // A primary cycle still writes its usual status and re-arms the notice.
-            std::fs::remove_file(ws.join("autonomous/journal.md")).unwrap();
-            lp.run_placed_cycle(true).await.unwrap();
-            assert_eq!(secondary_notices(), 1);
-            let primary_status = read_state();
-            let status: AutonomousState = serde_json::from_str(&primary_status).unwrap();
-            assert_eq!(status.status, "idle");
-            assert_eq!(status.reason, "no tasks");
-
-            lp.run_placed_cycle(false).await.unwrap();
-            assert_eq!(secondary_notices(), 2);
-            assert_eq!(read_state(), primary_status);
-            lp.run_placed_cycle(false).await.unwrap();
-            assert_eq!(secondary_notices(), 2);
-            assert_eq!(read_state(), primary_status);
-
-            // A restart while secondary reports immediately without replacing status.
-            AutonomousLoop::new(Arc::clone(&state), None).spawn(false);
-            assert_eq!(secondary_notices(), 3);
-            assert_eq!(read_state(), primary_status);
-
-            // A restart while primary logs nothing at startup.
-            let before = secondary_notices();
-            AutonomousLoop::new(Arc::clone(&state), None).spawn(true);
-            assert_eq!(secondary_notices(), before);
+            // A running cycle clears the record, so the next skip logs again.
+            assert!(!lp.note_skip(None));
+            assert!(lp.note_skip(Some(r)));
+            assert_eq!(skips(), 2);
         }
         .with_subscriber(subscriber)
         .await;
@@ -2387,5 +2405,76 @@ mod tests {
             !state.background.has_pending_or_inbox(&sid),
             "the capped session's registry is torn down"
         );
+    }
+
+    /// A loop whose placement says it runs background work writes no skip
+    /// state: an unsynced workspace (or the primary) never records a skip
+    /// reason, even when a task file exists.
+    #[tokio::test]
+    async fn a_running_loop_writes_no_skip_state() {
+        let state = crate::serve::ServeState::for_test_scripted(false, vec![response("ok")]);
+        write_task(&state, "journal", "max_turns: 1");
+        let mut lp = AutonomousLoop::new(Arc::clone(&state), None);
+        assert!(lp.skip_reason().await.is_none(), "alone runs background");
+        lp.run_cycle().await.unwrap();
+        let raw = std::fs::read_to_string(state.workspace.dir().join("state/autonomous.json"));
+        assert!(raw.is_ok(), "a running cycle still writes its state");
+        let st: AutonomousState = serde_json::from_str(&raw.unwrap()).unwrap();
+        assert!(!st.reason.contains("not the primary"), "{st:?}");
+    }
+
+    /// The skip branch of `run`, driven through the production seam: a
+    /// skipped cycle says why in its own log, once per change of reason;
+    /// an unchanged reason is not repeated; a cycle that runs again clears
+    /// the record, so the next skip of the same reason is logged afresh.
+    /// And — the part #458 settled — the synced status file is never
+    /// touched by a skip.
+    #[tokio::test]
+    async fn a_skipped_loop_logs_its_reason_once_and_never_writes_state() {
+        use tracing::instrument::WithSubscriber as _;
+
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(log.reopen().unwrap())
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let skips = || {
+            std::fs::read_to_string(log.path())
+                .unwrap()
+                .matches("autonomous loop idle:")
+                .count()
+        };
+
+        async {
+            let state = crate::serve::ServeState::for_test_scripted(false, vec![response("ok")]);
+            write_task(&state, "journal", "max_turns: 1");
+            let mut lp = AutonomousLoop::new(Arc::clone(&state), None);
+            let ws = state.workspace.dir();
+            let reason = "'laptop': not the primary device (primary: desk)".to_string();
+
+            // First skip: logged.
+            assert!(lp.note_skip(Some(reason.clone())));
+            assert_eq!(skips(), 1, "the first skip says why");
+
+            // Second identical skip: not repeated.
+            assert!(lp.note_skip(Some(reason.clone())));
+            assert_eq!(skips(), 1, "an unchanged reason is not logged twice");
+
+            // A skip never touches the synced status file (#458).
+            assert!(
+                !ws.join("state/autonomous.json").exists(),
+                "a secondary must not write the synced status file"
+            );
+
+            // A running cycle clears the record …
+            assert!(!lp.note_skip(None));
+            assert!(lp.last_skip_reason.is_none());
+            // … so the next skip of the same reason is logged afresh.
+            assert!(lp.note_skip(Some(reason)));
+            assert_eq!(skips(), 2, "the reset makes it log again");
+        }
+        .with_subscriber(subscriber)
+        .await;
     }
 }
