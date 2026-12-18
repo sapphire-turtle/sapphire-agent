@@ -2328,8 +2328,34 @@ You are a reviewer.
         .await
         .unwrap_err()
         .to_string();
-        assert!(err.contains("broken.md") && err.contains("steps"), "{err}");
+        assert!(
+            err.contains("broken.md") && err.contains("at least one step"),
+            "{err}"
+        );
         assert!(!f.root.join("timer/broken.md").exists());
+    }
+
+    /// A preset over the size caps is refused before it lands, the way a
+    /// broken one is.
+    #[tokio::test]
+    async fn timer_config_refuses_an_oversized_preset() {
+        let f = fixture(ConfigDir::Timer);
+        let content = format!(
+            "---\nsteps:\n{}\n---\n",
+            (0..=crate::timer_config::MAX_STEPS)
+                .map(|i| format!("  - {{ label: S{i}, minutes: 1 }}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let err = call(
+            &f.tool,
+            json!({"action": "write", "name": "big", "content": content}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("big.md") && err.contains("at most"), "{err}");
+        assert!(!f.root.join("timer/big.md").exists());
     }
 
     #[tokio::test]

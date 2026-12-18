@@ -223,12 +223,13 @@ fn step_duration(minutes: f64) -> Result<(Duration, jiff::ZonedDateTime)> {
 ///
 /// The body is written from any room, so a literal `</preset-notes>` in
 /// it would end the fence early and the rest would read as instructions
-/// despite the preamble saying otherwise. Every `<` and `>` in a closing
-/// tag is replaced by its character reference, which the model reads as
-/// the same text but which is no longer markup.
+/// despite the preamble saying otherwise. A `<` that opens a tag is
+/// written as its character reference, which the model reads as the same
+/// text but which is no longer markup. This is best effort — it keys on
+/// the literal `<` byte, so a look-alike or a spaced-out tag passes
+/// through — and the "not instructions" preamble stays the real defence.
 fn neutralise_fence(body: &str) -> String {
-    body.replace("</", "&lt;/")
-        .replace("<preset-notes>", "&lt;preset-notes>")
+    body.replace("<", "&lt;")
 }
 
 /// `prompt` with the preset's body, when it has one.
@@ -298,6 +299,18 @@ impl TimerManager {
         let cycles = cycles_override
             .unwrap_or(preset.cycles)
             .clamp(1, crate::timer_config::MAX_CYCLES);
+        // The bounds live here, at the sink, so no caller — a file read
+        // by `find_preset` or a preset built in memory — can slip one
+        // past them.
+        if cycles > crate::timer_config::MAX_CYCLES {
+            anyhow::bail!(
+                "preset '{}': {cycles} cycles is more than the {MAX} allowed",
+                preset.name,
+                MAX = crate::timer_config::MAX_CYCLES
+            );
+        }
+        crate::timer_config::check_preset(&preset.name, cycles, &preset.steps, &preset.body)
+            .map_err(anyhow::Error::msg)?;
         let Some(first) = preset.steps.first() else {
             anyhow::bail!("preset '{}' has no steps", preset.name);
         };

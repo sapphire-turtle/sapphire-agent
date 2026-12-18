@@ -186,8 +186,7 @@ impl Tool for TimerPresetTool {
         let cycles_override = input["cycles"]
             .as_u64()
             .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
-        let preset = crate::timer_config::enforce_bounds(find_preset(&self.dir, name)?)
-            .map_err(anyhow::Error::msg)?;
+        let preset = find_preset(&self.dir, name)?;
         let origin = origin_for("timer_preset")?;
         let total_cycles = cycles_override
             .unwrap_or(preset.cycles)

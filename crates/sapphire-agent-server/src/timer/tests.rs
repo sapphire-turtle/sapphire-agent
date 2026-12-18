@@ -183,6 +183,53 @@ async fn preset_notes_are_added_to_the_prompts() {
     }
 }
 
+/// The manager is the sink: a preset built in memory, which never went
+/// through `parse_definition`, is held to the same bounds.
+#[tokio::test(start_paused = true)]
+async fn the_manager_refuses_an_oversized_preset() {
+    let (_recorder, m) = manager();
+    let many: Vec<TimerStep> = (0..=crate::timer_config::MAX_STEPS)
+        .map(|i| TimerStep {
+            label: format!("S{i}"),
+            minutes: 1.0,
+        })
+        .collect();
+    let err = m
+        .set_preset(
+            TimerPreset {
+                name: "big".into(),
+                cycles: 1,
+                steps: many,
+                body: String::new(),
+            },
+            None,
+            room(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("at most"), "{err}");
+
+    let err = m
+        .set_preset(
+            TimerPreset {
+                name: "long".into(),
+                cycles: 1,
+                steps: vec![TimerStep {
+                    label: "L".repeat(crate::timer_config::MAX_LABEL_BYTES + 1),
+                    minutes: 1.0,
+                }],
+                body: String::new(),
+            },
+            None,
+            room(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("label"), "{err}");
+}
+
 /// A body containing the fence's own closing tag must not end the fence
 /// early: the rest would otherwise read as instructions.
 #[tokio::test(start_paused = true)]
