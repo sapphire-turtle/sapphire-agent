@@ -431,12 +431,10 @@ impl AutonomousLoop {
         rows
     }
 
-    /// `runs_background` is the caller's placement snapshot at spawn time;
-    /// it is unused now — the loop re-evaluates placement every tick and
-    /// logs its own skip reason, so a snapshot that drifts (an election
-    /// landing between the caller's check and here) self-corrects within
-    /// one tick. Kept for the call sites' sake.
-    pub fn spawn(self, _runs_background: bool) {
+    /// Start the loop. It takes no placement snapshot: it re-evaluates
+    /// placement every tick and logs its own skip reason, so a snapshot
+    /// taken here would only ever be stale by one election.
+    pub fn spawn(self) {
         tokio::spawn(self.run());
     }
 
