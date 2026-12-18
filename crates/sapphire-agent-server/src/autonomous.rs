@@ -490,7 +490,7 @@ impl AutonomousLoop {
         };
         if self.last_skip_reason.as_deref() != Some(reason.as_str()) {
             self.last_skip_reason = Some(reason.clone());
-            debug!("autonomous loop idle: {reason}");
+            info!("autonomous loop idle: {reason}");
         }
         true
     }
