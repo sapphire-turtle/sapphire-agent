@@ -52,7 +52,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 /// The whole instruction for every turn after the first.
 ///
@@ -456,18 +456,15 @@ impl AutonomousLoop {
         tick.tick().await;
         loop {
             tick.tick().await;
-            // Before the cycle, not inside it: an idle cycle still writes
-            // `state/autonomous.json`, which every host would otherwise
-            // keep rewriting in the synced workspace. A skip is not silent
-            // (#437): it is logged once per change of reason, never every
-            // tick. The log is the only sink — the status file is synced
-            // newest-wins, so a secondary writing into it can overwrite the
-            // primary's real status and leave conflict copies (#458).
-            let skip = self.skip_reason().await;
-            if self.note_skip(skip) {
-                continue;
-            }
-            if let Err(e) = self.run_cycle().await {
+            // Before the cycle, not inside it: a non-primary device must not
+            // touch the shared status file at all, not even on an idle
+            // cycle. The skip is not silent (#437) — it is logged once per
+            // change of reason, never every tick, and the log is its only
+            // sink: `state/autonomous.json` is synced newest-wins, so a
+            // secondary writing into it can overwrite the primary's real
+            // status and leave conflict copies behind (#458).
+            let runs = self.placement.runs_background().await;
+            if let Err(e) = self.run_placed_cycle(runs).await {
                 warn!("autonomous cycle failed: {e:#}");
             }
         }
@@ -519,6 +516,21 @@ impl AutonomousLoop {
                 ))
             }
         }
+    }
+
+    /// The placed cycle: a non-primary device reports and returns without
+    /// touching the shared status file, so an idle cycle cannot overwrite
+    /// the primary's status or leave conflict copies behind (#458).
+    async fn run_placed_cycle(&mut self, runs_background: bool) -> anyhow::Result<()> {
+        // Gate before the cycle, not inside it: a non-primary device must not
+        // touch the shared status file at all, not even on an idle cycle.
+        if !runs_background {
+            let reason = self.skip_reason().await;
+            self.note_skip(reason);
+            return Ok(());
+        }
+        self.last_skip_reason = None;
+        self.run_cycle().await
     }
 
     /// One pass: idle? task? run it. Separated from `run` so a test can
