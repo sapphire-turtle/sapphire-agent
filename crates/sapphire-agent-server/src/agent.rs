@@ -4086,6 +4086,38 @@ api_key = "test"
         assert!(!mentions(&calls[1], "loop forever"));
     }
 
+    /// `!reset` while the turn is blocked in `provider.chat()` — the case
+    /// #466 found untested. The reset is the riskier of the two mid-turn
+    /// words: it closes the session as well as cancelling, and the turn it
+    /// cancels is the one holding the hung call.
+    #[tokio::test]
+    async fn reset_during_the_provider_call() {
+        let (provider, hanging) = crate::serve::StubProvider::new_hanging();
+        let (agent, sent, _typing) = build_test_agent_with_provider(provider, None).0;
+        let key = ("test-room".to_string(), None);
+
+        let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("investigate")));
+        crate::serve::HangingChat::wait_for(&hanging.entered, 1, "the provider call").await;
+        let old_session = agent.active_sessions.lock().await.get(&key).cloned();
+        let mut reset = incoming("!reset");
+        reset.id = "m2".to_string();
+        Arc::clone(&agent).handle_message(reset).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), turn)
+            .await
+            .expect("the reset turn ends")
+            .unwrap()
+            .unwrap();
+
+        crate::serve::HangingChat::wait_for(&hanging.dropped, 1, "the call to be dropped").await;
+        // The room hears the reset, not the "stopped" reply: the turn was
+        // cut by `!reset`, so `leave_and_redispatch` speaks for it.
+        assert_eq!(bodies(&sent), vec!["🔄 Session reset.".to_string()]);
+        // And the room really started over: a new session, not the one the
+        // hung turn was running in.
+        let new_session = agent.active_sessions.lock().await.get(&key).cloned();
+        assert_ne!(new_session, old_session, "the room's session was closed");
+    }
+
     /// A message queued before `!reset` runs in the fresh session, not in
     /// the one being torn down: the reset happens as the turn leaves, and
     /// the queued message starts after it.
