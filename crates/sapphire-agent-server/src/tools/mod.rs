@@ -15,6 +15,7 @@ pub mod policy;
 pub mod session_tools;
 pub mod skill_tools;
 pub mod subagent;
+pub mod timer_tools;
 pub mod workspace_tools;
 
 use crate::config::{Config, McpServerConfig, ToolGroup};
@@ -249,6 +250,7 @@ impl ToolSet {
     }
 
     /// The connected client for the MCP server called `name`, if it connected.
+    #[allow(dead_code)] // No caller since the timer moved back into the agent.
     pub fn mcp_client(&self, name: &str) -> Option<Arc<McpClient>> {
         self.mcp_clients.iter().find(|c| c.name() == name).cloned()
     }
@@ -548,6 +550,14 @@ mod tests {
         Arc::new(WorkspaceState::open(ws).unwrap())
     }
 
+    /// A timer dispatcher that throws its messages away: these tests are
+    /// about registration, not about what a fired timer says.
+    struct NullDispatch;
+
+    impl crate::timer::TimerDispatch for NullDispatch {
+        fn dispatch(&self, _: &str, _: &str, _: &crate::timer::TimerOrigin) {}
+    }
+
     /// Every ungrouped tool that is neither outbound nor a private read,
     /// among those the default set and `lib.rs` register.
     const LOCAL_UNGROUPED_TOOLS: &[&str] = &[
@@ -564,6 +574,11 @@ mod tests {
         "skill",
         "skill_uninstall",
         "subagent",
+        "timer_set",
+        "timer_preset",
+        "timer_cancel",
+        "timer_status",
+        "timer_config",
     ];
 
     #[test]
@@ -698,6 +713,10 @@ mod tests {
         tools
             .register_tool(Box::new(ambient_tools::SpeakerPromoteTool::new(ambient)))
             .await;
+        // The timer tools, registered by `lib.rs` beside the default set.
+        let timer_manager = crate::timer::TimerManager::new(Arc::new(NullDispatch));
+        timer_tools::register_timer_tools(&tools, timer_manager, &ws.workspace.root).await;
+        config_tools::register_timer_config(&tools, &ws.workspace.root, cfg, Arc::clone(&ws)).await;
         let names: Vec<String> = tools.entries().await.into_iter().map(|(n, _)| n).collect();
         for expected in PRIVATE_READ_TOOLS.iter().chain(["skill_uninstall"].iter()) {
             assert!(
@@ -786,6 +805,10 @@ mod tests {
         tools
             .register_tool(Box::new(subagent::SubagentTool::new(vec![], false)))
             .await;
+        let timer_manager = crate::timer::TimerManager::new(Arc::new(NullDispatch));
+        timer_tools::register_timer_tools(&tools, Arc::clone(&timer_manager), &ws.workspace.root)
+            .await;
+        config_tools::register_timer_config(&tools, &ws.workspace.root, cfg, Arc::clone(&ws)).await;
         let entries = tools.entries().await;
         let want: Vec<(&str, ToolKind, Option<ToolGroup>)> = vec![
             ("file_append", ToolKind::Edit, Some(ToolGroup::Fs)),
@@ -804,6 +827,11 @@ mod tests {
             ("workspace_sync", ToolKind::Other, Some(ToolGroup::Fs)),
             ("skill", ToolKind::Read, None),
             ("subagent", ToolKind::Other, None),
+            ("timer_set", ToolKind::Edit, None),
+            ("timer_preset", ToolKind::Edit, None),
+            ("timer_cancel", ToolKind::Delete, None),
+            ("timer_status", ToolKind::Search, None),
+            ("timer_config", ToolKind::Edit, None),
         ];
         for (name, kind, group) in want {
             let (_, entry) = entries.iter().find(|(n, _)| n == name).expect(name);
