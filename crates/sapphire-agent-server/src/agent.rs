@@ -112,11 +112,14 @@ pub struct Agent {
     /// Prevents re-firing within the same day for policies that don't rotate
     /// the session file (Compact, None).
     boundary_handled: Mutex<HashMap<ConversationKey, Date>>,
-    /// One lock per conversation, held for the whole of a turn, so a
-    /// message that arrives mid-turn waits for the turn to end instead of
-    /// running beside it on the same history. Tokio's mutex is fair, so
-    /// waiting messages run in the order they arrived.
-    turn_locks: Mutex<HashMap<ConversationKey, Arc<Mutex<()>>>>,
+    /// The turn running in each conversation, if any. At most one turn
+    /// runs per conversation: a message that arrives mid-turn is queued in
+    /// the record's inbox and read by that turn at its next round (see
+    /// `steer`) instead of running beside it on the same history — on
+    /// 2026-12-08 two turns did, interleaving their rounds and answering
+    /// twice. What the turn did not read starts the next turn
+    /// (`leave_and_redispatch`), in the order it arrived.
+    active_turns: Mutex<HashMap<ConversationKey, ActiveTurn>>,
     /// The consult room, set once at startup when one is configured. A
     /// message in that room is an answer, never chat.
     consult: std::sync::OnceLock<Arc<crate::consult::Consult>>,
@@ -186,7 +189,7 @@ impl Agent {
             snapshots: Mutex::new(HashMap::new()),
             prefetch_cache: Mutex::new(HashMap::new()),
             boundary_handled: Mutex::new(HashMap::new()),
-            turn_locks: Mutex::new(HashMap::new()),
+            active_turns: Mutex::new(HashMap::new()),
             consult: std::sync::OnceLock::new(),
         }
     }
@@ -628,16 +631,256 @@ impl Agent {
         incoming: crate::channel::IncomingMessage,
         unattended_profile: Option<String>,
     ) -> anyhow::Result<()> {
+        let key: ConversationKey = (incoming.room_id.clone(), incoming.thread_id.clone());
+        if is_stop_word(&incoming.content) {
+            // The stopped turn says so itself, after it has stopped, so
+            // only the case with nothing to stop is answered here.
+            if !self.stop_turn(&key).await {
+                let _ = self
+                    .channels
+                    .send(&OutgoingMessage {
+                        content: NOTHING_RUNNING.to_string(),
+                        room_id: incoming.room_id.clone(),
+                        thread_id: incoming.thread_id.clone(),
+                        reply_to: None,
+                    })
+                    .await;
+            }
+            return Ok(());
+        }
+        if is_reset_word(&incoming.content) {
+            self.reset_by_room(&key).await;
+            return Ok(());
+        }
+        let Some(cancel) = self
+            .enter_turn(&key, incoming.clone(), unattended_profile.clone())
+            .await
+        else {
+            info!(
+                "Queued a message from {} for the turn running in {key:?}",
+                incoming.sender
+            );
+            return Ok(());
+        };
+        let result = Arc::clone(&self)
+            .run_turn_guarded(incoming, unattended_profile, cancel)
+            .await;
+        self.leave_and_redispatch(&key).await;
+        result
+    }
+
+    /// `run_turn`, with a panic caught and logged so the caller still
+    /// reaches `leave_and_redispatch`: a record left behind by an unwind
+    /// would queue every later message in the room forever.
+    async fn run_turn_guarded(
+        self: Arc<Self>,
+        incoming: crate::channel::IncomingMessage,
+        unattended_profile: Option<String>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<()> {
+        use futures_util::FutureExt;
+        let room = incoming.room_id.clone();
+        std::panic::AssertUnwindSafe(self.run_turn(incoming, unattended_profile, cancel))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| {
+                error!("A turn in {room} panicked; the room is released");
+                Ok(())
+            })
+    }
+
+    /// Register a turn for `key`, or queue `incoming` in the one already
+    /// running there. `Some` is the new turn's stop token; `None` means the
+    /// message was queued and the caller has nothing more to do.
+    async fn enter_turn(
+        &self,
+        key: &ConversationKey,
+        incoming: crate::channel::IncomingMessage,
+        profile: Option<String>,
+    ) -> Option<tokio_util::sync::CancellationToken> {
+        let resolved = profile
+            .clone()
+            .unwrap_or_else(|| self.config.session_profile_name(None, &incoming.room_id));
+        let mut turns = self.active_turns.lock().await;
+        if let Some(turn) = turns.get_mut(key) {
+            turn.inbox.push(Queued {
+                incoming,
+                profile,
+                resolved,
+            });
+            return None;
+        }
+        let turn = ActiveTurn::new(resolved, Vec::new());
+        let cancel = turn.cancel.clone();
+        turns.insert(key.clone(), turn);
+        Some(cancel)
+    }
+
+    /// `!reset`: start the room's conversation over. A running turn is
+    /// stopped first, and the reset happens as it leaves, so nothing it
+    /// still writes lands in the new session; with none running, a record
+    /// of its own is taken and left at once. Either way the reset runs in
+    /// `leave_and_redispatch`, and messages queued meanwhile run in the
+    /// new session.
+    async fn reset_by_room(self: &Arc<Self>, key: &ConversationKey) {
+        {
+            let mut turns = self.active_turns.lock().await;
+            if let Some(turn) = turns.get_mut(key) {
+                info!("Resetting {key:?} at the room's request; stopping its turn first");
+                turn.reset_by_room = true;
+                turn.cancel.cancel();
+                return;
+            }
+            let mut turn = ActiveTurn::new(String::new(), Vec::new());
+            turn.reset_by_room = true;
+            turns.insert(key.clone(), turn);
+        }
+        self.leave_and_redispatch(key).await;
+    }
+
+    /// Close the room's session and say so: the body of `!reset`.
+    async fn reset_room(&self, key: &ConversationKey) {
+        info!("Resetting {key:?} at the room's request");
+        let session_id = self.active_sessions.lock().await.get(key).cloned();
+        if let Some(session_id) = session_id {
+            self.reset_conversation(key, &session_id).await;
+        }
+        let _ = self.channels.stop_typing(&key.0).await;
+        let _ = self
+            .channels
+            .send(&OutgoingMessage {
+                content: RESET_REPLY.to_string(),
+                room_id: key.0.clone(),
+                thread_id: key.1.clone(),
+                reply_to: None,
+            })
+            .await;
+    }
+
+    /// Stop the turn running in `key`. `false` when none is.
+    async fn stop_turn(&self, key: &ConversationKey) -> bool {
+        match self.active_turns.lock().await.get(key) {
+            Some(turn) => {
+                info!("Stopping the turn in {key:?} at the room's request");
+                turn.cancel.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Take the queued messages the running turn may read: those that
+    /// resolve to the turn's own session profile. A heartbeat running under
+    /// a task's declared profile other than the room's is not steered by
+    /// the room's messages, which would otherwise be handled with that
+    /// profile's permissions; they wait for a turn of their own.
+    async fn drain_inbox(&self, key: &ConversationKey) -> Vec<crate::channel::IncomingMessage> {
+        let mut turns = self.active_turns.lock().await;
+        let Some(turn) = turns.get_mut(key) else {
+            return Vec::new();
+        };
+        // A cancelled or reset-marked turn reads nothing more: what it
+        // drains would land in a history that is about to be dropped (by
+        // `!reset`) or left unanswered (by `!stop`). Left queued, the same
+        // messages start the next turn instead — after `!reset`, in the
+        // fresh session.
+        if turn.cancel.is_cancelled() || turn.reset_by_room {
+            return Vec::new();
+        }
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut turn.inbox)
+            .into_iter()
+            .partition(|q| q.resolved == turn.resolved);
+        turn.inbox = rest;
+        mine.into_iter().map(|q| q.incoming).collect()
+    }
+
+    /// Append the messages queued for this turn to its history. `true`
+    /// when there were any, so the turn has something new to answer.
+    async fn steer(&self, key: &ConversationKey, session_id: &str) -> bool {
+        let queued = self.drain_inbox(key).await;
+        for m in &queued {
+            info!(
+                "Steering the turn in {key:?} with a message from {}",
+                m.sender
+            );
+            let msg = build_user_message(&m.content, &m.attachments);
+            self.history
+                .lock()
+                .await
+                .entry(key.clone())
+                .or_default()
+                .push(msg.clone());
+            let _ = self.persist(session_id, &msg);
+        }
+        !queued.is_empty()
+    }
+
+    /// End the turn for `key`. Whatever it left unread starts the next
+    /// turn: the first message runs it, the rest stay queued behind it in
+    /// arrival order — registered under the same lock, so a message
+    /// arriving meanwhile queues behind them rather than overtaking.
+    fn leave_and_redispatch<'a>(
+        self: &'a Arc<Self>,
+        key: &'a ConversationKey,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        // Boxed: the next turn's future ends in this one, a cycle an
+        // `async fn` cannot name.
+        Box::pin(async move {
+            let next = {
+                let mut turns = self.active_turns.lock().await;
+                let Some(turn) = turns.get_mut(key) else {
+                    return;
+                };
+                // A `!reset` is carried out here, while the record still
+                // holds the room, so no turn starts halfway through it —
+                // and one that arrived as the turn was finishing is not
+                // missed.
+                if std::mem::take(&mut turn.reset_by_room) {
+                    drop(turns);
+                    self.reset_room(key).await;
+                    turns = self.active_turns.lock().await;
+                }
+                let Some(turn) = turns.remove(key) else {
+                    return;
+                };
+                let mut leftover = turn.inbox.into_iter();
+                let Some(first) = leftover.next() else {
+                    return;
+                };
+                let turn = ActiveTurn::new(first.resolved.clone(), leftover.collect());
+                let cancel = turn.cancel.clone();
+                turns.insert(key.clone(), turn);
+                (first, cancel)
+            };
+            let (first, cancel) = next;
+            let agent = Arc::clone(self);
+            let key = key.clone();
+            tokio::spawn(async move {
+                if let Err(e) = Arc::clone(&agent)
+                    .run_turn_guarded(first.incoming, first.profile, cancel)
+                    .await
+                {
+                    error!("Error handling message: {e:#}");
+                }
+                agent.leave_and_redispatch(&key).await;
+            });
+        })
+    }
+
+    /// One turn, from its opening message to its answer. The caller holds
+    /// the conversation's `ActiveTurn` for the whole of it.
+    async fn run_turn(
+        self: Arc<Self>,
+        incoming: crate::channel::IncomingMessage,
+        unattended_profile: Option<String>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<()> {
         let profile_name = unattended_profile
             .clone()
             .unwrap_or_else(|| self.config.session_profile_name(None, &incoming.room_id));
         info!("Message from {}: {}", incoming.sender, incoming.content);
 
         let key: ConversationKey = (incoming.room_id.clone(), incoming.thread_id.clone());
-
-        // Held to the end of the turn: see `turn_locks`.
-        let turn_lock = Arc::clone(self.turn_locks.lock().await.entry(key.clone()).or_default());
-        let _turn = turn_lock.lock().await;
 
         // Check for day boundary → dispatch configured session policy
         self.maybe_handle_day_boundary(&key, &profile_name).await;
@@ -767,15 +1010,36 @@ impl Agent {
         // each time — and every copy would reach the room; a round whose
         // text matches the one just sent sends nothing instead.
         let mut last_sent: Option<String> = None;
-        // Matrix and Discord have no way to cancel a turn in flight, so
-        // they are judged `unattended` — the same budget every route
-        // without an interrupt gets. See `[tools.tool_rounds]`.
+        // Set when `!stop` cancelled the turn; the loop has already
+        // closed every tool call it opened.
+        let mut stopped = false;
+        // A channel turn usually runs with nobody watching it, so it is
+        // judged `unattended` even though the room can now `!stop` it.
+        // See `[tools.tool_rounds]`.
         let round_limit = self
             .config
             .tools
             .tool_rounds
             .limit(crate::serve::RoundBudget::Unattended);
         loop {
+            // A turn `!stop` cancelled ends here, before it steers or
+            // compresses: what is queued starts the next turn, and a
+            // cancelled turn spends no more provider calls.
+            if cancel.is_cancelled() {
+                stopped = true;
+                break;
+            }
+            // Before the steer below: a message drained into a turn that
+            // then stops for its budget would sit in history unanswered,
+            // where left queued it starts the next turn.
+            if round_limit.is_some_and(|max| round >= max) {
+                warn!("Reached max tool rounds ({round}), stopping");
+                break;
+            }
+            // Messages sent to the room since the last round go in ahead
+            // of the next call, so the model reads them now rather than
+            // after the turn.
+            self.steer(&key, &session_id).await;
             let messages = {
                 self.history
                     .lock()
@@ -785,11 +1049,6 @@ impl Agent {
                     .unwrap_or_default()
             };
 
-            if round_limit.is_some_and(|max| round >= max) {
-                warn!("Reached max tool rounds ({round}), stopping");
-                break;
-            }
-
             // Check if context compression is needed
             let provider = if unattended_profile.is_some() {
                 self.providers
@@ -797,15 +1056,22 @@ impl Agent {
             } else {
                 self.provider_for(&incoming.room_id)
             };
-            let messages = match maybe_compress(
-                &*provider,
-                system_with_context.as_deref(),
-                &messages,
-                tool_specs.as_deref(),
-                compression_config,
-            )
-            .await
-            {
+            // Compaction is a provider call of its own, so a `!stop`
+            // during it ends the turn instead of waiting the summary out.
+            let compressed = tokio::select! {
+                r = maybe_compress(
+                    &*provider,
+                    system_with_context.as_deref(),
+                    &messages,
+                    tool_specs.as_deref(),
+                    compression_config,
+                ) => r,
+                () = cancel.cancelled() => {
+                    stopped = true;
+                    break;
+                }
+            };
+            let messages = match compressed {
                 Ok(Some(result)) => {
                     // Replace in-memory history with compressed version
                     *self.history.lock().await.entry(key.clone()).or_default() =
@@ -843,13 +1109,17 @@ impl Agent {
                 &messages_for_provider,
                 tool_specs.as_deref(),
             );
-            let response = provider
-                .chat(
+            let response = tokio::select! {
+                r = provider.chat(
                     system_with_context.as_deref(),
                     &messages_for_provider,
                     tool_specs.as_deref(),
-                )
-                .await;
+                ) => r,
+                () = cancel.cancelled() => {
+                    stopped = true;
+                    break;
+                }
+            };
             if let Ok(resp) = &response {
                 record_prompt_usage(estimated, resp.prompt_usage.as_ref());
             }
@@ -883,6 +1153,15 @@ impl Agent {
                         // Turn's last send: nothing follows, so don't
                         // restart typing.
                         self.send_turn_message(&incoming, &text, false).await;
+                    }
+                    // Something sent while the answer was being written is
+                    // answered by this turn too, not left for the next.
+                    if self.steer(&key, &session_id).await {
+                        let _ = self.channels.start_typing(&incoming.room_id).await;
+                        typing_keepalive =
+                            TypingKeepalive::start(Arc::clone(&self.channels), &incoming.room_id)
+                                .await;
+                        continue;
                     }
                     break;
                 }
@@ -981,6 +1260,7 @@ impl Agent {
                     }
 
                     let mut handles = Vec::with_capacity(tool_calls.len());
+                    let call_ids: Vec<String> = tool_calls.iter().map(|c| c.id.clone()).collect();
                     for call in tool_calls {
                         // An offered call implies a registered ToolSet.
                         let tools = Arc::clone(tools.as_ref().expect("offered tool set"));
@@ -1026,10 +1306,54 @@ impl Agent {
                     }
 
                     let mut results = Vec::with_capacity(handles.len());
-                    for handle in handles {
-                        match handle.await {
-                            Ok(r) => results.push(r),
-                            Err(e) => warn!("Tool task panicked: {e}"),
+                    let mut pending = call_ids.into_iter().zip(handles);
+                    while let Some((id, mut handle)) = pending.next() {
+                        tokio::select! {
+                            r = &mut handle => match r {
+                                Ok(r) => results.push(r),
+                                Err(e) => {
+                                    // Every tool_use owes the model a
+                                    // tool_result; a panic leaves the
+                                    // call open otherwise, and the next
+                                    // provider call in this session
+                                    // rejects the unpaired id.
+                                    warn!("Tool task panicked: {e}");
+                                    results.push((
+                                        id,
+                                        crate::tools::ToolOutput::from(format!(
+                                            "The tool panicked: {e}"
+                                        )),
+                                    ));
+                                }
+                            },
+                            () = cancel.cancelled() => {
+                                // Aborting drops the tool's future; a
+                                // local shell child dies with it
+                                // (`kill_on_drop`).
+                                stopped = true;
+                                for (id, handle) in std::iter::once((id, handle)).chain(pending.by_ref()) {
+                                    // One that already finished keeps its
+                                    // real result: a write the model is
+                                    // told never finished gets repeated.
+                                    if handle.is_finished() {
+                                        match handle.await {
+                                            Ok(r) => results.push(r),
+                                            Err(e) => {
+                                                warn!("Tool task panicked: {e}");
+                                                results.push((
+                                                    id,
+                                                    crate::tools::ToolOutput::from(format!(
+                                                        "The tool panicked: {e}"
+                                                    )),
+                                                ));
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    handle.abort();
+                                    results.push((id, crate::tools::ToolOutput::from(STOPPED_TOOL_RESULT.to_string())));
+                                }
+                            }
                         }
                     }
 
@@ -1059,6 +1383,9 @@ impl Agent {
                     if tool_use_persisted {
                         let _ = self.persist(&session_id, &msg);
                     }
+                    if stopped {
+                        break;
+                    }
                 }
             }
         }
@@ -1078,6 +1405,21 @@ impl Agent {
 
         typing_keepalive.stop().await;
         let _ = self.channels.stop_typing(&incoming.room_id).await;
+        let room_reset = self
+            .active_turns
+            .lock()
+            .await
+            .get(&key)
+            .is_some_and(|t| t.reset_by_room);
+        if room_reset {
+            // `leave_and_redispatch` resets the room and says so.
+            return Ok(());
+        }
+        if stopped {
+            info!("The turn in {key:?} stopped at the room's request");
+            self.send_turn_message(&incoming, STOPPED_REPLY, false)
+                .await;
+        }
 
         // The turn has answered, so nothing more will be written to this
         // session: the reset `session_reset` asked for can happen now. The
@@ -1085,6 +1427,10 @@ impl Agent {
         if reset_requested.load(std::sync::atomic::Ordering::SeqCst) {
             info!("Resetting session {session_id} for {key:?} at the model's request");
             self.reset_conversation(&key, &session_id).await;
+            return Ok(());
+        }
+
+        if stopped {
             return Ok(());
         }
 
@@ -1121,6 +1467,62 @@ impl Agent {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Sent to the room when `!stop` ended its turn.
+const STOPPED_REPLY: &str = "⏹ Stopped.";
+/// Sent when `!stop` found no turn to end.
+const NOTHING_RUNNING: &str = "Nothing is running.";
+/// The result a tool call gets when `!stop` cut it off: every `tool_use`
+/// still owes the model a `tool_result`.
+const STOPPED_TOOL_RESULT: &str = "The user stopped this turn before the tool finished.";
+
+/// Sent to the room when `!reset` started its conversation over.
+const RESET_REPLY: &str = "🔄 Session reset.";
+
+/// Whether a room message is the reset word: `!reset` or `/reset`, alone,
+/// in any case.
+fn is_reset_word(content: &str) -> bool {
+    let word = content.trim();
+    word.eq_ignore_ascii_case("!reset") || word.eq_ignore_ascii_case("/reset")
+}
+
+/// Whether a room message is the stop word: `!stop` or `/stop`, alone,
+/// in any case. Anything more is an ordinary message.
+fn is_stop_word(content: &str) -> bool {
+    let word = content.trim();
+    word.eq_ignore_ascii_case("!stop") || word.eq_ignore_ascii_case("/stop")
+}
+
+/// A message waiting for the turn running in its conversation, with the
+/// profile it arrived under (`None` for one from the room itself).
+struct Queued {
+    incoming: crate::channel::IncomingMessage,
+    profile: Option<String>,
+    /// The session profile `profile` resolves to in this room.
+    resolved: String,
+}
+
+/// The turn running in one conversation: see `Agent::active_turns`.
+struct ActiveTurn {
+    /// The session profile the turn runs under.
+    resolved: String,
+    inbox: Vec<Queued>,
+    /// Cancelled to stop the turn.
+    cancel: tokio_util::sync::CancellationToken,
+    /// Set by `!reset`: the turn starts the room over once it has stopped.
+    reset_by_room: bool,
+}
+
+impl ActiveTurn {
+    fn new(resolved: String, inbox: Vec<Queued>) -> Self {
+        Self {
+            resolved,
+            inbox,
+            cancel: tokio_util::sync::CancellationToken::new(),
+            reset_by_room: false,
+        }
+    }
+}
 
 /// Build a user `ChatMessage` from incoming text + binary attachments.
 /// Attachments are base64-encoded and emitted as `ContentPart::Image` parts.
@@ -1582,6 +1984,31 @@ mod tests {
         (TestAgentHandles, crate::serve::ChatLog),
         Arc<crate::session::SessionStore>,
     ) {
+        let provider = crate::serve::StubProvider::new(responses);
+        let log = provider.call_log();
+        build_test_agent_on(Arc::new(provider), log, fail_first, custom, image_cache)
+    }
+
+    /// Like `build_test_agent_with_tools`, on a provider the test made —
+    /// a hanging one, say.
+    fn build_test_agent_with_provider(
+        provider: crate::serve::StubProvider,
+        custom: Option<(crate::config::Config, Arc<crate::tools::ToolSet>)>,
+    ) -> (TestAgentHandles, crate::serve::ChatLog) {
+        let log = provider.call_log();
+        build_test_agent_on(Arc::new(provider), log, false, custom, None).0
+    }
+
+    fn build_test_agent_on(
+        provider: Arc<dyn crate::provider::Provider>,
+        log: crate::serve::ChatLog,
+        fail_first: bool,
+        custom: Option<(crate::config::Config, Arc<crate::tools::ToolSet>)>,
+        image_cache: Option<Arc<crate::image_cache::ImageCache>>,
+    ) -> (
+        (TestAgentHandles, crate::serve::ChatLog),
+        Arc<crate::session::SessionStore>,
+    ) {
         let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
         let base = dir.path().to_path_buf();
 
@@ -1595,15 +2022,11 @@ api_key = "test"
 "#,
         );
 
-        let provider = crate::serve::StubProvider::new(responses);
-        let log = provider.call_log();
         // Registered under both names, as `ServeState::build_for_test_with`
         // does: the fallback path (no session_profile match) resolves the
         // built-in "anthropic" key.
-        let registry = crate::provider::registry::ProviderRegistry::for_test(
-            &["anthropic", "stub"],
-            Arc::new(provider),
-        );
+        let registry =
+            crate::provider::registry::ProviderRegistry::for_test(&["anthropic", "stub"], provider);
 
         let sent = Arc::new(Mutex::new(Vec::new()));
         let typing_started_after = Arc::new(Mutex::new(Vec::new()));
@@ -3049,32 +3472,17 @@ profile = "chat"
         );
     }
 
-    /// A message that arrives while a turn is running in the same room
-    /// waits for that turn to end. Both used to run at once on the one
-    /// shared history: on 2026-12-08 two turns interleaved their tool
-    /// rounds, compacted the same history twice, and answered twice.
+    /// A message that arrives while a turn is running in the same room is
+    /// read by that turn at its next round, not run beside it. Both used
+    /// to run at once on the one shared history: on 2026-12-08 two turns
+    /// interleaved their tool rounds, compacted the same history twice,
+    /// and answered twice. Then the second waited for the first to end,
+    /// which left no way to say "stop, we already know" mid-investigation.
     #[tokio::test]
-    async fn a_second_message_in_the_room_waits_for_the_turn_in_progress() {
-        use crate::provider::{ChatMessage, ContentPart};
-
-        let reply = |text: &str| crate::provider::ChatResponse {
-            prompt_usage: None,
-            text: Some(text.to_string()),
-            tool_calls: Vec::new(),
-            stop_reason: None,
-        };
+    async fn a_message_mid_turn_is_read_by_the_turn_in_progress() {
         let ((agent, _sent, _typing), log) = build_test_agent_with_tools(
             vec![
-                crate::provider::ChatResponse {
-                    prompt_usage: None,
-                    text: None,
-                    tool_calls: vec![crate::provider::ToolCall {
-                        id: "call-1".to_string(),
-                        name: "echo".to_string(),
-                        input: serde_json::json!({ "text": "ping" }),
-                    }],
-                    stop_reason: None,
-                },
+                tool_call("call-1", "echo", serde_json::json!({ "text": "ping" })),
                 reply("first done"),
                 reply("second done"),
             ],
@@ -3092,22 +3500,777 @@ profile = "chat"
         second.unwrap();
 
         let calls = log.messages();
-        let mentions = |messages: &[ChatMessage], needle: &str| {
-            messages.iter().any(|m| {
-                m.parts
-                    .iter()
-                    .any(|p| matches!(p, ContentPart::Text(t) if t.contains(needle)))
+        assert_eq!(
+            calls.len(),
+            2,
+            "one turn, two rounds; the third reply is never asked for"
+        );
+        assert!(
+            mentions(&calls[1], "first") && mentions(&calls[1], "second"),
+            "the second round sees both messages"
+        );
+    }
+
+    /// The deterministic form of the test above: a message sent while a
+    /// tool runs is in the very next provider call.
+    #[tokio::test]
+    async fn a_message_during_a_tool_is_read_next_round() {
+        let gate = GateTool::new();
+        let ((agent, sent, _typing), log) = build_test_agent_with_tools(
+            vec![
+                tool_call("call-1", "gate", serde_json::json!({})),
+                reply("done"),
+            ],
+            false,
+            Some(gate.custom()),
+        );
+
+        let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("first")));
+        gate.wait_started().await;
+        let mut late = incoming("late");
+        late.id = "m2".to_string();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            Arc::clone(&agent).handle_message(late),
+        )
+        .await
+        .expect("a queued message returns at once")
+        .unwrap();
+        gate.release();
+        turn.await.unwrap().unwrap();
+
+        let calls = log.messages();
+        assert_eq!(calls.len(), 2);
+        assert!(mentions(&calls[1], "late"));
+        assert_eq!(bodies(&sent), vec!["done".to_string()]);
+    }
+
+    /// The turn's record holds the room from entry to leave: a drain takes
+    /// what is queued without letting go, so a message arriving between
+    /// the last drain and the leave is still caught by the leave.
+    #[tokio::test]
+    async fn a_turn_holds_its_room_until_it_leaves() {
+        let (agent, _sent, _typing) = agent_with_scripted_provider(Vec::new());
+        let key = ("test-room".to_string(), None);
+
+        assert!(agent.enter_turn(&key, incoming("a"), None).await.is_some());
+        assert!(agent.enter_turn(&key, incoming("b"), None).await.is_none());
+
+        let late = agent.drain_inbox(&key).await;
+        assert_eq!(
+            late.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
+            vec!["b"]
+        );
+        assert!(agent.drain_inbox(&key).await.is_empty());
+        assert!(
+            agent.enter_turn(&key, incoming("c"), None).await.is_none(),
+            "the turn holds the room until it leaves"
+        );
+        agent.drain_inbox(&key).await;
+        agent.leave_and_redispatch(&key).await;
+        assert!(
+            agent.enter_turn(&key, incoming("d"), None).await.is_some(),
+            "the record is gone once the turn left with nothing unread"
+        );
+    }
+
+    /// A cancelled or reset-marked turn drains nothing: what it would
+    /// have taken lands in a history about to be dropped, so it stays
+    /// queued for the next turn instead.
+    #[tokio::test]
+    async fn a_cancelled_turn_drains_nothing() {
+        let (agent, _sent, _typing) = agent_with_scripted_provider(Vec::new());
+        let key = ("test-room".to_string(), None);
+
+        assert!(agent.enter_turn(&key, incoming("a"), None).await.is_some());
+        assert!(agent.enter_turn(&key, incoming("b"), None).await.is_none());
+
+        // A stop cancels the turn: its inbox stays put.
+        assert!(agent.stop_turn(&key).await);
+        assert!(
+            agent.drain_inbox(&key).await.is_empty(),
+            "a cancelled turn reads nothing"
+        );
+        assert!(
+            agent.enter_turn(&key, incoming("c"), None).await.is_none(),
+            "the cancelled turn still holds the room"
+        );
+
+        // A reset-marked turn likewise, even before its cancel lands.
+        let key2 = ("other-room".to_string(), None);
+        assert!(agent.enter_turn(&key2, incoming("d"), None).await.is_some());
+        agent.reset_by_room(&key2).await;
+        assert!(agent.drain_inbox(&key2).await.is_empty());
+        agent.leave_and_redispatch(&key2).await;
+    }
+
+    /// A message that arrives while a failing provider call is open is
+    /// never drained by that turn, so its error exit hands it on to a new
+    /// turn rather than dropping it.
+    #[tokio::test]
+    async fn messages_left_by_a_failed_turn_start_the_next_one() {
+        let ((agent, sent, _typing), log) =
+            build_test_agent_with_tools(vec![reply("second answered")], false, None);
+        let key = ("test-room".to_string(), None);
+
+        assert!(agent.enter_turn(&key, incoming("a"), None).await.is_some());
+        let mut queued = incoming("queued");
+        queued.id = "m2".to_string();
+        assert!(agent.enter_turn(&key, queued, None).await.is_none());
+        agent.leave_and_redispatch(&key).await;
+
+        wait_until(|| bodies(&sent).contains(&"second answered".to_string())).await;
+        let calls = log.messages();
+        assert_eq!(calls.len(), 1);
+        assert!(mentions(&calls[0], "queued"));
+    }
+
+    #[test]
+    fn stop_words_are_exact() {
+        assert!(super::is_stop_word("!stop"));
+        assert!(super::is_stop_word(" /STOP \n"));
+        assert!(!super::is_stop_word("stop"));
+        assert!(!super::is_stop_word("!stop now"));
+        assert!(!super::is_stop_word("please !stop"));
+    }
+
+    /// `!stop` while a tool runs ends the turn at once, and the history
+    /// the next turn reads still pairs the tool call with a result.
+    #[tokio::test]
+    async fn stop_mid_tool_leaves_paired_history() {
+        let gate = GateTool::new();
+        let ((agent, sent, _typing), log) = build_test_agent_with_tools(
+            vec![
+                tool_call("call-1", "gate", serde_json::json!({})),
+                reply("after"),
+                reply("ok"),
+            ],
+            false,
+            Some(gate.custom()),
+        );
+
+        let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("investigate")));
+        gate.wait_started().await;
+        let mut stop = incoming("!stop");
+        stop.id = "m2".to_string();
+        Arc::clone(&agent).handle_message(stop).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), turn)
+            .await
+            .expect("the stopped turn ends without the gate opening")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(bodies(&sent), vec!["⏹ Stopped.".to_string()]);
+        assert_eq!(log.messages().len(), 1);
+
+        let mut next = incoming("next");
+        next.id = "m3".to_string();
+        Arc::clone(&agent).handle_message(next).await.unwrap();
+        let calls = log.messages();
+        let history = calls.last().unwrap();
+        let result = history
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .find_map(|p| match p {
+                crate::provider::ContentPart::ToolResult {
+                    tool_use_id,
+                    content,
+                } if tool_use_id == "call-1" => Some(content.clone()),
+                _ => None,
+            })
+            .expect("the cut-off call has a result");
+        assert_eq!(
+            result,
+            "The user stopped this turn before the tool finished."
+        );
+        assert!(!mentions(history, "!stop"), "the stop word is not history");
+    }
+
+    /// A message queued before `!stop` is not swallowed by the stopping
+    /// turn: it starts the next turn instead, so nothing sent to the room
+    /// goes unanswered.
+    #[tokio::test]
+    async fn a_message_queued_before_the_stop_starts_the_next_turn() {
+        let gate = GateTool::new();
+        let ((agent, sent, _typing), log) = build_test_agent_with_tools(
+            vec![
+                tool_call("call-1", "gate", serde_json::json!({})),
+                reply("follow-up answered"),
+            ],
+            false,
+            Some(gate.custom()),
+        );
+
+        let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("first")));
+        gate.wait_started().await;
+        let mut queued = incoming("queued note");
+        queued.id = "m2".to_string();
+        Arc::clone(&agent).handle_message(queued).await.unwrap();
+        let mut stop = incoming("!stop");
+        stop.id = "m3".to_string();
+        Arc::clone(&agent).handle_message(stop).await.unwrap();
+        gate.release();
+        tokio::time::timeout(std::time::Duration::from_secs(10), turn)
+            .await
+            .expect("the stopped turn ends")
+            .unwrap()
+            .unwrap();
+
+        wait_until(|| bodies(&sent).contains(&"follow-up answered".to_string())).await;
+        let sent = bodies(&sent);
+        assert!(
+            sent.contains(&"⏹ Stopped.".to_string()),
+            "the stop is acknowledged: {sent:?}"
+        );
+        assert!(
+            sent.contains(&"follow-up answered".to_string()),
+            "the queued message is answered by the next turn: {sent:?}"
+        );
+        let calls = log.messages();
+        assert_eq!(calls.len(), 2, "one stopped turn, one follow-up turn");
+        assert!(
+            mentions(&calls[1], "queued note"),
+            "the queued message reaches the new turn"
+        );
+    }
+
+    /// `!stop` while the model is answering drops the provider call.
+    #[tokio::test]
+    async fn stop_during_the_provider_call() {
+        let (provider, hanging) = crate::serve::StubProvider::new_hanging();
+        let (agent, sent, _typing) = build_test_agent_with_provider(provider, None).0;
+
+        let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("investigate")));
+        crate::serve::HangingChat::wait_for(&hanging.entered, 1, "the provider call").await;
+        let mut stop = incoming("!stop");
+        stop.id = "m2".to_string();
+        Arc::clone(&agent).handle_message(stop).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), turn)
+            .await
+            .expect("the stopped turn ends")
+            .unwrap()
+            .unwrap();
+
+        crate::serve::HangingChat::wait_for(&hanging.dropped, 1, "the call to be dropped").await;
+        assert_eq!(bodies(&sent), vec!["⏹ Stopped.".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn stop_with_nothing_running() {
+        let ((agent, sent, _typing), log) = build_test_agent_with_tools(Vec::new(), false, None);
+
+        Arc::clone(&agent)
+            .handle_message(incoming("!stop"))
+            .await
+            .unwrap();
+
+        assert_eq!(bodies(&sent), vec!["Nothing is running.".to_string()]);
+        assert!(log.messages().is_empty());
+    }
+
+    /// `!stop` in one room leaves another room's turn alone.
+    #[tokio::test]
+    async fn stop_only_reaches_its_own_room() {
+        let gate = GateTool::new();
+        let ((agent, sent, _typing), _log) = build_test_agent_with_tools(
+            vec![
+                tool_call("call-1", "gate", serde_json::json!({})),
+                reply("done"),
+            ],
+            false,
+            Some(gate.custom()),
+        );
+
+        let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("investigate")));
+        gate.wait_started().await;
+        let mut stop = incoming("!stop");
+        stop.id = "m2".to_string();
+        stop.room_id = "other-room".to_string();
+        Arc::clone(&agent).handle_message(stop).await.unwrap();
+        gate.release();
+        turn.await.unwrap().unwrap();
+
+        let sent = sent.lock().unwrap();
+        let to = |room: &str| -> Vec<String> {
+            sent.iter()
+                .filter(|m| m.room_id == room)
+                .map(|m| m.content.clone())
+                .collect()
+        };
+        assert_eq!(to("other-room"), vec!["Nothing is running.".to_string()]);
+        assert_eq!(to("test-room"), vec!["done".to_string()]);
+    }
+
+    /// A panic inside a turn must not leave the room's record behind: the
+    /// old per-room lock was released on unwind, and a record that is not
+    /// would queue every later message forever.
+    #[tokio::test]
+    async fn a_panicking_turn_does_not_lock_the_room() {
+        struct PanicOnce(crate::serve::StubProvider, std::sync::atomic::AtomicBool);
+        #[async_trait::async_trait]
+        impl crate::provider::Provider for PanicOnce {
+            fn name(&self) -> &str {
+                "stub"
+            }
+            async fn chat(
+                &self,
+                system: Option<&str>,
+                messages: &[crate::provider::ChatMessage],
+                tools: Option<&[crate::provider::ToolSpec]>,
+            ) -> anyhow::Result<crate::provider::ChatResponse> {
+                if !self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    panic!("provider bug");
+                }
+                self.0.chat(system, messages, tools).await
+            }
+        }
+        let stub = crate::serve::StubProvider::new(vec![reply("ok")]);
+        let log = stub.call_log();
+        let provider = Arc::new(PanicOnce(stub, std::sync::atomic::AtomicBool::new(false)));
+        let ((agent, sent, _typing), _log) =
+            build_test_agent_on(provider, log, false, None, None).0;
+
+        let _ = tokio::spawn(Arc::clone(&agent).handle_message(incoming("first"))).await;
+        let mut second = incoming("second");
+        second.id = "m2".to_string();
+        let _ = Arc::clone(&agent).handle_message(second).await;
+
+        wait_until(|| bodies(&sent).contains(&"ok".to_string())).await;
+    }
+
+    /// A tool whose task panics still owes the model a `tool_result`:
+    /// the unpaired `tool_use` would make the next provider call in this
+    /// session reject the whole history.
+    #[tokio::test]
+    async fn a_panicked_tool_leaves_a_paired_history() {
+        struct PanicTool(crate::provider::ToolSpec);
+        #[async_trait::async_trait]
+        impl crate::tools::Tool for PanicTool {
+            fn spec(&self) -> &crate::provider::ToolSpec {
+                &self.0
+            }
+            async fn execute(&self, _: &serde_json::Value) -> anyhow::Result<String> {
+                panic!("tool blew up")
+            }
+        }
+        let config = crate::config::Config::parse_for_test(
+            r#"
+[anthropic]
+api_key = "test"
+"#,
+        );
+        let tools = Arc::new(crate::tools::ToolSet::new(
+            vec![Box::new(PanicTool(crate::provider::ToolSpec {
+                kind: crate::tools::ToolKind::Read,
+                group: None,
+                name: "panicker".into(),
+                description: "Panics.".into(),
+                input_schema: serde_json::json!({ "type": "object", "properties": {} }),
+            }))],
+            Vec::new(),
+            &crate::config::Config::for_test(),
+        ));
+        let ((agent, _sent, _typing), log) = build_test_agent_with_tools(
+            vec![
+                tool_call("call-1", "panicker", serde_json::json!({})),
+                reply("after the panic"),
+            ],
+            false,
+            Some((config, tools)),
+        );
+
+        Arc::clone(&agent)
+            .handle_message(incoming("go"))
+            .await
+            .unwrap();
+
+        let calls = log.messages();
+        assert_eq!(calls.len(), 2, "the turn continues after the panic");
+        let result = calls[1]
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .find_map(|p| match p {
+                crate::provider::ContentPart::ToolResult {
+                    tool_use_id,
+                    content,
+                } if tool_use_id == "call-1" => Some(content.clone()),
+                _ => None,
+            })
+            .expect("the panicked call has a result");
+        assert!(
+            result.contains("panicked"),
+            "the result says what happened: {result}"
+        );
+    }
+
+    /// A message queued while the last allowed round runs is not swallowed
+    /// by the round limit: it starts the next turn.
+    #[tokio::test]
+    async fn a_message_at_the_round_limit_starts_the_next_turn() {
+        let gate = GateTool::new();
+        let ((agent, sent, _typing), log) = build_test_agent_with_tools(
+            vec![
+                tool_call("call-1", "gate", serde_json::json!({})),
+                reply("answered"),
+            ],
+            false,
+            Some(gate.custom_with("[tools.tool_rounds]\nunattended = 1\n")),
+        );
+
+        let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("first")));
+        gate.wait_started().await;
+        let mut late = incoming("late");
+        late.id = "m2".to_string();
+        Arc::clone(&agent).handle_message(late).await.unwrap();
+        gate.release();
+        turn.await.unwrap().unwrap();
+
+        wait_until(|| bodies(&sent).contains(&"answered".to_string())).await;
+        let calls = log.messages();
+        assert!(mentions(calls.last().unwrap(), "late"));
+    }
+
+    /// The cron names the profile it runs under even when it is the
+    /// room's own, and the room can still steer that turn.
+    #[tokio::test]
+    async fn a_cron_heartbeat_is_steered_by_the_room() {
+        let gate = GateTool::new();
+        let ((agent, _sent, _typing), log) = build_test_agent_with_tools(
+            vec![
+                tool_call("call-1", "gate", serde_json::json!({})),
+                reply("done"),
+            ],
+            false,
+            Some(gate.custom()),
+        );
+
+        let beat = {
+            let agent = Arc::clone(&agent);
+            tokio::spawn(async move {
+                agent
+                    .trigger(
+                        "scan",
+                        "look around",
+                        "test-room",
+                        Some(crate::config::DEFAULT_PROFILE_NAME),
+                    )
+                    .await
             })
         };
-        assert_eq!(calls.len(), 3);
+        gate.wait_started().await;
+        let mut note = incoming("user note");
+        note.id = "m2".to_string();
+        Arc::clone(&agent).handle_message(note).await.unwrap();
+        gate.release();
+        beat.await.unwrap().unwrap();
+
+        let calls = log.messages();
+        assert_eq!(calls.len(), 2);
+        assert!(mentions(&calls[1], "user note"));
+    }
+
+    /// A tool that had already finished when `!stop` arrived keeps its real
+    /// result: telling the model a finished write never finished invites
+    /// it to write again.
+    #[tokio::test]
+    async fn a_tool_finished_before_the_stop_keeps_its_result() {
+        let gate = GateTool::new();
+        let mut both = tool_call("call-1", "gate", serde_json::json!({}));
+        both.tool_calls.push(crate::provider::ToolCall {
+            id: "call-2".to_string(),
+            name: "echo".to_string(),
+            input: serde_json::json!({ "text": "ping" }),
+        });
+        let ((agent, _sent, _typing), log) =
+            build_test_agent_with_tools(vec![both, reply("ok")], false, Some(gate.custom()));
+
+        let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("go")));
+        gate.wait_started().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let mut stop = incoming("!stop");
+        stop.id = "m2".to_string();
+        Arc::clone(&agent).handle_message(stop).await.unwrap();
+        turn.await.unwrap().unwrap();
+        let mut next = incoming("next");
+        next.id = "m3".to_string();
+        Arc::clone(&agent).handle_message(next).await.unwrap();
+
+        let calls = log.messages();
+        let result = calls
+            .last()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .find_map(|p| match p {
+                crate::provider::ContentPart::ToolResult {
+                    tool_use_id,
+                    content,
+                } if tool_use_id == "call-2" => Some(content.clone()),
+                _ => None,
+            })
+            .expect("call-2 has a result");
+        assert_eq!(result, "ping");
+    }
+
+    #[test]
+    fn reset_words_are_exact() {
+        assert!(super::is_reset_word("!reset"));
+        assert!(super::is_reset_word(" /RESET \n"));
+        assert!(!super::is_reset_word("reset"));
+        assert!(!super::is_reset_word("!reset please"));
+    }
+
+    /// `!reset` with nothing running starts the room's conversation over:
+    /// the next turn sees none of what came before, nor the command.
+    #[tokio::test]
+    async fn reset_when_idle_starts_the_room_over() {
+        let ((agent, sent, _typing), log) =
+            build_test_agent_with_tools(vec![reply("a"), reply("b")], false, None);
+
+        Arc::clone(&agent)
+            .handle_message(incoming("old topic"))
+            .await
+            .unwrap();
+        let mut reset = incoming("!reset");
+        reset.id = "m2".to_string();
+        Arc::clone(&agent).handle_message(reset).await.unwrap();
+        let mut next = incoming("new topic");
+        next.id = "m3".to_string();
+        Arc::clone(&agent).handle_message(next).await.unwrap();
+
+        assert_eq!(
+            bodies(&sent),
+            vec![
+                "a".to_string(),
+                "🔄 Session reset.".to_string(),
+                "b".to_string()
+            ]
+        );
+        let calls = log.messages();
+        let last = calls.last().unwrap();
+        assert!(!mentions(last, "old topic"));
+        assert!(!mentions(last, "!reset"));
+    }
+
+    /// `!reset` mid-turn — a turn stuck in a loop — stops it and starts the
+    /// room over once it has stopped.
+    #[tokio::test]
+    async fn reset_mid_turn_stops_and_starts_the_room_over() {
+        let gate = GateTool::new();
+        let ((agent, sent, _typing), log) = build_test_agent_with_tools(
+            vec![
+                tool_call("call-1", "gate", serde_json::json!({})),
+                reply("fresh"),
+            ],
+            false,
+            Some(gate.custom()),
+        );
+
+        let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("loop forever")));
+        gate.wait_started().await;
+        let mut reset = incoming("!reset");
+        reset.id = "m2".to_string();
+        Arc::clone(&agent).handle_message(reset).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), turn)
+            .await
+            .expect("the reset turn ends without the gate opening")
+            .unwrap()
+            .unwrap();
+        let mut next = incoming("new topic");
+        next.id = "m3".to_string();
+        Arc::clone(&agent).handle_message(next).await.unwrap();
+
+        assert_eq!(
+            bodies(&sent),
+            vec!["🔄 Session reset.".to_string(), "fresh".to_string()]
+        );
+        let calls = log.messages();
+        assert_eq!(calls.len(), 2);
+        assert!(!mentions(&calls[1], "loop forever"));
+    }
+
+    /// A message queued before `!reset` runs in the fresh session, not in
+    /// the one being torn down: the reset happens as the turn leaves, and
+    /// the queued message starts after it.
+    #[tokio::test]
+    async fn a_message_queued_before_the_reset_runs_in_the_new_session() {
+        let gate = GateTool::new();
+        let ((agent, sent, _typing), log) = build_test_agent_with_tools(
+            vec![
+                tool_call("call-1", "gate", serde_json::json!({})),
+                reply("fresh answer"),
+            ],
+            false,
+            Some(gate.custom()),
+        );
+
+        let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("old topic")));
+        gate.wait_started().await;
+        let mut queued = incoming("queued note");
+        queued.id = "m2".to_string();
+        Arc::clone(&agent).handle_message(queued).await.unwrap();
+        let mut reset = incoming("!reset");
+        reset.id = "m3".to_string();
+        Arc::clone(&agent).handle_message(reset).await.unwrap();
+        gate.release();
+        tokio::time::timeout(std::time::Duration::from_secs(10), turn)
+            .await
+            .expect("the reset turn ends")
+            .unwrap()
+            .unwrap();
+
+        wait_until(|| bodies(&sent).contains(&"fresh answer".to_string())).await;
+        let sent = bodies(&sent);
         assert!(
-            !mentions(&calls[1], "second"),
-            "the first turn's second round does not see the other message"
+            sent.contains(&"🔄 Session reset.".to_string()),
+            "the reset is acknowledged: {sent:?}"
+        );
+        let calls = log.messages();
+        assert_eq!(calls.len(), 2, "one reset turn, one fresh turn");
+        let fresh = &calls[1];
+        assert!(
+            mentions(fresh, "queued note"),
+            "the queued message runs in the new session"
         );
         assert!(
-            mentions(&calls[2], "first done"),
-            "the second turn starts after the first one answered"
+            !mentions(fresh, "old topic"),
+            "the new session carries none of the old history"
         );
+    }
+
+    /// A `!reset` that lands after the turn checked for one — while it is
+    /// finishing — is still carried out when the turn leaves.
+    #[tokio::test]
+    async fn a_reset_arriving_as_the_turn_ends_still_resets() {
+        let (agent, sent, _typing) = agent_with_scripted_provider(Vec::new());
+        let key = ("test-room".to_string(), None);
+
+        assert!(agent.enter_turn(&key, incoming("a"), None).await.is_some());
+        agent.reset_by_room(&key).await;
+        agent.leave_and_redispatch(&key).await;
+
+        assert_eq!(bodies(&sent), vec!["🔄 Session reset.".to_string()]);
+    }
+
+    fn reply(text: &str) -> crate::provider::ChatResponse {
+        crate::provider::ChatResponse {
+            prompt_usage: None,
+            text: Some(text.to_string()),
+            tool_calls: Vec::new(),
+            stop_reason: None,
+        }
+    }
+
+    fn tool_call(id: &str, name: &str, input: serde_json::Value) -> crate::provider::ChatResponse {
+        crate::provider::ChatResponse {
+            prompt_usage: None,
+            text: None,
+            tool_calls: vec![crate::provider::ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                input,
+            }],
+            stop_reason: None,
+        }
+    }
+
+    fn mentions(messages: &[crate::provider::ChatMessage], needle: &str) -> bool {
+        messages.iter().any(|m| {
+            m.parts
+                .iter()
+                .any(|p| matches!(p, crate::provider::ContentPart::Text(t) if t.contains(needle)))
+        })
+    }
+
+    fn bodies(sent: &Mutex<Vec<crate::channel::OutgoingMessage>>) -> Vec<String> {
+        sent.lock()
+            .unwrap()
+            .iter()
+            .map(|m| m.content.clone())
+            .collect()
+    }
+
+    /// Poll `done` every 5 ms, failing after ten seconds.
+    async fn wait_until(done: impl Fn() -> bool) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !done() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for the condition");
+    }
+
+    /// A tool that holds its round open until the test releases it, so a
+    /// test can act while a turn is provably inside a tool.
+    #[derive(Clone)]
+    struct GateTool {
+        spec: crate::provider::ToolSpec,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl GateTool {
+        fn new() -> Self {
+            Self {
+                spec: crate::provider::ToolSpec {
+                    kind: crate::tools::ToolKind::Read,
+                    group: None,
+                    name: "gate".into(),
+                    description: "Wait until released.".into(),
+                    input_schema: serde_json::json!({ "type": "object", "properties": {} }),
+                },
+                started: Arc::new(tokio::sync::Notify::new()),
+                release: Arc::new(tokio::sync::Notify::new()),
+            }
+        }
+
+        /// The test agent's config and a tool set of `echo` plus this gate.
+        fn custom(&self) -> (crate::config::Config, Arc<crate::tools::ToolSet>) {
+            self.custom_with("")
+        }
+
+        /// Same, with `extra` appended to the config.
+        fn custom_with(&self, extra: &str) -> (crate::config::Config, Arc<crate::tools::ToolSet>) {
+            let config = crate::config::Config::parse_for_test(&format!(
+                r#"
+[anthropic]
+api_key = "test"
+{extra}"#
+            ));
+            let tools = Arc::new(crate::tools::ToolSet::new(
+                vec![
+                    Box::new(crate::serve::EchoTool::new()),
+                    Box::new(self.clone()),
+                ],
+                Vec::new(),
+                &crate::config::Config::for_test(),
+            ));
+            (config, tools)
+        }
+
+        async fn wait_started(&self) {
+            tokio::time::timeout(std::time::Duration::from_secs(10), self.started.notified())
+                .await
+                .expect("the gate tool never started");
+        }
+
+        fn release(&self) {
+            self.release.notify_one();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tools::Tool for GateTool {
+        fn spec(&self) -> &crate::provider::ToolSpec {
+            &self.spec
+        }
+
+        async fn execute(&self, _: &serde_json::Value) -> anyhow::Result<String> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok("released".into())
+        }
     }
 
     /// `session_reset` starts the room over once the turn that called it

@@ -79,6 +79,8 @@ pub const CLOSED: &str = "sapphire-agent.acp.closed";
 #[derive(Clone, Default)]
 pub struct AcpTunnel {
     inner: Arc<Inner>,
+    /// Why there is no agent, on a server that came up without one.
+    agentless: crate::serve::agentless::Agentless,
 }
 
 #[derive(Default)]
@@ -125,6 +127,14 @@ fn failed(message: impl Into<String>) -> RpcError {
 }
 
 impl AcpTunnel {
+    /// A tunnel for a server that came up without an agent, and why.
+    pub fn agentless(agentless: crate::serve::agentless::Agentless) -> Self {
+        Self {
+            inner: Arc::new(Inner::default()),
+            agentless,
+        }
+    }
+
     /// Start answering [`OPEN`], with the agent now built.
     pub fn attach(&self, state: Arc<ServeState>) {
         if self.inner.state.set(state).is_err() {
@@ -164,10 +174,7 @@ impl AcpTunnel {
     /// whose peer has left does.
     async fn open(&self, peer: PeerHandle) -> std::result::Result<Value, RpcError> {
         let Some(state) = self.inner.state.get().cloned() else {
-            return Err(failed(
-                "the agent is still starting; try again once `sapphire-agent status` shows it \
-                 serving",
-            ));
+            return Err(self.agentless.unavailable());
         };
         let Some(profile) = state
             .config
@@ -757,6 +764,20 @@ mod tests {
         let editor = Editor::start(connected(&tunnel).await);
         let err = editor.relay.await.unwrap().unwrap_err();
         assert!(format!("{err:#}").contains("still starting"), "got {err:#}");
+    }
+
+    /// A server that came up without an agent answers with why, not with
+    /// "still starting" — the config it could not use is named.
+    #[tokio::test]
+    async fn an_agentless_server_names_the_config_that_failed() {
+        let tunnel = AcpTunnel::agentless(crate::serve::agentless::Agentless::without_agent(
+            "the server could not use its config (/nope/config.toml: No such file or directory)",
+        ));
+        let editor = Editor::start(connected(&tunnel).await);
+        let err = editor.relay.await.unwrap().unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("/nope/config.toml"), "got {err}");
+        assert!(!err.contains("still starting"), "got {err}");
     }
 
     /// One relay cannot write into another's conversation.

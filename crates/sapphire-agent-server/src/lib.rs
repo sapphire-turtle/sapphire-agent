@@ -49,6 +49,7 @@ mod subagent_cache;
 #[cfg(test)]
 mod test_support;
 mod timer;
+mod timer_config;
 mod tool_payload_cache;
 mod tools;
 mod voice;
@@ -380,6 +381,63 @@ fn verify_api_keys(
     }
 }
 
+/// Path of the config a Linux-shaped install would use, given a home:
+/// `<home>/.config/sapphire-agent/config.toml`.
+///
+/// `ProjectDirs` already puts the default there on Linux, so this only differs
+/// from [`Config::default_path`] on hosts whose default lives elsewhere —
+/// macOS (`~/Library/Application Support`) above all.
+fn linux_style_config_path(home: Option<&Path>) -> Option<PathBuf> {
+    let home = home.filter(|h| !h.as_os_str().is_empty())?;
+    Some(
+        home.join(".config")
+            .join("sapphire-agent")
+            .join("config.toml"),
+    )
+}
+
+/// The path to warn about, or `None` when there is nothing to say.
+///
+/// `config_path` is the config in use and `home` its home directory. A warning
+/// is owed when a config sits at the Linux-shaped path, that path is not the
+/// one in use, and the two are not the same file.
+///
+/// Same-file is checked by canonicalising both, because the same file spelled
+/// differently — a `./` in the middle, a symlinked home, a relative path — is
+/// not a stray, and saying so would be wrong.
+fn stray_config_path(config_path: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let stray = linux_style_config_path(home)?;
+    if !stray.is_file() {
+        return None;
+    }
+    let same = std::fs::canonicalize(&stray)
+        .ok()
+        .zip(std::fs::canonicalize(config_path).ok())
+        .is_some_and(|(a, b)| a == b);
+    (!same).then_some(stray)
+}
+
+/// Warn when a config is sitting where this host does not read it.
+///
+/// A config at a path nothing reads is the quiet kind of mistake: the server
+/// comes up, answers, and simply runs on different settings than the file the
+/// operator edited. Saying so at load time costs one line and names both
+/// paths. It is a warning, never an error — the config in use is the one that
+/// was asked for, and the other one may be intentional.
+fn warn_if_stray_config(config_path: &Path, home: Option<&Path>) {
+    let Some(stray) = stray_config_path(config_path, home) else {
+        return;
+    };
+    tracing::warn!(
+        "Config in use is {}, but a config also exists at {} which is not the one this host \
+         reads. Pass it explicitly (`sapphire-agent --config {} serve`) or move it to the path \
+         in use.",
+        config_path.display(),
+        stray.display(),
+        stray.display()
+    );
+}
+
 /// Load the layered config, refusing one that uses removed settings.
 fn load_config(
     config_path: &std::path::Path,
@@ -448,6 +506,10 @@ pub async fn acp_stdio() -> Result<()> {
 
 async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
     let config_path = config.unwrap_or_else(Config::default_path);
+    warn_if_stray_config(
+        &config_path,
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+    );
     // The framework's selected workspace decides which workspace the agent
     // serves; `workspace_dir` is only where a first start migrates it from.
     let selection = app_server::selection()?;
@@ -563,9 +625,15 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
 
     if config.timer.retired_presets.is_some() {
         tracing::warn!(
-            "Ignoring [[timer.preset]] in the config: timer presets moved to sapphire-timer, \
-             which the agent reaches through `[timer] server`. Recreate them there (its \
-             `preset_add` tool) and remove them from this file."
+            "Ignoring [[timer.preset]] in the config: timer presets are Markdown files now. \
+             Move each to <workspace>/timer/<name>.md (frontmatter `cycles` and `steps`) and \
+             remove it from this file."
+        );
+    }
+    if config.timer.server.is_some() {
+        tracing::warn!(
+            "Ignoring [timer] server in the config: the agent runs timers itself again, so \
+             it no longer follows a sapphire-timer server. Remove the setting."
         );
     }
 
@@ -704,31 +772,25 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
             )
             .await;
 
-            // ── Timer notifications (sapphire-timer over MCP) ───────────────
-            // The timer runs in the MCP server `[timer] server` names; the
-            // LLM drives it through that server's `mcp__<server>__timer_*`
-            // tools. The bridge records where each run was started from and
-            // announces its step / finish events there. The agent and
-            // serve_state refs are installed into the dispatcher below, once
-            // those exist (Weak both ways).
+            // ── Timer (single-slot, in memory) ──────────────────────────────
+            // Its tools are registered below; the agent and serve_state refs
+            // are installed into the dispatcher once those exist (Weak both
+            // ways).
             let timer_dispatch = timer::ChannelDispatch::new();
-            if let Some(server) = &config.timer.server {
-                match tool_set.mcp_client(server) {
-                    Some(client) => {
-                        timer::TimerBridge::new(Arc::clone(&timer_dispatch) as _).spawn(client)
-                    }
-                    None if config.tools.mcp_servers.iter().any(|s| &s.name == server) => {
-                        tracing::warn!(
-                            "[timer] server '{server}' did not connect at start-up; timer \
-                             notifications are off until the agent restarts"
-                        )
-                    }
-                    None => tracing::warn!(
-                        "[timer] server '{server}' names no entry in [[tools.mcp_servers]]; \
-                         timer notifications are off"
-                    ),
-                }
-            }
+            let timer_manager = timer::TimerManager::new(Arc::clone(&timer_dispatch) as _);
+            tools::timer_tools::register_timer_tools(
+                &tool_set,
+                Arc::clone(&timer_manager),
+                &workspace_dir,
+            )
+            .await;
+            tools::config_tools::register_timer_config(
+                &tool_set,
+                &workspace_dir,
+                config.clone(),
+                Arc::clone(&ws_state),
+            )
+            .await;
 
             // ── Subagents ─────────────────────────────────────────────────
             // Loaded from `<workspace>/agents/*.md` — same shape as
@@ -1178,7 +1240,7 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                     Some(Arc::clone(&channel_session_store)),
                 )
                 .with_placement(Arc::clone(&placement))
-                .spawn();
+                .spawn(placement.runs_background().await);
             } else {
                 tracing::info!("Autonomous sessions disabled by config");
             }
@@ -2163,6 +2225,7 @@ fn migrate_pre_namespace_layout(workspace_dir: &std::path::Path) -> anyhow::Resu
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     /// R1: a heartbeat/autonomous task names the profile that governs its run. An
@@ -2712,6 +2775,58 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(ns.join("cross-device/uuid-text.jsonl")).unwrap(),
             "pre-existing"
+        );
+    }
+
+    #[test]
+    fn a_stray_linux_shaped_config_is_named_when_the_default_lives_elsewhere() {
+        let home = tempfile::tempdir().unwrap();
+        let stray = home
+            .path()
+            .join(".config")
+            .join("sapphire-agent")
+            .join("config.toml");
+        std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+        std::fs::write(&stray, "").unwrap();
+
+        // The config in use, at a path this host would not default to.
+        let in_use = home.path().join("Library").join("config.toml");
+        std::fs::create_dir_all(in_use.parent().unwrap()).unwrap();
+        std::fs::write(&in_use, "").unwrap();
+
+        // The stray is named, and it is the Linux-shaped one.
+        assert_eq!(
+            stray_config_path(&in_use, Some(home.path())).as_deref(),
+            Some(stray.as_path())
+        );
+        // No home: nothing to compare against.
+        assert_eq!(stray_config_path(&in_use, None), None);
+    }
+
+    #[test]
+    fn the_config_in_use_is_never_its_own_stray() {
+        let home = tempfile::tempdir().unwrap();
+        let stray = home
+            .path()
+            .join(".config")
+            .join("sapphire-agent")
+            .join("config.toml");
+        std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+        std::fs::write(&stray, "").unwrap();
+
+        // Reading the Linux path is the normal case on Linux, not a stray one.
+        assert_eq!(stray_config_path(&stray, Some(home.path())), None);
+        // The same file spelled differently is the same file.
+        let spelled_differently = stray.parent().unwrap().join(".").join("config.toml");
+        assert_eq!(
+            stray_config_path(&spelled_differently, Some(home.path())),
+            None
+        );
+        // Nothing at the Linux path: nothing to warn about.
+        std::fs::remove_file(&stray).unwrap();
+        assert_eq!(
+            stray_config_path(&home.path().join("other.toml"), Some(home.path())),
+            None
         );
     }
 }

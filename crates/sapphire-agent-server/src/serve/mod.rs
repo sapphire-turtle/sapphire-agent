@@ -17,6 +17,7 @@ pub mod acp;
 pub mod acp_mcp;
 pub mod acp_permissions;
 pub mod acp_tunnel;
+pub mod agentless;
 pub mod avatar_ipc;
 pub mod chat_ipc;
 
