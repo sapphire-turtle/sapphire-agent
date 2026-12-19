@@ -73,6 +73,10 @@ pub enum Role {
 /// Asks the framework where this host stands.
 pub struct Placement {
     synced: Option<Synced>,
+    /// What [`Placement::role`] answers without asking anything, for the
+    /// test seam of [`Placement::for_test_role`]. `None` on every host
+    /// built by `alone` or `synced`, whose role the runtime decides.
+    fixed: Option<Role>,
 }
 
 struct Synced {
@@ -83,19 +87,42 @@ struct Synced {
 impl Placement {
     /// A host with no sync: it runs everything.
     pub fn alone() -> Arc<Placement> {
-        Arc::new(Placement { synced: None })
+        Arc::new(Placement {
+            synced: None,
+            fixed: None,
+        })
     }
 
     /// A host whose workspace `root` may be synced through `runtime`.
     pub fn synced(runtime: Arc<SyncRuntime>, root: PathBuf) -> Arc<Placement> {
         Arc::new(Placement {
             synced: Some(Synced { runtime, root }),
+            fixed: None,
+        })
+    }
+
+    /// A host whose role is always `fixed`, with no sync runtime behind it.
+    ///
+    /// Tests only: a test that wants a secondary host would otherwise have
+    /// to stand up a real `SyncRuntime`, a device ledger and an election to
+    /// get one, which says nothing more about the code under test than the
+    /// role it hands back. The production path is untouched — `role` still
+    /// asks the runtime for every host built by [`Placement::alone`] or
+    /// [`Placement::synced`].
+    #[cfg(test)]
+    pub(crate) fn for_test_role(fixed: Role) -> Arc<Placement> {
+        Arc::new(Placement {
+            synced: None,
+            fixed: Some(fixed),
         })
     }
 
     /// This host's role now. Asks the sync runtime each time: sync can be turned
     /// on or off, and the primary re-elected, while the agent runs.
     pub async fn role(&self) -> Role {
+        if let Some(fixed) = &self.fixed {
+            return fixed.clone();
+        }
         let Some(s) = &self.synced else {
             return Role::Alone;
         };
@@ -730,6 +757,37 @@ mod tests {
 
         assert!(publish_claim(tmp.path(), &me, &[]).unwrap(), "removed");
         assert!(read_claims(tmp.path()).is_empty());
+    }
+
+    /// The test seam answers with the role it was built with, and does not
+    /// need a sync runtime to do it.
+    #[tokio::test]
+    async fn for_test_role_answers_with_the_role_it_was_given() {
+        let me = dev("laptop");
+        let desk = dev("desk");
+        let p = Placement::for_test_role(Role::Member {
+            me: Some(me.clone()),
+            primary: false,
+            primary_device: Some(desk.clone()),
+            peers: vec![me.clone(), desk.clone()],
+        });
+        assert_eq!(
+            p.role().await,
+            Role::Member {
+                me: Some(me.clone()),
+                primary: false,
+                primary_device: Some(desk.clone()),
+                peers: vec![me, desk],
+            },
+            "the role comes back as given"
+        );
+        assert!(!p.runs_background().await, "a secondary runs no background");
+        assert!(
+            Placement::for_test_role(Role::Alone)
+                .runs_background()
+                .await,
+            "an unsynced host runs everything"
+        );
     }
 
     #[test]
