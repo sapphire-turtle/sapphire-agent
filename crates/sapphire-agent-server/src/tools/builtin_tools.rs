@@ -2499,6 +2499,7 @@ mod refresh_system_prompt_tests {
 #[cfg(test)]
 mod session_routing_tests {
     use super::*;
+    use crate::test_support::test_cache_dir;
     use crate::tools::acp_client::{AcpClient, scope_acp_client, tests::FakeClient};
     use sapphire_framework::workspace::{AppContext, Workspace};
 
@@ -2514,8 +2515,7 @@ mod session_routing_tests {
         // reads it to compute the workspace's cache path. First writer
         // wins and later calls are ignored, so calling it here every time
         // is safe.
-        TEST_CTX
-            .set_cache_dir(std::env::temp_dir().join("sapphire-agent-builtin-tools-test-cache"));
+        TEST_CTX.set_cache_dir(test_cache_dir("sapphire-agent-builtin-tools-test-cache"));
         // Leaked on purpose: this is a test binary and the OS reclaims the
         // directory when it exits.
         let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));

@@ -191,7 +191,20 @@ pub async fn serve_without_agent(
     // Read from the config when asked: while it does not load, no room
     // profile is offered as a key profile.
     let profiles = crate::device_auth::configured_key_profiles(Some(host_config.to_owned()));
-    let (server, _sync) = with_sync(build(edition).key_profiles(profiles));
+    // The agent-backed methods are registered too, so `acp` / `chat` / the
+    // desktop are answered with the reason rather than a method that does
+    // not exist, and `status` says the agent is not running.
+    let agentless = crate::serve::agentless::Agentless::without_agent(
+        crate::serve::agentless::config_reason(APP_CTX.app_name, host_config, &error),
+    );
+    let acp = crate::serve::acp_tunnel::AcpTunnel::agentless(agentless.clone());
+    let chat = crate::serve::chat_ipc::ChatTunnel::agentless(agentless);
+    let rows = chat.status_rows();
+    let server = build(edition)
+        .key_profiles(profiles)
+        .status_rows(std::sync::Arc::new(move || rows.clone()))
+        .extend(move |router| chat.router(acp.router(router)));
+    let (server, _sync) = with_sync(server);
     let host = Arc::clone(server.host());
     let server_task = {
         let shutdown = shutdown.clone();

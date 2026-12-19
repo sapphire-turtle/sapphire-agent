@@ -164,8 +164,7 @@ pub struct Config {
     /// satellite regardless of which session profile they connect to.
     #[serde(default)]
     pub voice: VoiceConfig,
-    /// Which MCP server is the timer (sapphire-timer), for announcing its
-    /// events. Presets live in sapphire-timer.
+    /// Retired: accepted so an old config loads (see [`TimerConfig`]).
     #[serde(default)]
     pub timer: TimerConfig,
     /// Ambient (always-on) audio capture ingest configuration.
@@ -1065,6 +1064,25 @@ pub struct AdminToolsConfig {
     pub legacy_rooms: Vec<String>,
 }
 
+/// How a `[tools.<sub>]` fragment is read when it is deserialized on its own.
+///
+/// A document's root table *is* the struct being deserialized, so a root key
+/// names one of its fields and nothing above it has to exist. `[subagent]`
+/// parsed into this struct reads the `subagent` field. `[tools.subagent]`
+/// parsed into it does not: `tools` is not a field of `ToolsConfig`, so serde
+/// takes the whole-struct default path and every nested field keeps its
+/// default — no error, the section simply looks absent. The same document
+/// into [`Config`] reads it, because `tools` *is* a field of `Config`.
+///
+/// The rule: **a fragment is read by the struct it was written for, and it is
+/// given the fragment's body, not the table header.** Parse the inner struct
+/// (`SubagentConfig` for `[subagent]`) with the keys underneath it, or parse
+/// the owner with the parent table present. The config tests pin both shapes
+/// (`a_single_level_fragment_is_read_by_the_struct_it_names` and
+/// `a_two_level_fragment_is_read_by_the_owner_and_dropped_by_the_nested`), so
+/// the difference lives in the tree rather than in an issue. This bit #447
+/// while landing #445.
+///
 /// Configuration for built-in tools.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct ToolsConfig {
@@ -1083,6 +1101,9 @@ pub struct ToolsConfig {
     /// Host-level switch for the skill tools. See [`SkillsToolConfig`].
     #[serde(default)]
     pub skills: SkillsToolConfig,
+    /// Knobs for the `page_fetch` tool. See [`PageFetchConfig`].
+    #[serde(default)]
+    pub page_fetch: PageFetchConfig,
     /// How many tool rounds one turn may spend. See [`ToolRounds`].
     #[serde(default)]
     pub tool_rounds: ToolRounds,
@@ -1187,6 +1208,44 @@ impl Default for SubagentConfig {
 pub struct ToolGroupConfig {
     #[serde(default)]
     pub enabled: bool,
+}
+
+/// `[tools.page_fetch]` — knobs for the `page_fetch` tool (issue #266).
+///
+/// The tool itself is ungrouped and `ToolKind::Fetch` — the permission
+/// gate already treats that kind as safe — so these are not access
+/// controls, only the fetch's own bounds. Whether the tool is registered
+/// at all follows the `fs` group's host switch: it is the read-permission
+/// alternative to `curl`, so it belongs where reading does.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct PageFetchConfig {
+    /// Body bytes read from the response before the tool stops. The
+    /// tool result is capped again at the shared `OUTPUT_CAP_BYTES`;
+    /// this bounds what the network read itself costs.
+    pub max_bytes: usize,
+    /// Request timeout for the whole fetch, redirects included.
+    pub timeout_secs: u64,
+    /// User-Agent sent with the request.
+    pub user_agent: String,
+    /// Allow fetching addresses that are private (LAN, CGNAT, ULA) —
+    /// for self-hosted dashboards and local docs. Off by default, so
+    /// the tool cannot scan the agent's own network through a public
+    /// hostname. Loopback and link-local stay refused either way:
+    /// nothing legitimate on the web serves from the agent's own
+    /// machine.
+    pub allow_private: bool,
+}
+
+impl Default for PageFetchConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: 512 * 1024,
+            timeout_secs: 30,
+            user_agent: "sapphire-agent/page_fetch".to_string(),
+            allow_private: false,
+        }
+    }
 }
 
 /// Host-level enable switch for the skill tools (`[tools.skills]`).
@@ -1579,20 +1638,15 @@ fn default_preserve_recent() -> usize {
 // Digest config
 // ---------------------------------------------------------------------------
 
-/// Timer notifications. The timer itself runs in sapphire-timer, reached as
-/// one of `[[tools.mcp_servers]]`; this names which one, so the agent can
-/// announce its step and finish events on the channel each timer was set
-/// from.
+/// `[timer]`, retired. The agent runs its timer itself and reads presets
+/// from `<workspace>/timer/*.md`; both keys are accepted only so an old
+/// config still loads, and start-up warns that each is ignored.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct TimerConfig {
-    /// Name of the `[[tools.mcp_servers]]` entry that is a sapphire-timer
-    /// server. Unset: no timer notifications (the server's tools, if
-    /// configured, still work).
-    #[serde(default)]
+    /// The sapphire-timer MCP server the agent used to follow.
+    #[serde(default, skip_serializing)]
     pub server: Option<String>,
-    /// `[[timer.preset]]` from before presets moved to sapphire-timer.
-    /// Accepted so an old config still loads, never used: start-up warns
-    /// that it is ignored.
+    /// `[[timer.preset]]`, from before presets were Markdown files.
     #[serde(default, rename = "preset", skip_serializing)]
     pub retired_presets: Option<toml::Value>,
 }
@@ -2931,6 +2985,67 @@ impl Config {
 mod tests {
     use super::*;
 
+    // #447: how deep a nested `[tools.<sub>]` fragment is read. A document's
+    // root table *is* the struct being deserialized, so a root key names one
+    // of its fields and nothing above it has to exist. `[subagent]` into
+    // `ToolsConfig` works that way. `[tools.subagent]` into it does not: the
+    // root key names a table `ToolsConfig` has no field for, so serde takes
+    // the whole-struct default path and every nested field keeps its default
+    // — no error, the section simply looks absent. The same document into the
+    // full `Config` reads it, because `tools` *is* a field of `Config`. Both
+    // shapes are pinned below so the rule lives in the tree rather than in
+    // the issue.
+    // ---------------------------------------------------------------------
+
+    /// One level down the root key is read. `[subagent]` into `ToolsConfig`
+    /// names the `subagent` field directly: the root table *is* the struct
+    /// being deserialized, so no intermediate table has to exist. A test that
+    /// parses a fragment this way is reading what it wrote.
+    #[test]
+    fn a_single_level_fragment_is_read_by_the_struct_it_names() {
+        let tools: crate::config::ToolsConfig =
+            toml::from_str("[subagent]\nmax_depth = 3\n").unwrap();
+        assert_eq!(tools.subagent.max_depth, 3);
+    }
+
+    /// Two levels down the shape is read by the struct that owns the field
+    /// and dropped by the struct one level below it.
+    ///
+    /// `[tools.subagent]` into `Config` works: `tools` is a field of `Config`,
+    /// so the root key names it and the nested table is found under it.
+    /// The same document into `ToolsConfig` does not — `tools` is not a field
+    /// of `ToolsConfig`, so serde takes the whole-struct default path and
+    /// every nested field keeps its default (`max_depth` 2,
+    /// `turn_timeout_secs` 3600). No error either way; the section simply
+    /// looks absent. That asymmetry is #447: a test written the natural way
+    /// against the parent struct asserts a default and passes for the wrong
+    /// reason.
+    #[test]
+    fn a_two_level_fragment_is_read_by_the_owner_and_dropped_by_the_nested() {
+        // The owner reads it.
+        let whole: crate::config::Config =
+            toml::from_str("[tools]\n[tools.subagent]\nmax_depth = 3\n").unwrap();
+        assert_eq!(whole.tools.subagent.max_depth, 3);
+
+        // The struct one level down does not.
+        let fragment: crate::config::ToolsConfig =
+            toml::from_str("[tools.subagent]\nmax_depth = 3\n").unwrap();
+        assert_eq!(
+            fragment.subagent,
+            crate::config::SubagentConfig::default(),
+            "`tools` is not a field of `ToolsConfig`, so the section reads as absent"
+        );
+        assert_eq!(fragment.subagent.turn_timeout_secs, 3600);
+
+        // The rule to follow when testing a nested section: parse the struct
+        // the fragment was written for, and give it the fragment's *body*,
+        // not the table header — a root key `[subagent]` names a table the
+        // struct has no field for, exactly as `[tools.subagent]` does one
+        // level up.
+        let inner: crate::config::SubagentConfig = toml::from_str("max_depth = 3\n").unwrap();
+        assert_eq!(inner.max_depth, 3);
+    }
+
     /// A room block declares the profile without changing the subscription.
     #[test]
     fn a_room_block_is_what_names_the_session_profile() {
@@ -3081,6 +3196,37 @@ profile = "chat"
         assert!(config_layer::path_allowed(&["tools", "mcp_servers"]));
         assert!(config_layer::path_allowed(&["permission_profile"]));
         assert!(config_layer::path_allowed(&["session_profile"]));
+    }
+
+    /// `page_fetch`'s private-range opt-in is host-only: it decides what
+    /// counts as the agent's own network *on this machine*. The rest of
+    /// `[tools.page_fetch]` stays synced, because those bound the fetch's
+    /// cost rather than what it may reach.
+    #[test]
+    fn page_fetch_allow_private_stays_host_only() {
+        assert!(
+            !config_layer::path_allowed(&["tools", "page_fetch", "allow_private"]),
+            "a synced file must not widen what page_fetch may reach"
+        );
+        // The cost knobs are not: they bound spend, not reach.
+        assert!(config_layer::path_allowed(&[
+            "tools",
+            "page_fetch",
+            "max_bytes"
+        ]));
+        assert!(config_layer::path_allowed(&[
+            "tools",
+            "page_fetch",
+            "timeout_secs"
+        ]));
+        assert!(config_layer::path_allowed(&[
+            "tools",
+            "page_fetch",
+            "user_agent"
+        ]));
+        // The tool's own table is not host-only as a whole — only the one
+        // leaf that decides reach.
+        assert!(config_layer::path_allowed(&["tools", "page_fetch"]));
     }
 
     #[test]
@@ -4586,8 +4732,8 @@ reasoning_effort = "low"
         assert_eq!(loaded.config.session_profiles["default"].profile, "local");
     }
 
-    /// An old config with `[[timer.preset]]` still loads. The presets moved
-    /// to sapphire-timer; they are kept aside (start-up warns about them
+    /// An old config with `[timer] server` and `[[timer.preset]]` still
+    /// loads. Neither is used any more; they are kept aside (start-up warns about them
     /// once, by name) rather than reported as unknown keys one by one.
     #[test]
     fn retired_timer_presets_load_and_are_set_aside() {
@@ -5103,6 +5249,59 @@ model = "m"
         assert!(cfg.permission_profile("chat").tools.is_empty());
         assert!(!cfg.permission_profile("default").lists(ToolGroup::Shell));
         assert!(cfg.permission_profile("default").lists(ToolGroup::Mcp));
+    }
+
+    /// `[tools.page_fetch]` reads from TOML, and an absent section falls
+    /// back to the defaults: 512 KiB, 30 s, private ranges refused.
+    ///
+    /// The fragment is parsed into `PageFetchConfig` itself. Parsing the
+    /// root-level `[tools.page_fetch]` path into `ToolsConfig` reads
+    /// nothing — the nested header reopens the root `tools` table, so
+    /// `page_fetch` lands beside the real field and is dropped silently
+    /// (issue #447). The nested path works once the document has the
+    /// parent table as its own table, which is what a real config.toml
+    /// always has.
+    #[test]
+    fn page_fetch_config_defaults_and_toml() {
+        // Defaults with the section absent. The document is empty, not
+        // `[tools]`: a bare `[tools]` header reopens the root tools table
+        // and the fragment parses into nothing (the #447 trap) — the
+        // section's own path is what the third block below covers.
+        let tools: crate::config::ToolsConfig = toml::from_str("").unwrap();
+        assert_eq!(tools.page_fetch.max_bytes, 512 * 1024);
+        assert_eq!(tools.page_fetch.timeout_secs, 30);
+        assert!(!tools.page_fetch.allow_private);
+        assert_eq!(tools.page_fetch.user_agent, "sapphire-agent/page_fetch");
+
+        // The section's own fields, parsed into the struct itself.
+        let page_fetch: crate::config::PageFetchConfig = toml::from_str(
+            r#"max_bytes = 4096
+allow_private = true
+user_agent = "test/1"
+"#,
+        )
+        .unwrap();
+        assert_eq!(page_fetch.max_bytes, 4096);
+        assert!(page_fetch.allow_private);
+        assert_eq!(page_fetch.user_agent, "test/1");
+        // Untouched fields keep their defaults.
+        assert_eq!(page_fetch.timeout_secs, 30);
+
+        // The nested path, read through the whole config where the
+        // parent table is a table of its own.
+        let cfg: crate::config::Config = toml::from_str(
+            r#"[anthropic]
+api_key = "test"
+
+[tools.page_fetch]
+max_bytes = 8192
+allow_private = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.tools.page_fetch.max_bytes, 8192);
+        assert!(cfg.tools.page_fetch.allow_private);
+        assert_eq!(cfg.tools.page_fetch.timeout_secs, 30);
     }
 
     /// Skills follow the session's permission profile, not its memory

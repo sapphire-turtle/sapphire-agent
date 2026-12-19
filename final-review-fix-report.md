@@ -68,3 +68,46 @@ build、provider テスト、全体テストのログに `warning:` / `error:` �
 - `final-review-fix-report.md`（本セクション）
 
 production の挙動・API は不変。Linux の非 UTF-8 回帰検証を失わず、共通検証を独立して残した。macOS/Windows の実行はこの環境では未実施であり、CI での確認が必要。その他の懸念なし。
+
+---
+
+# PR #455 — agentless reason + stray-config warning (rounds 4–5)
+
+Branch `maintain/sapphire-agent-agentless-error`, base `22fba65`.
+
+## Round 4 — the reason kept the wrapper's wording
+
+`config_reason` took the first chain layer that was non-empty after the path
+was stripped, which is the wrapper's own wording, so a missing config read as
+"Failed to load config from" with the real cause gone. It now takes the last
+layer, and the test builds real chains (inner layer + wrapper) rather than flat
+errors, so it pins the behaviour.
+
+## Round 5 — the stray-config check
+
+- The check moved `HOME` in tests, which is process-global and races every
+  other test that resolves `~`. It is now a pure `stray_config_path(config_path,
+  home)`; production reads `HOME` once at the call site. The `home_lock` helper
+  and the two `attachment_tools` lock blocks are gone.
+- Same-file is compared by canonicalising both paths, so the same config spelled
+  with a `./` or a `..` is not called a stray.
+- The suggested command was `sapphire-agent serve --config X`, which clap
+  rejects (`--config` is a top-level option). Now `sapphire-agent --config X serve`.
+- `config_reason` skips a chain layer emptied by the path strip, and names the
+  app in the `acp`/`chat` clause instead of hardcoding `sapphire-agent`.
+- Doc link fixed to `Agentless::without_agent`.
+- New test: avatar methods on an agentless tunnel (`avatar_manifest` and the
+  separately-wired `avatar_install_default`) carry the reason, not "still
+  starting".
+
+## Verification (Linux, before commit)
+
+| command | result |
+| --- | --- |
+| `cargo test -p sapphire-agent-server --lib` | 1451 passed; 0 failed |
+| `cargo clippy -p sapphire-agent-server --all-targets` | 0 warnings |
+| `cargo fmt --check -p sapphire-agent-server` | clean |
+
+Re-review of the round confirmed all eight findings addressed and found no new
+breakage. One theoretical residual: if every layer of an error chain strips to
+empty, the fallback re-prints the path; no current code path produces that.

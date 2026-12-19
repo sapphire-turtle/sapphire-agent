@@ -10,10 +10,12 @@ pub mod builtin_tools;
 pub mod client_exec;
 pub mod client_tools;
 pub mod config_tools;
+pub mod page_tools;
 pub mod policy;
 pub mod session_tools;
 pub mod skill_tools;
 pub mod subagent;
+pub mod timer_tools;
 pub mod workspace_tools;
 
 use crate::config::{Config, McpServerConfig, ToolGroup};
@@ -248,6 +250,7 @@ impl ToolSet {
     }
 
     /// The connected client for the MCP server called `name`, if it connected.
+    #[allow(dead_code)] // No caller since the timer moved back into the agent.
     pub fn mcp_client(&self, name: &str) -> Option<Arc<McpClient>> {
         self.mcp_clients.iter().find(|c| c.name() == name).cloned()
     }
@@ -374,6 +377,17 @@ pub async fn default_tool_set(
         tools.push(Box::new(ShellTool::new(workspace_root.clone())));
     }
 
+    // `page_fetch` (#266): ungrouped like `web_search`, `ToolKind::Fetch`
+    // — the permission gate already treats it as safe. Registered where
+    // the `fs` group is, because it is the read-permission alternative to
+    // `curl`. Its SSRF guards (scheme allowlist, address pinning, private
+    // ranges) live in `page_tools`.
+    if config.group_enabled(ToolGroup::Fs) {
+        tools.push(Box::new(page_tools::PageFetchTool::new(
+            config.tools.page_fetch.clone(),
+        )));
+    }
+
     if let Some(key) = tavily_api_key {
         tools.push(Box::new(WebSearchTool::new(key)));
     }
@@ -411,8 +425,13 @@ pub async fn default_tool_set(
 
 /// Tools that reach out to the internet. Offered unless the session
 /// profile sets `outbound_tools = false`.
-pub(crate) const OUTBOUND_TOOLS: &[&str] =
-    &["web_search", "weather", "skill_install", "skill_update"];
+pub(crate) const OUTBOUND_TOOLS: &[&str] = &[
+    "web_search",
+    "weather",
+    "page_fetch",
+    "skill_install",
+    "skill_update",
+];
 
 /// The tool that talks to a configured remote agent.
 pub(crate) const A2A_SEND_TOOL: &str = "a2a_send";
@@ -510,6 +529,7 @@ pub(crate) fn truncate_output(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::test_cache_dir;
     use sapphire_framework::workspace::{AppContext, Workspace, WorkspaceState};
 
     static TEST_CTX: AppContext = AppContext::new("sapphire-agent").allow_external_paths();
@@ -521,13 +541,21 @@ mod tests {
         // silently ignores later calls, so it is safe to call on every
         // invocation of this helper (matches sapphire-framework's own
         // workspace_state.rs test pattern).
-        TEST_CTX.set_cache_dir(std::env::temp_dir().join("sapphire-agent-tools-test-cache"));
+        TEST_CTX.set_cache_dir(test_cache_dir("sapphire-agent-tools-test-cache"));
         // Leaked on purpose: this is a test binary and the OS reclaims
         // the directory when it exits.
         let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
         std::fs::create_dir_all(dir.path().join(".sapphire-agent")).unwrap();
         let ws = Workspace::from_root(&TEST_CTX, dir.path()).unwrap();
         Arc::new(WorkspaceState::open(ws).unwrap())
+    }
+
+    /// A timer dispatcher that throws its messages away: these tests are
+    /// about registration, not about what a fired timer says.
+    struct NullDispatch;
+
+    impl crate::timer::TimerDispatch for NullDispatch {
+        fn dispatch(&self, _: &str, _: &str, _: &crate::timer::TimerOrigin) {}
     }
 
     /// Every ungrouped tool that is neither outbound nor a private read,
@@ -546,6 +574,11 @@ mod tests {
         "skill",
         "skill_uninstall",
         "subagent",
+        "timer_set",
+        "timer_preset",
+        "timer_cancel",
+        "timer_status",
+        "timer_config",
     ];
 
     #[test]
@@ -680,6 +713,10 @@ mod tests {
         tools
             .register_tool(Box::new(ambient_tools::SpeakerPromoteTool::new(ambient)))
             .await;
+        // The timer tools, registered by `lib.rs` beside the default set.
+        let timer_manager = crate::timer::TimerManager::new(Arc::new(NullDispatch));
+        timer_tools::register_timer_tools(&tools, timer_manager, &ws.workspace.root).await;
+        config_tools::register_timer_config(&tools, &ws.workspace.root, cfg, Arc::clone(&ws)).await;
         let names: Vec<String> = tools.entries().await.into_iter().map(|(n, _)| n).collect();
         for expected in PRIVATE_READ_TOOLS.iter().chain(["skill_uninstall"].iter()) {
             assert!(
@@ -768,6 +805,10 @@ mod tests {
         tools
             .register_tool(Box::new(subagent::SubagentTool::new(vec![], false)))
             .await;
+        let timer_manager = crate::timer::TimerManager::new(Arc::new(NullDispatch));
+        timer_tools::register_timer_tools(&tools, Arc::clone(&timer_manager), &ws.workspace.root)
+            .await;
+        config_tools::register_timer_config(&tools, &ws.workspace.root, cfg, Arc::clone(&ws)).await;
         let entries = tools.entries().await;
         let want: Vec<(&str, ToolKind, Option<ToolGroup>)> = vec![
             ("file_append", ToolKind::Edit, Some(ToolGroup::Fs)),
@@ -786,6 +827,11 @@ mod tests {
             ("workspace_sync", ToolKind::Other, Some(ToolGroup::Fs)),
             ("skill", ToolKind::Read, None),
             ("subagent", ToolKind::Other, None),
+            ("timer_set", ToolKind::Edit, None),
+            ("timer_preset", ToolKind::Edit, None),
+            ("timer_cancel", ToolKind::Delete, None),
+            ("timer_status", ToolKind::Search, None),
+            ("timer_config", ToolKind::Edit, None),
         ];
         for (name, kind, group) in want {
             let (_, entry) = entries.iter().find(|(n, _)| n == name).expect(name);
@@ -849,6 +895,30 @@ mod tests {
                 "no server configured"
             );
         }
+    }
+
+    /// Registration follows the fs-group switch: with `[tools.fs]
+    /// enabled` the set carries `page_fetch`; without it, the gate
+    /// declines and the tool is absent.
+    #[tokio::test]
+    async fn registration_follows_the_fs_group_switch() {
+        let ctx = test_workspace();
+
+        let cfg = Config::parse_for_test("[tools.fs]\nenabled = true\n");
+        let tools = default_tool_set(ctx.clone(), None, &[], 4, &cfg).await;
+        let entries = tools.entries().await;
+        assert!(
+            entries.iter().any(|(name, _)| name == "page_fetch"),
+            "page_fetch should be registered with the fs group on: {entries:?}"
+        );
+
+        let cfg = Config::parse_for_test("");
+        let tools = default_tool_set(ctx, None, &[], 4, &cfg).await;
+        let entries = tools.entries().await;
+        assert!(
+            !entries.iter().any(|(name, _)| name == "page_fetch"),
+            "page_fetch should be absent with the fs group off: {entries:?}"
+        );
     }
 
     /// A disabled/unlisted MCP group must not even launch configured servers.
@@ -930,6 +1000,7 @@ mod tests {
             ("memory_read", ToolKind::Read),
             ("memory_remove", ToolKind::Delete),
             ("memory_update", ToolKind::Edit),
+            ("page_fetch", ToolKind::Fetch),
             ("session_reset", ToolKind::Edit),
             ("shell", ToolKind::Execute),
             ("shell_kill", ToolKind::Execute),
