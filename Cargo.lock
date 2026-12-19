@@ -10188,7 +10188,7 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "sapphire-framework",
- "sapphire-framework-server-api 10.0.0",
+ "sapphire-framework-server-api",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -10277,7 +10277,7 @@ dependencies = [
  "same-file",
  "sapphire-agent-core",
  "sapphire-framework",
- "sapphire-framework-server-api 10.0.0",
+ "sapphire-framework-server-api",
  "serde",
  "serde_ignored",
  "serde_json",
@@ -10326,7 +10326,7 @@ dependencies = [
  "grain-id",
  "indexmap 2.14.2",
  "sapphire-framework-ipc",
- "sapphire-framework-server-api 9.0.0",
+ "sapphire-framework-server-api",
  "sapphire-framework-workspace",
  "serde",
  "serde_json",
@@ -10350,18 +10350,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sapphire-framework-bridge-api"
-version = "5.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "307e0cfd0f081f7400e9d9e3e76a8598c73d9d917336f2276a14511af76f128b"
-dependencies = [
- "base64 0.23.1",
- "grain-id",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "sapphire-framework-embed"
 version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10372,7 +10360,7 @@ dependencies = [
  "candle-nn",
  "hf-hub",
  "image",
- "sapphire-framework-bridge-api 4.0.0",
+ "sapphire-framework-bridge-api",
  "sapphire-framework-server",
  "sapphire-framework-workspace",
  "serde",
@@ -10409,7 +10397,7 @@ dependencies = [
  "grain-id",
  "jiff 1.1.1",
  "sapphire-framework-backend",
- "sapphire-framework-bridge-api 4.0.0",
+ "sapphire-framework-bridge-api",
  "sapphire-framework-ipc",
  "sapphire-framework-keys",
  "sapphire-framework-workspace",
@@ -10521,7 +10509,7 @@ dependencies = [
  "metrics",
  "notify",
  "sapphire-framework-backend",
- "sapphire-framework-bridge-api 4.0.0",
+ "sapphire-framework-bridge-api",
  "sapphire-framework-ipc",
  "sapphire-framework-keys",
  "sapphire-framework-net",
@@ -10548,18 +10536,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "56f6b06247c6fdd83ed77c51d6a57406f53701fa20a79779223bbc82a1b2b3b4"
 dependencies = [
  "grain-id",
- "sapphire-framework-bridge-api 4.0.0",
- "serde",
-]
-
-[[package]]
-name = "sapphire-framework-server-api"
-version = "10.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b43dded31ceca87af013c2aaafdb4bad7684361c282ac9d6fff08bffd6bdd4d5"
-dependencies = [
- "grain-id",
- "sapphire-framework-bridge-api 5.0.0",
+ "sapphire-framework-bridge-api",
  "serde",
 ]
 
@@ -10584,7 +10561,7 @@ version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2298c2bc7bb9f6853dbea1bbd8caff948037d593a8b5abe0a635da629a84406f"
 dependencies = [
- "sapphire-framework-bridge-api 4.0.0",
+ "sapphire-framework-bridge-api",
  "serde",
  "thiserror 2.0.21",
  "toml",
@@ -10641,7 +10618,7 @@ dependencies = [
  "half",
  "indexmap 2.14.2",
  "md-5",
- "sapphire-framework-bridge-api 4.0.0",
+ "sapphire-framework-bridge-api",
  "sapphire-framework-ipc",
  "sapphire-framework-retrieve",
  "sapphire-framework-track",

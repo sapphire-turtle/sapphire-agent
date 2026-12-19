@@ -119,7 +119,7 @@ uuid = { version = "1", features = ["v7", "serde"] }
 sapphire-framework = { version = "0.30.0", default-features = false, features = ["workspace", "keys", "frontmatter", "server", "p2p", "embed", "ipc"] }
 # The app server's API version, which `sapphire-agent acp` names in its
 # IPC handshake. The facade does not re-export it either.
-sapphire-framework-server-api = "10.0.0"
+sapphire-framework-server-api = "9.0.0"
 
 # Human-readable ids: session ids, and the workspace's device ids (and so the
 # ids of API keys imported from its external devices). Must match the version

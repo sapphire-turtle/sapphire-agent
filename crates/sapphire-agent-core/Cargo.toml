@@ -12,7 +12,7 @@ repository.workspace = true
 sapphire-framework = { version = "0.30.0", default-features = false, features = ["ipc"] }
 # The framework's API version, named in the handshake. Not re-exported by
 # the facade.
-sapphire-framework-server-api = "10.0.0"
+sapphire-framework-server-api = "9.0.0"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
