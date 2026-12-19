@@ -2471,6 +2471,10 @@ mod tests {
     #[test]
     fn a_default_crypto_provider_is_installed() {
         install_crypto_provider();
+        // `builder()` itself is deprecated as of rustls 0.23.49; name the
+        // provider the test just installed, which is also what the deprecation
+        // asks for.
+        #[allow(deprecated)]
         let _ = rustls::ClientConfig::builder()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
