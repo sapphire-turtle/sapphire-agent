@@ -18,6 +18,7 @@ use crate::config::{Config, DEFAULT_NAMESPACE_NAME};
 use crate::provider::ChatMessage;
 use crate::provider::ToolSpec;
 use crate::serve::{AutonomousHost, LlmTurnOutcome, ServeState, TurnStop};
+use crate::timer_config::parse_definition;
 // The builtin_tools <-> config_tools sibling-module cycle is accepted: the
 // plan places the definition guard here, alongside the dedicated owners.
 use crate::tools::builtin_tools::{
@@ -479,6 +480,19 @@ impl ConfigTool {
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
+                if self.dir == ConfigDir::Timer {
+                    // The same verdict the loader gives: a file the
+                    // loader would skip must not be listed as if it
+                    // could be started (#476).
+                    match std::fs::read_to_string(&path) {
+                        Ok(raw) => match parse_definition(stem, &raw) {
+                            Ok(_) => lines.push(stem.to_string()),
+                            Err(e) => lines.push(format!("{stem} (broken: {e})")),
+                        },
+                        Err(e) => lines.push(format!("{stem} (broken: {e})")),
+                    }
+                    continue;
+                }
                 if !self.dir.supports_enabled() {
                     lines.push(stem.to_string());
                     continue;
@@ -2328,8 +2342,34 @@ You are a reviewer.
         .await
         .unwrap_err()
         .to_string();
-        assert!(err.contains("broken.md") && err.contains("steps"), "{err}");
+        assert!(
+            err.contains("broken.md") && err.contains("at least one step"),
+            "{err}"
+        );
         assert!(!f.root.join("timer/broken.md").exists());
+    }
+
+    /// A preset over the size caps is refused before it lands, the way a
+    /// broken one is.
+    #[tokio::test]
+    async fn timer_config_refuses_an_oversized_preset() {
+        let f = fixture(ConfigDir::Timer);
+        let content = format!(
+            "---\nsteps:\n{}\n---\n",
+            (0..=crate::timer_config::MAX_STEPS)
+                .map(|i| format!("  - {{ label: S{i}, minutes: 1 }}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let err = call(
+            &f.tool,
+            json!({"action": "write", "name": "big", "content": content}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("big.md") && err.contains("at most"), "{err}");
+        assert!(!f.root.join("timer/big.md").exists());
     }
 
     #[tokio::test]
@@ -2345,6 +2385,47 @@ You are a reviewer.
         assert!(
             err.contains("timer_config") && err.contains("preset"),
             "{err}"
+        );
+    }
+
+    /// The listing must not show a preset the loader would skip: the user
+    /// is told it exists, asks to start it, and is told it does not (#476).
+    #[tokio::test]
+    async fn timer_config_list_flags_a_preset_the_loader_would_skip() {
+        let f = fixture(ConfigDir::Timer);
+        std::fs::write(
+            f.root.join("timer/good.md"),
+            "---\nsteps:\n  - { label: Focus, minutes: 25 }\n---\n",
+        )
+        .unwrap();
+        // Over the step cap: `parse_definition` refuses it, so the loader
+        // skips it and `timer_preset` would answer "unknown preset".
+        std::fs::write(
+            f.root.join("timer/big.md"),
+            format!(
+                "---\nsteps:\n{}\n---\n",
+                (0..=crate::timer_config::MAX_STEPS)
+                    .map(|i| format!("  - {{ label: S{i}, minutes: 1 }}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        )
+        .unwrap();
+        // A file the loader cannot even parse.
+        std::fs::write(f.root.join("timer/broken.md"), "# just text\n").unwrap();
+
+        let listing = call(&f.tool, json!({"action": "list"})).await.unwrap();
+        let lines: Vec<&str> = listing.lines().collect();
+        // Exactly three entries: the good one unmarked, the two broken
+        // ones marked, and nothing else.
+        assert_eq!(
+            lines,
+            vec![
+                "big (broken: preset 'big' has 65 steps: at most 64)",
+                "broken (broken: no YAML frontmatter: the file must start with a `---` line)",
+                "good"
+            ],
+            "{listing}"
         );
     }
 }
