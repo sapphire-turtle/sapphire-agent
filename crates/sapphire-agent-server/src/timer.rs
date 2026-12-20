@@ -305,7 +305,7 @@ impl TimerManager {
         };
         // The bounds live here, at the sink, so no caller — a file read
         // by `find_preset` or a preset built in memory — can slip one
-        // past them. The clamp above only floors a zero override; the
+        // past them. The `match` above only floors a zero override; the
         // cycles cap itself is `check_preset`'s, so an oversized
         // override is refused rather than silently rewritten.
         crate::timer_config::check_preset(&preset.name, cycles, &preset.steps, &preset.body)
