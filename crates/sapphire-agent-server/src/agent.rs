@@ -757,9 +757,18 @@ impl Agent {
             .await;
     }
 
-    /// Stop the turn running in `key`. `false` when none is.
+    /// Stop the turn running in `key`. `false` when none is running, or
+    /// when the record is one whose turn has already finished and is only
+    /// waiting to be redispatched (#465): the room is told nothing is
+    /// running, not that a finished turn stopped.
     async fn stop_turn(&self, key: &ConversationKey) -> bool {
         match self.active_turns.lock().await.get(key) {
+            Some(turn) if turn.finished => {
+                info!(
+                    "A !stop arrived for {key:?} after its turn finished;                     nothing to stop"
+                );
+                false
+            }
             Some(turn) => {
                 info!("Stopping the turn in {key:?} at the room's request");
                 turn.cancel.cancel();
@@ -813,6 +822,16 @@ impl Agent {
             let _ = self.persist(session_id, &msg);
         }
         !queued.is_empty()
+    }
+
+    /// Mark the turn for `key` finished, so a `!stop` landing before
+    /// `leave_and_redispatch` removes the record is told honestly that
+    /// nothing is running (#465).
+    async fn mark_turn_finished(&self, key: &ConversationKey) {
+        let mut turns = self.active_turns.lock().await;
+        if let Some(turn) = turns.get_mut(key) {
+            turn.finished = true;
+        }
     }
 
     /// End the turn for `key`. Whatever it left unread starts the next
@@ -1133,6 +1152,7 @@ impl Agent {
                             incoming.room_id.clone(),
                         ))
                         .await;
+                    self.mark_turn_finished(&key).await;
                     return Ok(());
                 }
                 Ok(resp) if !resp.has_tool_calls() => {
@@ -1410,6 +1430,7 @@ impl Agent {
             .is_some_and(|t| t.reset_by_room);
         if room_reset {
             // `leave_and_redispatch` resets the room and says so.
+            self.mark_turn_finished(&key).await;
             return Ok(());
         }
         if stopped {
@@ -1424,10 +1445,12 @@ impl Agent {
         if reset_requested.load(std::sync::atomic::Ordering::SeqCst) {
             info!("Resetting session {session_id} for {key:?} at the model's request");
             self.reset_conversation(&key, &session_id).await;
+            self.mark_turn_finished(&key).await;
             return Ok(());
         }
 
         if stopped {
+            self.mark_turn_finished(&key).await;
             return Ok(());
         }
 
@@ -1457,6 +1480,7 @@ impl Agent {
             });
         }
 
+        self.mark_turn_finished(&key).await;
         Ok(())
     }
 }
@@ -1508,6 +1532,10 @@ struct ActiveTurn {
     cancel: tokio_util::sync::CancellationToken,
     /// Set by `!reset`: the turn starts the room over once it has stopped.
     reset_by_room: bool,
+    /// Set once the turn's work is done, before `leave_and_redispatch`
+    /// removes the record. A `!stop` landing in that window must not
+    /// claim to stop a turn that already finished (#465).
+    finished: bool,
 }
 
 impl ActiveTurn {
@@ -1517,6 +1545,7 @@ impl ActiveTurn {
             inbox,
             cancel: tokio_util::sync::CancellationToken::new(),
             reset_by_room: false,
+            finished: false,
         }
     }
 }
@@ -3568,6 +3597,27 @@ profile = "chat"
         assert!(
             agent.enter_turn(&key, incoming("d"), None).await.is_some(),
             "the record is gone once the turn left with nothing unread"
+        );
+    }
+
+    /// A `!stop` landing after the turn finished but before its record
+    /// is redispatched is told nothing is running, not that a finished
+    /// turn stopped (#465).
+    #[tokio::test]
+    async fn a_stop_after_the_turn_finished_says_nothing_is_running() {
+        let (agent, _sent, _typing) = agent_with_scripted_provider(Vec::new());
+        let key = ("test-room".to_string(), None);
+
+        // A live turn stops honestly.
+        assert!(agent.enter_turn(&key, incoming("a"), None).await.is_some());
+        assert!(agent.stop_turn(&key).await, "a live turn stops");
+
+        // Once the turn is marked finished, a further !stop reports
+        // nothing running — the room is not told a finished turn stopped.
+        agent.mark_turn_finished(&key).await;
+        assert!(
+            !agent.stop_turn(&key).await,
+            "a finished turn is not running"
         );
     }
 
