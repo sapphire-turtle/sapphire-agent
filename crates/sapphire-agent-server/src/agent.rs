@@ -1217,15 +1217,23 @@ impl Agent {
                     // the refusals below supply their tool_results.
                     // Check the exact list offered on this turn before policy:
                     // permission to run a kind does not make a hidden name available.
-                    let (offered, not_offered): (Vec<_>, Vec<_>) =
-                        tool_calls.into_iter().partition(|call| {
-                            tool_specs.as_ref().is_some_and(|specs| {
-                                specs.iter().any(|spec| spec.name == call.name)
-                            })
-                        });
-                    let mut refused: Vec<_> = not_offered
-                        .into_iter()
-                        .map(|call| {
+                    //
+                    // The partition keeps each call's index in the original
+                    // `tool_calls`, so a refused call's tool_result can be
+                    // stored at that position below (#464) instead of
+                    // trailing the resolved ones.
+                    let mut refused: Vec<(usize, String, String)> = Vec::new();
+                    // Every call's id in the original order — one slot
+                    // per call in the stored results, so a refused
+                    // call's result lands at its own position (#464).
+                    let mut all_call_ids: Vec<String> = Vec::new();
+                    let mut permitted: Vec<crate::provider::ToolCall> = Vec::new();
+                    for (call_idx, call) in tool_calls.into_iter().enumerate() {
+                        let is_offered = tool_specs
+                            .as_ref()
+                            .is_some_and(|specs| specs.iter().any(|spec| spec.name == call.name));
+                        all_call_ids.push(call.id.clone());
+                        if !is_offered {
                             let reason = entries
                                 .iter()
                                 .find(|e| e.name == call.name)
@@ -1242,22 +1250,60 @@ impl Agent {
                                         crate::tools::policy::Refusal::NotOffered,
                                     )
                                 });
-                            (call.id, reason)
-                        })
-                        .collect();
-                    let (tool_calls, policy_refused) =
-                        crate::tools::policy::partition_without_asking(
-                            &permission,
-                            &offered,
-                            &entries,
+                            refused.push((call_idx, call.id.clone(), reason));
+                            continue;
+                        }
+                        match entries
+                            .iter()
+                            .find(|entry| entry.name == call.name)
+                            .map(|entry| crate::tools::policy::allow(&permission, entry))
+                        {
+                            Some(crate::tools::policy::Allow::Allow) => {
+                                permitted.push(call);
+                            }
+                            Some(crate::tools::policy::Allow::Deny) => {
+                                let entry = entries
+                                    .iter()
+                                    .find(|entry| entry.name == call.name)
+                                    .expect("the entry was just found");
+                                refused.push((
+                                    call_idx,
+                                    call.id.clone(),
+                                    crate::tools::policy::unavailable_message(&permission, entry),
+                                ));
+                            }
+                            _ => refused.push((
+                                call_idx,
+                                call.id.clone(),
+                                crate::tools::policy::refusal_message(
+                                    &call.name,
+                                    crate::tools::policy::Refusal::NeedsApproval,
+                                ),
+                            )),
+                        }
+                    }
+                    let tool_calls = permitted;
+                    for (call_idx, id, reason) in &refused {
+                        info!(
+                            "Refused tool call {id} (at {call_idx}) on the channel path: {reason}"
                         );
-                    refused.extend(policy_refused);
-                    for (id, reason) in &refused {
-                        info!("Refused tool call {id} on the channel path: {reason}");
                     }
 
                     let mut handles = Vec::with_capacity(tool_calls.len());
-                    let call_ids: Vec<String> = tool_calls.iter().map(|c| c.id.clone()).collect();
+                    // Each handle carries the call's index in the full
+                    // ordered list, not its position among the permitted
+                    // ones, so the results vector is indexed by call
+                    // order throughout (#464).
+                    let pending_calls: Vec<(usize, String)> = tool_calls
+                        .iter()
+                        .map(|c| {
+                            let idx = all_call_ids
+                                .iter()
+                                .position(|id| id == &c.id)
+                                .expect("every permitted call is in the ordered list");
+                            (idx, c.id.clone())
+                        })
+                        .collect();
                     for call in tool_calls {
                         // An offered call implies a registered ToolSet.
                         let tools = Arc::clone(tools.as_ref().expect("offered tool set"));
@@ -1310,8 +1356,8 @@ impl Agent {
                     // the order, so this is about the stored record, not
                     // the wire.
                     let mut results: Vec<Option<(String, crate::tools::ToolOutput)>> =
-                        vec![None; call_ids.len()];
-                    let mut pending = call_ids.into_iter().enumerate().zip(handles);
+                        vec![None; all_call_ids.len()];
+                    let mut pending = pending_calls.into_iter().zip(handles);
                     while let Some(((idx, id), mut handle)) = pending.next() {
                         tokio::select! {
                             r = &mut handle => match r {
@@ -1365,18 +1411,20 @@ impl Agent {
                     // Every tool_use owes the model a tool_result, and
                     // the reason is more useful than silence. The turn
                     // continues — the model may have another route.
-                    // Refusals go into the same ordered vector, so they
-                    // interleave with the resolved results at their
-                    // original call position instead of trailing them.
-                    for (id, reason) in refused {
-                        results.push(Some((id, crate::tools::ToolOutput::from(reason))));
+                    // Refusals go into the same ordered vector at their
+                    // own call position, so they interleave with the
+                    // resolved results instead of trailing them (#464).
+                    for (call_idx, id, reason) in refused {
+                        results[call_idx] = Some((id, crate::tools::ToolOutput::from(reason)));
                     }
 
                     // Split each ToolOutput into the text body (becomes a
                     // tool_result block) and any images (sibling Image
-                    // blocks on the same user message). The `None` slots
-                    // are the refused calls' positions, already filled by
-                    // the refusals appended above — nothing is dropped.
+                    // blocks on the same user message). Every slot is
+                    // filled — permitted calls by their result, refused
+                    // ones by their refusal — so `flatten` drops nothing;
+                    // a `None` would mean a call was answered twice or
+                    // never, which the partitions above rule out.
                     let mut text_results = Vec::with_capacity(results.len());
                     let mut images = Vec::new();
                     for (id, output) in results.into_iter().flatten() {
@@ -2145,6 +2193,88 @@ api_key = "test"
                 crate::tools::config_tools::current_session_profile_for(&self.config)
             ))
         }
+    }
+
+    /// The channel path stores tool results in the order the model made
+    /// the calls, with a refused call's result at its own position —
+    /// not the resolved ones first and the refusals trailing (#464).
+    #[tokio::test]
+    async fn channel_tool_results_are_stored_in_call_order_with_refusals_interleaved() {
+        use serde_json::json;
+        let cfg = crate::config::Config::parse_for_test("[anthropic]\napi_key='test'\n");
+        let tools = Arc::new(crate::tools::ToolSet::new(
+            vec![Box::new(crate::serve::EchoTool::new())],
+            vec![],
+            &cfg,
+        ));
+        let ((agent, _, _), log) = build_test_agent_with_tools(
+            vec![
+                crate::provider::ChatResponse {
+                    prompt_usage: None,
+                    text: None,
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "a".into(),
+                            name: "echo".into(),
+                            input: json!({"text": "A"}),
+                        },
+                        ToolCall {
+                            id: "b".into(),
+                            name: "no_such_tool".into(),
+                            input: json!({}),
+                        },
+                        ToolCall {
+                            id: "c".into(),
+                            name: "echo".into(),
+                            input: json!({"text": "C"}),
+                        },
+                    ],
+                    stop_reason: None,
+                },
+                crate::provider::ChatResponse {
+                    text: Some("done".into()),
+                    prompt_usage: None,
+                    tool_calls: vec![],
+                    stop_reason: None,
+                },
+            ],
+            false,
+            Some((cfg, tools)),
+        );
+        agent.handle_message(incoming("go")).await.unwrap();
+
+        let calls = log.messages();
+        let last = calls.last().expect("the turn ran");
+        let result_ids: Vec<String> = last
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter_map(|part| match part {
+                crate::provider::ContentPart::ToolResult { tool_use_id, .. } => {
+                    Some(tool_use_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            result_ids,
+            vec!["a".to_string(), "b".to_string(), "c".to_string()],
+            "tool results must pair with the calls in call order: {last:?}"
+        );
+        let refused = last
+            .iter()
+            .flat_map(|m| &m.parts)
+            .find_map(|part| match part {
+                crate::provider::ContentPart::ToolResult {
+                    tool_use_id,
+                    content,
+                } if tool_use_id == "b" => Some(content.clone()),
+                _ => None,
+            })
+            .expect("the refused call still owes the model a tool_result");
+        assert!(
+            refused.contains("not available"),
+            "the refusal reason must be preserved: {refused}"
+        );
     }
 
     #[tokio::test]
