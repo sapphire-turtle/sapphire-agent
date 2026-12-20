@@ -483,9 +483,11 @@ impl ConfigTool {
                 // must not be listed bare, indistinguishable from a
                 // valid one (#482 — the #476 confusion, for the three
                 // directories #477 left out).
-                match std::fs::read_to_string(&path)
+                let raw = std::fs::read_to_string(&path);
+                match raw
+                    .as_deref()
                     .map_err(|e| e.to_string())
-                    .and_then(|raw| parse_for_listing(self.dir, stem, &raw))
+                    .and_then(|raw| parse_for_listing(self.dir, stem, raw))
                 {
                     Ok(()) => {}
                     Err(e) => {
@@ -497,10 +499,7 @@ impl ConfigTool {
                     lines.push(stem.to_string());
                     continue;
                 }
-                match std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|raw| declared_enabled(&raw))
-                {
+                match raw.ok().and_then(|raw| declared_enabled(&raw)) {
                     Some(true) => lines.push(format!("{stem} (enabled)")),
                     Some(false) => lines.push(format!("{stem} (disabled)")),
                     // No frontmatter: not a definition the loader loads
@@ -521,8 +520,10 @@ impl ConfigTool {
 
 /// The loader's own parse for `list`: `Ok(())` when the file would
 /// load, `Err(reason)` with the reason the loader would skip it.
-/// The same parses `validate` runs on write, so a file `list` marks
-/// broken is one `write` would refuse.
+/// The same parses the loaders themselves use, so "broken" here means
+/// exactly "the loader skips this file". It is a subset of what
+/// `validate` refuses on write: `validate` also rejects files the
+/// loader *keeps* but whose schedule or subagent profiles are unusable.
 fn parse_for_listing(dir: ConfigDir, name: &str, raw: &str) -> Result<(), String> {
     match dir {
         ConfigDir::Heartbeat => {
