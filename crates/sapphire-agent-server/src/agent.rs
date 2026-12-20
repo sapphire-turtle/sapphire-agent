@@ -764,9 +764,7 @@ impl Agent {
     async fn stop_turn(&self, key: &ConversationKey) -> bool {
         match self.active_turns.lock().await.get(key) {
             Some(turn) if turn.finished => {
-                info!(
-                    "A !stop arrived for {key:?} after its turn finished;                     nothing to stop"
-                );
+                info!("A !stop arrived for {key:?} after its turn finished; nothing to stop");
                 false
             }
             Some(turn) => {
