@@ -450,15 +450,10 @@ impl AutonomousLoop {
         tick.tick().await;
         loop {
             tick.tick().await;
-            // Before the cycle, not inside it: a non-primary device must not
-            // touch the shared status file at all, not even on an idle
-            // cycle. The skip is not silent (#437) — it is logged once per
-            // change of reason, never every tick, and the log is its only
-            // sink: `state/autonomous.json` is synced newest-wins, so a
-            // secondary writing into it can overwrite the primary's real
-            // status and leave conflict copies behind (#458).
-            let runs = self.placement.runs_background().await;
-            if let Err(e) = self.run_placed_cycle(runs).await {
+            // One role query per tick, not two: whether the cycle runs and
+            // what to log when it does not are the same answer (#484).
+            let role = self.placement.role().await;
+            if let Err(e) = self.run_placed_cycle(role).await {
                 warn!("autonomous cycle failed: {e:#}");
             }
         }
@@ -466,43 +461,45 @@ impl AutonomousLoop {
 
     /// Record a skip, or clear the record when the loop runs again.
     ///
-    /// Returns whether the caller should skip this cycle. The reason is
-    /// logged only when it changed since the last cycle, so a long
-    /// non-primary period produces one line instead of one per tick.
-    ///
-    /// The log is the only sink: `state/autonomous.json` is synced
-    /// newest-wins, so a secondary writing into it can overwrite the
-    /// primary's real status and leave conflict copies behind (#458). A
-    /// non-primary device must not write that file at all.
-    fn note_skip(&mut self, reason: Option<String>) -> bool {
+    /// The reason is logged only when it changed since the last cycle, so a
+    /// long non-primary period produces one line instead of one per tick.
+    /// The log is the only sink — see [`skip_reason`].
+    fn note_skip(&mut self, reason: Option<String>) {
         let Some(reason) = reason else {
             self.last_skip_reason = None;
-            return false;
+            return;
         };
         if self.last_skip_reason.as_deref() != Some(reason.as_str()) {
             self.last_skip_reason = Some(reason.clone());
             info!("autonomous loop idle: {reason}");
         }
-        true
     }
 
     /// Why this host skips background work right now, if it does.
     ///
-    /// `None` means the loop runs: an unsynced workspace, or the primary
+    /// `None` means the cycle runs: an unsynced workspace, or the primary
     /// device of a synced one. Otherwise the reason names this host and,
     /// when the ledger named one, the primary device — so a host whose
     /// loop never fires can tell *why* from its own log (#437).
-    async fn skip_reason(&mut self) -> Option<String> {
-        match self.placement.role().await {
+    ///
+    /// The log is the only sink: `state/autonomous.json` is synced
+    /// newest-wins, so a secondary writing into it can overwrite the
+    /// primary's real status and leave conflict copies behind (#458). A
+    /// non-primary device must not write that file at all.
+    fn skip_reason(role: &crate::placement::Role) -> Option<String> {
+        match role {
             crate::placement::Role::Alone => None,
-            crate::placement::Role::Member { primary, .. } if primary => None,
+            crate::placement::Role::Member { primary, .. } if *primary => None,
             crate::placement::Role::Member {
                 me, primary_device, ..
             } => {
                 let me_name = me.as_ref().map(|m| m.name.clone());
+                // An election the peer list cannot name is not "no election":
+                // say which it was, so the line does not contradict itself
+                // when the primary's device row is gone (#484).
                 let primary = match primary_device {
                     Some(d) => d.name.clone(),
-                    None => "none elected".to_string(),
+                    None => "unknown device".to_string(),
                 };
                 Some(format!(
                     "'{}': not the primary device (primary: {primary})",
@@ -515,12 +512,11 @@ impl AutonomousLoop {
     /// The placed cycle: a non-primary device reports and returns without
     /// touching the shared status file, so an idle cycle cannot overwrite
     /// the primary's status or leave conflict copies behind (#458).
-    async fn run_placed_cycle(&mut self, runs_background: bool) -> anyhow::Result<()> {
+    async fn run_placed_cycle(&mut self, role: crate::placement::Role) -> anyhow::Result<()> {
         // Gate before the cycle, not inside it: a non-primary device must not
         // touch the shared status file at all, not even on an idle cycle.
-        if !runs_background {
-            let reason = self.skip_reason().await;
-            self.note_skip(reason);
+        if let Some(reason) = Self::skip_reason(&role) {
+            self.note_skip(Some(reason));
             return Ok(());
         }
         self.last_skip_reason = None;
@@ -2376,8 +2372,12 @@ mod tests {
         let state = crate::serve::ServeState::for_test_scripted(false, vec![response("ok")]);
         write_task(&state, "journal", "max_turns: 1");
         let mut lp = AutonomousLoop::new(Arc::clone(&state), None);
-        assert!(lp.skip_reason().await.is_none(), "alone runs background");
-        lp.run_cycle().await.unwrap();
+        let role = lp.placement.role().await;
+        assert!(
+            AutonomousLoop::skip_reason(&role).is_none(),
+            "alone runs background"
+        );
+        lp.run_placed_cycle(role).await.unwrap();
         let raw = std::fs::read_to_string(state.workspace.dir().join("state/autonomous.json"));
         assert!(raw.is_ok(), "a running cycle still writes its state");
         let st: AutonomousState = serde_json::from_str(&raw.unwrap()).unwrap();
@@ -2426,44 +2426,75 @@ mod tests {
 
             // An unsynced workspace runs: no skip reason, no log line.
             let mut lp = AutonomousLoop::new(Arc::clone(&state), None);
-            assert!(lp.skip_reason().await.is_none(), "a lone host runs");
+            let alone = lp.placement.role().await;
+            assert!(
+                AutonomousLoop::skip_reason(&alone).is_none(),
+                "a lone host runs"
+            );
+            lp.run_placed_cycle(alone).await.unwrap();
             assert_eq!(skips(), 0, "running is not a skip");
 
             // The same loop, now on a secondary host: the reason comes
             // from the placement seam, in the production format.
+            let secondary = crate::placement::Role::Member {
+                me: Some(me.clone()),
+                primary: false,
+                primary_device: Some(desk),
+                peers: vec![],
+            };
             let mut lp = lp.with_placement(crate::placement::Placement::for_test_role(
-                crate::placement::Role::Member {
-                    me: Some(me),
-                    primary: false,
-                    primary_device: Some(desk),
-                    peers: vec![],
-                },
+                secondary.clone(),
             ));
-            let reason = lp.skip_reason().await.expect("a secondary skips");
+            let reason = AutonomousLoop::skip_reason(&secondary).expect("a secondary skips");
             assert_eq!(
                 reason, "'laptop': not the primary device (primary: desk)",
                 "the reason names this host and the primary device"
             );
 
-            // First skip: logged.
-            assert!(lp.note_skip(Some(reason.clone())));
-            assert_eq!(skips(), 1, "the first skip says why");
-
-            // Second identical skip: not repeated.
-            assert!(lp.note_skip(Some(reason.clone())));
-            assert_eq!(skips(), 1, "an unchanged reason is not logged twice");
-
-            // A skip never touches the synced status file (#458).
-            assert!(
-                !ws.join("state/autonomous.json").exists(),
-                "a secondary must not write the synced status file"
+            // An election the peer list cannot name is not reported as
+            // "no election" (#484).
+            let unnamed = crate::placement::Role::Member {
+                me: Some(me.clone()),
+                primary: false,
+                primary_device: None,
+                peers: vec![],
+            };
+            assert_eq!(
+                AutonomousLoop::skip_reason(&unnamed).as_deref(),
+                Some("'laptop': not the primary device (primary: unknown device)"),
+                "a missing device row names itself, not 'none elected'"
             );
 
-            // A running cycle clears the record …
-            assert!(!lp.note_skip(None));
+            // The placed cycle is the wiring the loop actually runs: a
+            // secondary takes the skip branch and writes no state file.
+            // The file the cycle above wrote is removed first, so "not
+            // there" can only mean the skip left it alone (#484).
+            let _ = std::fs::remove_file(ws.join("state/autonomous.json"));
+            lp.run_placed_cycle(secondary.clone()).await.unwrap();
+            assert_eq!(skips(), 1, "the placed cycle says why");
+            assert!(
+                !ws.join("state/autonomous.json").exists(),
+                "a skipped cycle must not write the synced status file"
+            );
+
+            // Second identical skip: not repeated.
+            lp.run_placed_cycle(secondary.clone()).await.unwrap();
+            assert_eq!(skips(), 1, "an unchanged reason is not logged twice");
+
+            // A cycle that runs clears the record … — driven through the
+            // primary role, so the running branch really runs a cycle and
+            // the skip line is not merely absent because the cycle was
+            // idle (#484).
+            let primary = crate::placement::Role::Member {
+                me: Some(me),
+                primary: true,
+                primary_device: None,
+                peers: vec![],
+            };
+            lp.run_placed_cycle(primary).await.unwrap();
             assert!(lp.last_skip_reason.is_none());
             // … so the next skip of the same reason is logged afresh.
-            assert!(lp.note_skip(Some(reason)));
+            lp.run_placed_cycle(secondary).await.unwrap();
             assert_eq!(skips(), 2, "the reset makes it log again");
         }
         .with_subscriber(subscriber)
