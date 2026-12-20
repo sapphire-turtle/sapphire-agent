@@ -1302,12 +1302,20 @@ impl Agent {
                         ));
                     }
 
-                    let mut results = Vec::with_capacity(handles.len());
-                    let mut pending = call_ids.into_iter().zip(handles);
-                    while let Some((id, mut handle)) = pending.next() {
+                    // Ordered by the original call index, not by the order
+                    // the tools happen to resolve in: a consumer that pairs
+                    // `results[i]` with `tool_calls[i]` (replay tooling,
+                    // transcript diffing) would otherwise read a
+                    // corrupted history. The Anthropic API does not require
+                    // the order, so this is about the stored record, not
+                    // the wire.
+                    let mut results: Vec<Option<(String, crate::tools::ToolOutput)>> =
+                        vec![None; call_ids.len()];
+                    let mut pending = call_ids.into_iter().enumerate().zip(handles);
+                    while let Some(((idx, id), mut handle)) = pending.next() {
                         tokio::select! {
                             r = &mut handle => match r {
-                                Ok(r) => results.push(r),
+                                Ok(r) => results[idx] = Some(r),
                                 Err(e) => {
                                     // Every tool_use owes the model a
                                     // tool_result; a panic leaves the
@@ -1315,7 +1323,7 @@ impl Agent {
                                     // provider call in this session
                                     // rejects the unpaired id.
                                     warn!("Tool task panicked: {e}");
-                                    results.push((
+                                    results[idx] = Some((
                                         id,
                                         crate::tools::ToolOutput::from(format!(
                                             "The tool panicked: {e}"
@@ -1328,16 +1336,16 @@ impl Agent {
                                 // local shell child dies with it
                                 // (`kill_on_drop`).
                                 stopped = true;
-                                for (id, handle) in std::iter::once((id, handle)).chain(pending.by_ref()) {
+                                for ((idx, id), handle) in std::iter::once(((idx, id), handle)).chain(pending.by_ref()) {
                                     // One that already finished keeps its
                                     // real result: a write the model is
                                     // told never finished gets repeated.
                                     if handle.is_finished() {
                                         match handle.await {
-                                            Ok(r) => results.push(r),
+                                            Ok(r) => results[idx] = Some(r),
                                             Err(e) => {
                                                 warn!("Tool task panicked: {e}");
-                                                results.push((
+                                                results[idx] = Some((
                                                     id,
                                                     crate::tools::ToolOutput::from(format!(
                                                         "The tool panicked: {e}"
@@ -1348,7 +1356,7 @@ impl Agent {
                                         continue;
                                     }
                                     handle.abort();
-                                    results.push((id, crate::tools::ToolOutput::from(STOPPED_TOOL_RESULT.to_string())));
+                                    results[idx] = Some((id, crate::tools::ToolOutput::from(STOPPED_TOOL_RESULT.to_string())));
                                 }
                             }
                         }
@@ -1357,16 +1365,21 @@ impl Agent {
                     // Every tool_use owes the model a tool_result, and
                     // the reason is more useful than silence. The turn
                     // continues — the model may have another route.
+                    // Refusals go into the same ordered vector, so they
+                    // interleave with the resolved results at their
+                    // original call position instead of trailing them.
                     for (id, reason) in refused {
-                        results.push((id, crate::tools::ToolOutput::from(reason)));
+                        results.push(Some((id, crate::tools::ToolOutput::from(reason))));
                     }
 
                     // Split each ToolOutput into the text body (becomes a
                     // tool_result block) and any images (sibling Image
-                    // blocks on the same user message).
+                    // blocks on the same user message). The `None` slots
+                    // are the refused calls' positions, already filled by
+                    // the refusals appended above — nothing is dropped.
                     let mut text_results = Vec::with_capacity(results.len());
                     let mut images = Vec::new();
-                    for (id, output) in results {
+                    for (id, output) in results.into_iter().flatten() {
                         text_results.push((id, output.text));
                         images.extend(output.images);
                     }
