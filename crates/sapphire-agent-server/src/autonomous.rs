@@ -459,16 +459,13 @@ impl AutonomousLoop {
         }
     }
 
-    /// Record a skip, or clear the record when the loop runs again.
+    /// Record a skip in the log, once per change of reason.
     ///
     /// The reason is logged only when it changed since the last cycle, so a
     /// long non-primary period produces one line instead of one per tick.
-    /// The log is the only sink — see [`skip_reason`].
-    fn note_skip(&mut self, reason: Option<String>) {
-        let Some(reason) = reason else {
-            self.last_skip_reason = None;
-            return;
-        };
+    /// The log is the only sink — see [`skip_reason`]. Clearing the record
+    /// when a cycle runs is the caller's business, not this function's.
+    fn note_skip(&mut self, reason: String) {
         if self.last_skip_reason.as_deref() != Some(reason.as_str()) {
             self.last_skip_reason = Some(reason.clone());
             info!("autonomous loop idle: {reason}");
@@ -516,7 +513,7 @@ impl AutonomousLoop {
         // Gate before the cycle, not inside it: a non-primary device must not
         // touch the shared status file at all, not even on an idle cycle.
         if let Some(reason) = Self::skip_reason(&role) {
-            self.note_skip(Some(reason));
+            self.note_skip(reason);
             return Ok(());
         }
         self.last_skip_reason = None;
@@ -2493,6 +2490,10 @@ mod tests {
             };
             lp.run_placed_cycle(primary).await.unwrap();
             assert!(lp.last_skip_reason.is_none());
+            assert!(
+                ws.join("state/autonomous.json").exists(),
+                "the running branch really ran a cycle"
+            );
             // … so the next skip of the same reason is logged afresh.
             lp.run_placed_cycle(secondary).await.unwrap();
             assert_eq!(skips(), 2, "the reset makes it log again");

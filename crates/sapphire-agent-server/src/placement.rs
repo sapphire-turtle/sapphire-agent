@@ -61,9 +61,11 @@ pub enum Role {
         me: Option<Device>,
         /// Whether this host is the workspace's primary device.
         primary: bool,
-        /// The workspace's primary device, when the ledger named one.
-        /// `None` means no primary has been elected yet, or the ledger
-        /// could not be read — not "unknown".
+        /// The workspace's primary device, when the ledger named one and
+        /// that device is still in `peers`. `None` covers three states the
+        /// enum cannot tell apart — no primary elected yet, the ledger read
+        /// failed, or the elected primary's row is gone — so a caller that
+        /// reports it must not claim which one it was (#484).
         primary_device: Option<Device>,
         /// The workspace's live devices, this host included.
         peers: Vec<Device>,
