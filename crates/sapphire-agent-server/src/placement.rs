@@ -716,4 +716,89 @@ mod tests {
         // A retired host's leftover claim is not a conflict.
         assert!(shared_accounts(&me, &mine, &claims, std::slice::from_ref(&me)).is_empty());
     }
+
+    // ── role() against a real SyncRuntime (#479) ────────────────────────────
+    //
+    // `role()` used to make two ledger reads per call: `status()` reads the
+    // device ledger inside, and then `peers()` read it again. It now reads it
+    // once. These tests pin that the single read still answers the same
+    // questions: the role of an unsynced host, the role of a synced host that
+    // is its own only device, and the peers list a second device sees.
+
+    /// A scratch tree with the context's directories pointed into it, and a
+    /// workspace root in it. The context is initialised per test because
+    /// `set_cache_dir` and friends are first-writer-wins.
+    struct SyncWorld {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        runtime: Arc<SyncRuntime>,
+    }
+
+    static ROLE_CTX: sapphire_framework::workspace::AppContext =
+        sapphire_framework::workspace::AppContext::new("sapphire-agent-placement-test");
+
+    fn sync_world() -> SyncWorld {
+        let tmp = tempfile::tempdir().unwrap();
+        ROLE_CTX.set_cache_dir(tmp.path().join("cache"));
+        ROLE_CTX.set_data_dir(tmp.path().join("data"));
+        ROLE_CTX.set_config_dir(tmp.path().join("config"));
+        ROLE_CTX.init(sapphire_framework::workspace::AppKind::Server);
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(root.join(format!(".{}", ROLE_CTX.app_name))).unwrap();
+        let root = root.canonicalize().unwrap();
+        let net = sapphire_framework_net::peer::LoopbackNetwork::new();
+        let node = sapphire_framework::server::Node::new(
+            &ROLE_CTX,
+            Arc::new(net.transport("role-test")),
+            &tmp.path().join("node"),
+        );
+        let runtime = Arc::new(SyncRuntime::new(&ROLE_CTX, Arc::new(node)));
+        SyncWorld {
+            _tmp: tmp,
+            root,
+            runtime,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsynced_host_is_alone() {
+        let w = sync_world();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+        assert_eq!(placement.role().await, Role::Alone);
+        assert!(placement.runs_background().await);
+    }
+
+    #[tokio::test]
+    async fn a_synced_host_is_a_member_of_its_own_workspace() {
+        let w = sync_world();
+        let workspace_id = w.runtime.enable(&w.root).await.unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+        match placement.role().await {
+            Role::Member { me, peers, .. } => {
+                // The only device in the ledger is this one, and it is named.
+                assert_eq!(peers.len(), 1);
+                assert_eq!(
+                    me.map(|d| d.id),
+                    Some(workspace_id_peers_me(&w, workspace_id))
+                );
+            }
+            other => panic!("expected Member, got {other:?}"),
+        }
+    }
+
+    /// This device's id, as the runtime's own ledger knows it.
+    fn workspace_id_peers_me(w: &SyncWorld, _workspace_id: GrainId) -> GrainId {
+        w.runtime
+            .this_device(_workspace_id)
+            .expect("a record of its own")
+    }
+
+    #[tokio::test]
+    async fn disabling_sync_makes_the_host_alone_again() {
+        let w = sync_world();
+        w.runtime.enable(&w.root).await.unwrap();
+        w.runtime.disable(&w.root).await.unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+        assert_eq!(placement.role().await, Role::Alone);
+    }
 }

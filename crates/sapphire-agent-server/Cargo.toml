@@ -234,6 +234,10 @@ libc = "0.2"
 # `start_paused` for tests that wait out a timeout without the wall clock.
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
+# The loopback transport for placement's role tests (#479). Version-matched to
+# what sapphire-framework 0.30 pulls in, so one crate graph stays.
+sapphire-framework-net = { version = "0.30", features = ["test-util"] }
+# `sync::testing` and the loopback transport, for placement's role tests (#479).
 tokio-tungstenite = "0.30.0"
 tracing-subscriber.workspace = true
 
