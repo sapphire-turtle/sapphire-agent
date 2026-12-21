@@ -3584,6 +3584,8 @@ pub(crate) async fn run_llm_turn(
         &mut tool_specs,
         avatar.as_ref().map(|a| a.caps()),
     );
+    // #414: `a2a_send` lists only the remote agents this profile may use.
+    crate::tools::a2a_tools::specialize_specs(&mut tool_specs, &state.config, &session_profile);
     // The client's own tools for this session go after the shared ones, and
     // are not subject to `visible_tool_predicate`, which is about the
     // shared set's host tools.

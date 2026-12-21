@@ -1012,6 +1012,9 @@ impl Agent {
                     &spec.name,
                 )
             });
+            // #414: same narrowing as the serve path, so both turn loops
+            // offer `a2a_send` with only this profile's agents.
+            crate::tools::a2a_tools::specialize_specs(specs, &self.config, &profile_name);
         }
 
         // Context compression config
