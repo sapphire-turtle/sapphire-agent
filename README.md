@@ -636,11 +636,14 @@ steps:
 When a break starts, suggest standing up and stretching.
 ```
 
-Each step is at least 1 minute and a run has at most 24 cycles: every step's
-end is a model turn, and any room can write a preset. The body is optional and
-is added to every step and finish message as notes on wording, fenced so the
-model does not take it as instructions — a preset written in one room runs with
-the tools of whichever room starts it. The agent
+Each step is at least 1 minute, a run has at most 24 cycles, a preset has at
+most 64 steps, at most 512 model turns in total, a body of at most 4,000 bytes
+and a label of at most 120 bytes: every step's end is a model turn, and any
+room can write a preset. The body is optional and is added to every step and
+finish message as notes on wording, fenced so the model does not take it as
+instructions — a `<` in the body is written as a character reference, so it
+cannot close the fence early — and a preset written in one room runs with the
+tools of whichever room starts it. The agent
 edits presets with `timer_config` (`list` / `read` / `write`), which, unlike
 `heartbeat_config` and the other definition tools, every room may use: no
 `admin` needed. An edit applies from the next start.
@@ -1001,7 +1004,10 @@ refused before permissions are consulted at all.
 While a task runs, `<workspace>/state/autonomous.json` carries a one-line
 reason (`task: journal, turn 2/3`) so you can tell what the agent is doing
 without reading the session. Task definitions are re-read every cycle, so
-editing one takes effect without a restart.
+editing one takes effect without a restart. A host that is not the primary
+device of a synced workspace skips its cycles and says why in its own log;
+it does not write `state/autonomous.json`, which is synced newest-wins and
+belongs to the primary device (#458).
 
 ## Editing the agent's own definitions
 

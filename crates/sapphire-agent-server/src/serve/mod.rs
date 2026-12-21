@@ -2951,8 +2951,14 @@ impl TurnLoop<'_> {
                     // closes both, and the same hallucinated-name gap on
                     // the ordinary (non-subagent) path.
                     let mut permitted: Vec<crate::provider::ToolCall> = Vec::new();
-                    let mut refused: Vec<(String, String)> = Vec::new();
-                    for call in &tool_calls {
+                    // Where each permitted call sat in `tool_calls`, so
+                    // its result lands at that position (#464).
+                    let mut permitted_call_at: Vec<usize> = Vec::new();
+                    // The call's position in `tool_calls`, so a refused
+                    // result can be stored at its own position instead of
+                    // trailing the resolved ones (#464).
+                    let mut refused_at: Vec<(usize, String, String)> = Vec::new();
+                    for (call_idx, call) in tool_calls.iter().enumerate() {
                         use crate::tools::policy::{
                             Allow, Refusal, allow, refusal_message, unavailable_message,
                         };
@@ -2988,11 +2994,12 @@ impl TurnLoop<'_> {
                                 // to know this one is running rather than
                                 // still waiting on it.
                                 progress.tool_allowed(&call.id).await;
+                                permitted_call_at.push(call_idx);
                                 permitted.push(call.clone());
                             }
                             Some(reason) => {
                                 info!("Refused tool {} (id={}): {reason}", call.name, call.id);
-                                refused.push((call.id.clone(), reason));
+                                refused_at.push((call_idx, call.id.clone(), reason));
                             }
                         }
                     }
@@ -3033,7 +3040,7 @@ impl TurnLoop<'_> {
                         subagent_depth: self.subagent_depth,
                         session_profile: self.session_profile.clone(),
                     });
-                    let mut results: Vec<(String, crate::tools::ToolOutput)> =
+                    let mut results_raw: Vec<(String, crate::tools::ToolOutput)> =
                         futures_util::future::join_all(permitted.into_iter().map(|c| {
                             let tools = Arc::clone(&tools);
                             let session_tools = session_tools.clone();
@@ -3089,7 +3096,7 @@ impl TurnLoop<'_> {
                                     crate::tools::avatar_tools::scope_avatar_turn(avatar, fut);
                                 let fut = scope_turn_context(turn_ctx, fut);
                                 // Both remaining scopes have to wrap
-                                // execution too: the timer bridge reads one
+                                // execution too: the timer tools read one
                                 // task-local and the client-side tools read
                                 // the other, and either missing breaks that
                                 // set of tools. Each arm awaits in place
@@ -3124,8 +3131,22 @@ impl TurnLoop<'_> {
                     // have another route, and ACP's `Refusal` stop reason
                     // means "the agent declined", which is a different
                     // thing from "the user declined".
-                    for (id, reason) in refused {
-                        results.push((id, crate::tools::ToolOutput::from(reason)));
+                    //
+                    // Stored at the refusal's own call position, not
+                    // appended after the resolved results: a consumer that
+                    // pairs `results[i]` with `tool_calls[i]` (replay
+                    // tooling, transcript diffing) would otherwise read a
+                    // corrupted history. The API does not require the
+                    // order, so this is about the stored record.
+                    let mut results: Vec<Option<(String, crate::tools::ToolOutput)>> =
+                        vec![None; tool_calls.len()];
+                    for (output_idx, output) in
+                        std::mem::take(&mut results_raw).into_iter().enumerate()
+                    {
+                        results[permitted_call_at[output_idx]] = Some(output);
+                    }
+                    for (call_idx, id, reason) in refused_at {
+                        results[call_idx] = Some((id, crate::tools::ToolOutput::from(reason)));
                     }
 
                     // Notify client of each tool completing
@@ -3135,7 +3156,11 @@ impl TurnLoop<'_> {
 
                     let mut text_results = Vec::with_capacity(results.len());
                     let mut images = Vec::new();
-                    for (id, output) in results {
+                    // The `None` slots are impossible once every call is
+                    // answered — permitted ones by their result, refused
+                    // ones by their refusal — and `flatten` drops any
+                    // that is somehow still open rather than panicking.
+                    for (id, output) in results.into_iter().flatten() {
                         text_results.push((id, output.text));
                         images.extend(output.images);
                     }
@@ -3450,6 +3475,7 @@ pub(crate) async fn run_llm_turn(
                         name: &session_profile,
                         config,
                     }),
+                state.config.guards_host_paths(&session_profile),
             )
             .await;
         if sp.is_empty() { None } else { Some(sp) }
@@ -3559,6 +3585,8 @@ pub(crate) async fn run_llm_turn(
         &mut tool_specs,
         avatar.as_ref().map(|a| a.caps()),
     );
+    // #414: `a2a_send` lists only the remote agents this profile may use.
+    crate::tools::a2a_tools::specialize_specs(&mut tool_specs, &state.config, &session_profile);
     // The client's own tools for this session go after the shared ones, and
     // are not subject to `visible_tool_predicate`, which is about the
     // shared set's host tools.
@@ -4709,6 +4737,83 @@ mod tests {
             );
         }
         assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// The stored tool results come back in the order the model made the
+    /// calls, not the order the tools happened to resolve in — and a
+    /// refused call's result sits at its own call position instead of
+    /// trailing everything else (#464).
+    #[tokio::test]
+    async fn tool_results_are_stored_in_call_order_with_refusals_interleaved() {
+        let state = ServeState::for_test_scripted(
+            false,
+            vec![
+                crate::provider::ChatResponse {
+                    prompt_usage: None,
+                    text: None,
+                    tool_calls: vec![
+                        crate::provider::ToolCall {
+                            id: "a".into(),
+                            name: "echo".into(),
+                            input: json!({"text": "A"}),
+                        },
+                        crate::provider::ToolCall {
+                            id: "b".into(),
+                            name: "no_such_tool".into(),
+                            input: json!({}),
+                        },
+                        crate::provider::ToolCall {
+                            id: "c".into(),
+                            name: "echo".into(),
+                            input: json!({"text": "C"}),
+                        },
+                    ],
+                    stop_reason: None,
+                },
+                final_round("done"),
+            ],
+        );
+        state.tools.register_tool(Box::new(EchoTool::new())).await;
+
+        run_llm_turn(
+            Arc::clone(&state),
+            "call-order".into(),
+            ChatMessage::user("go"),
+            Arc::new(NullProgress),
+            None,
+        )
+        .await;
+
+        let messages = state.sessions.lock().await;
+        let history = messages.get("call-order").expect("the session exists");
+        let result_ids: Vec<String> = history
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter_map(|part| match part {
+                ContentPart::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            result_ids,
+            vec!["a".to_string(), "b".to_string(), "c".to_string()],
+            "tool results must pair with the calls in call order: {history:?}"
+        );
+        let refused = history
+            .iter()
+            .flat_map(|m| &m.parts)
+            .find_map(|part| match part {
+                ContentPart::ToolResult {
+                    tool_use_id,
+                    content,
+                } if tool_use_id == "b" => Some(content.clone()),
+                _ => None,
+            })
+            .expect("the refused call still owes the model a tool_result");
+        assert!(
+            refused.contains("not available"),
+            "the refusal reason must be preserved: {refused}"
+        );
     }
 
     #[tokio::test]

@@ -61,6 +61,10 @@ pub enum Role {
         me: Option<Device>,
         /// Whether this host is the workspace's primary device.
         primary: bool,
+        /// The workspace's primary device, when the ledger named one.
+        /// `None` means no primary has been elected yet, or the ledger
+        /// could not be read — not "unknown".
+        primary_device: Option<Device>,
         /// The workspace's live devices, this host included.
         peers: Vec<Device>,
     },
@@ -69,6 +73,10 @@ pub enum Role {
 /// Asks the framework where this host stands.
 pub struct Placement {
     synced: Option<Synced>,
+    /// What [`Placement::role`] answers without asking anything, for the
+    /// test seam of [`Placement::for_test_role`]. `None` on every host
+    /// built by `alone` or `synced`, whose role the runtime decides.
+    fixed: Option<Role>,
 }
 
 struct Synced {
@@ -79,47 +87,91 @@ struct Synced {
 impl Placement {
     /// A host with no sync: it runs everything.
     pub fn alone() -> Arc<Placement> {
-        Arc::new(Placement { synced: None })
+        Arc::new(Placement {
+            synced: None,
+            fixed: None,
+        })
     }
 
     /// A host whose workspace `root` may be synced through `runtime`.
     pub fn synced(runtime: Arc<SyncRuntime>, root: PathBuf) -> Arc<Placement> {
         Arc::new(Placement {
             synced: Some(Synced { runtime, root }),
+            fixed: None,
+        })
+    }
+
+    /// A host whose role is always `fixed`, with no sync runtime behind it.
+    ///
+    /// Tests only: a test that wants a secondary host would otherwise have
+    /// to stand up a real `SyncRuntime`, a device ledger and an election to
+    /// get one, which says nothing more about the code under test than the
+    /// role it hands back. The production path is untouched — `role` still
+    /// asks the runtime for every host built by [`Placement::alone`] or
+    /// [`Placement::synced`].
+    #[cfg(test)]
+    pub(crate) fn for_test_role(fixed: Role) -> Arc<Placement> {
+        Arc::new(Placement {
+            synced: None,
+            fixed: Some(fixed),
         })
     }
 
     /// This host's role now. Asks the sync runtime each time: sync can be turned
     /// on or off, and the primary re-elected, while the agent runs.
     pub async fn role(&self) -> Role {
+        if let Some(fixed) = &self.fixed {
+            return fixed.clone();
+        }
         let Some(s) = &self.synced else {
             return Role::Alone;
         };
-        // `status` also refreshes the roles `is_primary` reads.
         let status = s.runtime.status(&s.root).await;
         let (true, Some(workspace_id)) = (status.enabled, status.workspace_id) else {
             return Role::Alone;
         };
-        let primary = s.runtime.is_primary(workspace_id);
-        // The workspace's ledger, as this server's node knows it.
-        let peers: Vec<Device> = s
-            .runtime
-            .peers(workspace_id)
-            .map(|p| {
+        // The workspace's ledger, as this server's node knows it. One
+        // call answers both who this host is and who the primary is; a
+        // failed read falls back to the runtime's in-memory elected
+        // roles, so a corrupt ledger demotes nobody silently (#437 I2).
+        let ledger = s.runtime.peers(workspace_id);
+        let (peers, primary_id) = match &ledger {
+            Ok(p) => (
                 p.peers
                     .iter()
                     .map(|d| Device {
                         id: d.device_id,
                         name: d.name.clone(),
                     })
-                    .collect()
-            })
-            .unwrap_or_default();
+                    .collect::<Vec<_>>(),
+                p.roles_for(workspace_id).and_then(|r| r.primary),
+            ),
+            Err(e) => {
+                warn!("placement: cannot read the device ledger: {e:#}");
+                // No retry: an empty peer list cannot name a primary
+                // anyway, and the in-memory fallback below is the
+                // recovery the comment promises.
+                (Vec::new(), None)
+            }
+        };
         let me = s
             .runtime
             .this_device(workspace_id)
             .and_then(|id| peers.iter().find(|d| d.id == id).cloned());
-        Role::Member { me, primary, peers }
+        let primary = match primary_id {
+            Some(id) => me.as_ref().is_some_and(|m| m.id == id),
+            // The ledger read failed: fall back to the runtime's
+            // in-memory election, which is what runs_background used.
+            None if ledger.is_err() => s.runtime.is_primary(workspace_id),
+            None => false,
+        };
+        let primary_device = primary_id.and_then(|id| peers.iter().find(|d| d.id == id).cloned());
+        Role::Member {
+            me,
+            primary,
+            primary_device,
+            peers,
+        }
     }
 
     /// Whether this host runs the work that must happen once and has no
@@ -188,7 +240,10 @@ pub enum Runner {
 /// another host is not visible from here, and falling back across hosts
 /// could deliver twice.
 pub fn heartbeat_runner(target: &HeartbeatTarget, view: &HostView<'_>) -> Runner {
-    let Role::Member { me, primary, peers } = view.role else {
+    let Role::Member {
+        me, primary, peers, ..
+    } = view.role
+    else {
         return Runner::Here;
     };
     let primary = *primary;
@@ -500,6 +555,7 @@ mod tests {
                 let role = Role::Member {
                     me: Some(me.clone()),
                     primary,
+                    primary_device: None,
                     peers: peers.clone(),
                 };
                 let local: HashMap<String, String> =
@@ -618,6 +674,7 @@ mod tests {
         let role = Role::Member {
             me: Some(w.laptop.clone()),
             primary: false,
+            primary_device: None,
             peers,
         };
         let local = HashMap::new();
@@ -702,6 +759,37 @@ mod tests {
         assert!(read_claims(tmp.path()).is_empty());
     }
 
+    /// The test seam answers with the role it was built with, and does not
+    /// need a sync runtime to do it.
+    #[tokio::test]
+    async fn for_test_role_answers_with_the_role_it_was_given() {
+        let me = dev("laptop");
+        let desk = dev("desk");
+        let p = Placement::for_test_role(Role::Member {
+            me: Some(me.clone()),
+            primary: false,
+            primary_device: Some(desk.clone()),
+            peers: vec![me.clone(), desk.clone()],
+        });
+        assert_eq!(
+            p.role().await,
+            Role::Member {
+                me: Some(me.clone()),
+                primary: false,
+                primary_device: Some(desk.clone()),
+                peers: vec![me, desk],
+            },
+            "the role comes back as given"
+        );
+        assert!(!p.runs_background().await, "a secondary runs no background");
+        assert!(
+            Placement::for_test_role(Role::Alone)
+                .runs_background()
+                .await,
+            "an unsynced host runs everything"
+        );
+    }
+
     #[test]
     fn the_same_account_on_two_live_hosts_is_found() {
         let me = dev("desk");
@@ -715,5 +803,94 @@ mod tests {
         assert_eq!(shared_accounts(&me, &mine, &claims, &peers).len(), 1);
         // A retired host's leftover claim is not a conflict.
         assert!(shared_accounts(&me, &mine, &claims, std::slice::from_ref(&me)).is_empty());
+    }
+
+    // ── role() against a real SyncRuntime (#479) ────────────────────────────
+    //
+    // `role()` used to make two ledger reads per call: `status()` reads the
+    // device ledger inside, and then `peers()` read it again. It now reads it
+    // once. These tests pin the *answers* that single read gives — the role of
+    // an unsynced host, the role of a synced host that is its own only device,
+    // and the peers list such a host sees. They do not count reads.
+
+    /// A scratch tree with the context's directories pointed into it, and a
+    /// workspace root in it.
+    ///
+    /// Each world gets its own leaked `AppContext`: `set_cache_dir` and
+    /// friends are first-writer-wins (`OnceLock`), so a shared static context
+    /// would hand every test after the first a directory it never chose, and
+    /// the tests run in parallel. Leaking is the framework's own test idiom
+    /// and costs one context per test.
+    struct SyncWorld {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        runtime: Arc<SyncRuntime>,
+    }
+
+    fn sync_world() -> SyncWorld {
+        let ctx: &'static sapphire_framework::workspace::AppContext = Box::leak(Box::new(
+            sapphire_framework::workspace::AppContext::new("sapphire-agent-placement-test"),
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        ctx.set_cache_dir(tmp.path().join("cache"));
+        ctx.set_data_dir(tmp.path().join("data"));
+        ctx.set_config_dir(tmp.path().join("config"));
+        ctx.init(sapphire_framework::workspace::AppKind::Server);
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(root.join(format!(".{}", ctx.app_name))).unwrap();
+        let root = root.canonicalize().unwrap();
+        let net = sapphire_framework_net::peer::LoopbackNetwork::new();
+        // The node gets a data dir of its own, outside the context's: it
+        // writes its invites and availability files there and owns them.
+        let node = sapphire_framework::server::Node::new(
+            ctx,
+            Arc::new(net.transport("role-test")),
+            &tmp.path().join("node"),
+        );
+        let runtime = Arc::new(SyncRuntime::new(ctx, Arc::new(node)));
+        SyncWorld {
+            _tmp: tmp,
+            root,
+            runtime,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsynced_host_is_alone() {
+        let w = sync_world();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+        assert_eq!(placement.role().await, Role::Alone);
+        assert!(placement.runs_background().await);
+    }
+
+    #[tokio::test]
+    async fn a_synced_host_is_a_member_of_its_own_workspace() {
+        let w = sync_world();
+        let workspace_id = w.runtime.enable(&w.root).await.unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+        match placement.role().await {
+            Role::Member { me, peers, .. } => {
+                // The only device in the ledger is this one, and `me` is that
+                // device found inside the peers list — not merely a lookup
+                // that happened to succeed.
+                assert_eq!(peers.len(), 1);
+                let mine = w
+                    .runtime
+                    .this_device(workspace_id)
+                    .expect("a record of its own");
+                assert_eq!(me.map(|d| d.id), Some(mine));
+                assert_eq!(peers.iter().filter(|d| d.id == mine).count(), 1);
+            }
+            other => panic!("expected Member, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn disabling_sync_makes_the_host_alone_again() {
+        let w = sync_world();
+        w.runtime.enable(&w.root).await.unwrap();
+        w.runtime.disable(&w.root).await.unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+        assert_eq!(placement.role().await, Role::Alone);
     }
 }

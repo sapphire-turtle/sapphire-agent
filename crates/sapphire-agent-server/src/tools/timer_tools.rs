@@ -188,9 +188,11 @@ impl Tool for TimerPresetTool {
             .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
         let preset = find_preset(&self.dir, name)?;
         let origin = origin_for("timer_preset")?;
-        let total_cycles = cycles_override
-            .unwrap_or(preset.cycles)
-            .clamp(1, crate::timer_config::MAX_CYCLES);
+        // Same zero-means-one rule `set_preset` applies, for the
+        // confirmation message only. No clamp: an out-of-range override
+        // is refused by `set_preset` before this number is ever shown,
+        // so clamping here would only hide that.
+        let total_cycles = cycles_override.unwrap_or(preset.cycles).max(1);
         let total_min: f64 =
             preset.steps.iter().map(|s| s.minutes).sum::<f64>() * f64::from(total_cycles);
         let (preset_name, steps) = (preset.name.clone(), preset.steps.len());
