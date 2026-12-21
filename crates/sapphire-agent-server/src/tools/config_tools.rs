@@ -481,14 +481,27 @@ impl ConfigTool {
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
+                // The loader's own verdict first: a file it would skip
+                // must not be listed bare, indistinguishable from a
+                // valid one (#482 — the #476 confusion, for the three
+                // directories #477 left out).
+                let raw = std::fs::read_to_string(&path);
+                match raw
+                    .as_deref()
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| parse_for_listing(self.dir, stem, raw))
+                {
+                    Ok(()) => {}
+                    Err(e) => {
+                        lines.push(format!("{stem} (broken: {e})"));
+                        continue;
+                    }
+                }
                 if !self.dir.supports_enabled() {
                     lines.push(stem.to_string());
                     continue;
                 }
-                match std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|raw| declared_enabled(&raw))
-                {
+                match raw.ok().and_then(|raw| declared_enabled(&raw)) {
                     Some(true) => lines.push(format!("{stem} (enabled)")),
                     Some(false) => lines.push(format!("{stem} (disabled)")),
                     // No frontmatter: not a definition the loader loads
@@ -505,7 +518,33 @@ impl ConfigTool {
         lines.sort();
         Ok(lines.join("\n"))
     }
+}
 
+/// The loader's own parse for `list`: `Ok(())` when the file would
+/// load, `Err(reason)` with the reason the loader would skip it.
+/// The same parses the loaders themselves use, so "broken" here means
+/// exactly "the loader skips this file". It is a subset of what
+/// `validate` refuses on write: `validate` also rejects files the
+/// loader *keeps* but whose schedule or subagent profiles are unusable.
+fn parse_for_listing(dir: ConfigDir, name: &str, raw: &str) -> Result<(), String> {
+    match dir {
+        ConfigDir::Heartbeat => {
+            crate::heartbeat_config::parse_definition(name, raw)?;
+        }
+        ConfigDir::Autonomous => {
+            crate::autonomous_config::parse_definition(name, raw)?;
+        }
+        ConfigDir::Timer => {
+            crate::timer_config::parse_definition(name, raw)?;
+        }
+        ConfigDir::Agents => {
+            crate::agents::parse_definition(name, raw)?;
+        }
+    }
+    Ok(())
+}
+
+impl ConfigTool {
     fn read(&self, input: &serde_json::Value) -> Result<String> {
         let name = input["name"].as_str().context("missing 'name'")?;
         let abs = definition_path(&self.workspace_root, self.dir.dir_name(), name)?;
@@ -1589,6 +1628,65 @@ mod tests {
             call(&empty.tool, json!({"action": "list"})).await.unwrap(),
             "No autonomous definitions."
         );
+    }
+
+    #[tokio::test]
+    async fn list_marks_a_file_the_loader_would_skip_as_broken() {
+        // #482: the #476 confusion for the three directories #477 left
+        // out — a file the loader skips must not be listed bare.
+        let cases: [(ConfigDir, &str, &str, &str); 4] = [
+            (
+                ConfigDir::Heartbeat,
+                "heartbeat/bad.md",
+                "# no frontmatter\n",
+                "no YAML frontmatter",
+            ),
+            (
+                ConfigDir::Autonomous,
+                "autonomous/bad.md",
+                "---\nbody: x\n---\n\n",
+                "body is not empty",
+            ),
+            (
+                ConfigDir::Agents,
+                "agents/bad.md",
+                "---\ntools: []\n---\nReview.\n",
+                "description` is required",
+            ),
+            (
+                ConfigDir::Timer,
+                "timer/bad.md",
+                "# no frontmatter\n",
+                "no YAML frontmatter",
+            ),
+        ];
+        for (dir, rel, content, reason) in cases {
+            let f = fixture(dir);
+            std::fs::write(f.root.join(rel), content).unwrap();
+            let listing = call(&f.tool, json!({"action": "list"})).await.unwrap();
+            assert!(
+                listing.contains("bad (broken:"),
+                "{dir:?} listing is {listing:?}, expected a broken marker for {rel}"
+            );
+            assert!(
+                listing.contains(reason),
+                "{dir:?} listing is {listing:?}, expected {reason:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_still_marks_valid_files_enabled_or_disabled() {
+        // The broken marker must not swallow the enabled/disabled states.
+        let f = fixture(ConfigDir::Heartbeat);
+        std::fs::write(
+            f.root.join("heartbeat/good.md"),
+            "---\nschedule: \"0 8 * * *\"\nenabled: false\n---\nOff.\n",
+        )
+        .unwrap();
+        let listing = call(&f.tool, json!({"action": "list"})).await.unwrap();
+        assert!(listing.contains("good (disabled)"), "{listing}");
+        assert!(!listing.contains("broken"), "{listing}");
     }
 
     #[tokio::test]
