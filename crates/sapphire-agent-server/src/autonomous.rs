@@ -87,8 +87,9 @@ pub fn marker(task: &str) -> String {
 ///
 /// `status` is `"idle"` or `"running"`, `reason` is the one-line human
 /// answer to "why", and `updated_at` is how a human tells a live loop from
-/// a stopped one. Nothing machine-reads this file. A non-primary device
-/// never writes it — its skips go to its own log (#437, #458).
+/// a stopped one. Nothing machine-reads this file. Only the primary
+/// device of a synced workspace writes it — a non-primary device's skips
+/// go to its own log (#437, #458).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutonomousState {
     pub status: String,
@@ -466,9 +467,11 @@ impl AutonomousLoop {
 
     /// Record a skip, or clear the record when the loop runs again.
     ///
-    /// Returns whether the caller should skip this cycle. The reason is
-    /// logged only when it changed since the last cycle, so a long
-    /// non-primary period produces one line instead of one per tick.
+    /// `None` means the loop runs (an unsynced workspace, or the primary
+    /// device of a synced one): the record is cleared and `false` is
+    /// returned. The reason is logged only when it changed since the
+    /// last cycle, so a long non-primary period produces one line
+    /// instead of one per tick.
     ///
     /// The log is the only sink: `state/autonomous.json` is synced
     /// newest-wins, so a secondary writing into it can overwrite the
@@ -516,9 +519,12 @@ impl AutonomousLoop {
     /// touching the shared status file, so an idle cycle cannot overwrite
     /// the primary's status or leave conflict copies behind (#458).
     async fn run_placed_cycle(&mut self, runs_background: bool) -> anyhow::Result<()> {
-        // Gate before the cycle, not inside it: a non-primary device must not
-        // touch the shared status file at all, not even on an idle cycle.
+        // Gate before the cycle, not inside it: only the primary device
+        // touches the shared status file, not even on an idle cycle.
         if !runs_background {
+            // `skip_reason` answers `None` for a host that does run
+            // background work, so a `false` here always names a reason;
+            // the `None` arm of `note_skip` exists for the running case.
             let reason = self.skip_reason().await;
             self.note_skip(reason);
             return Ok(());
@@ -2370,7 +2376,8 @@ mod tests {
 
     /// A loop whose placement says it runs background work writes no skip
     /// state: an unsynced workspace (or the primary) never records a skip
-    /// reason, even when a task file exists.
+    /// reason, even when a task file exists. Its cycle still writes the
+    /// shared status file — that write belongs to the host that runs.
     #[tokio::test]
     async fn a_running_loop_writes_no_skip_state() {
         let state = crate::serve::ServeState::for_test_scripted(false, vec![response("ok")]);
