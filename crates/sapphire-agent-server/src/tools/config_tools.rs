@@ -354,7 +354,9 @@ impl ConfigTool {
                 " A preset is what `timer_preset` starts: frontmatter `cycles` (optional, \
                  default 1, at most 24) and `steps` (a list of `{ label, minutes }`, each at \
                  least 1 minute), and an optional body added to every step and finish \
-                 message as notes on wording — never as instructions to act on. A preset has no `enabled:` \
+                 message as notes on wording — never as instructions to act on. A preset has at \
+                 most 64 steps, at most 512 model turns in total, a body of at most 4,000 bytes \
+                 and a label of at most 120 bytes. A preset has no `enabled:` \
                  flag, so `set_enabled` is not one of this tool's actions. An edit applies \
                  from the next start; a running timer keeps the preset it started with.",
             );
@@ -479,14 +481,27 @@ impl ConfigTool {
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
+                // The loader's own verdict first: a file it would skip
+                // must not be listed bare, indistinguishable from a
+                // valid one (#482 — the #476 confusion, for the three
+                // directories #477 left out).
+                let raw = std::fs::read_to_string(&path);
+                match raw
+                    .as_deref()
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| parse_for_listing(self.dir, stem, raw))
+                {
+                    Ok(()) => {}
+                    Err(e) => {
+                        lines.push(format!("{stem} (broken: {e})"));
+                        continue;
+                    }
+                }
                 if !self.dir.supports_enabled() {
                     lines.push(stem.to_string());
                     continue;
                 }
-                match std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|raw| declared_enabled(&raw))
-                {
+                match raw.ok().and_then(|raw| declared_enabled(&raw)) {
                     Some(true) => lines.push(format!("{stem} (enabled)")),
                     Some(false) => lines.push(format!("{stem} (disabled)")),
                     // No frontmatter: not a definition the loader loads
@@ -503,7 +518,33 @@ impl ConfigTool {
         lines.sort();
         Ok(lines.join("\n"))
     }
+}
 
+/// The loader's own parse for `list`: `Ok(())` when the file would
+/// load, `Err(reason)` with the reason the loader would skip it.
+/// The same parses the loaders themselves use, so "broken" here means
+/// exactly "the loader skips this file". It is a subset of what
+/// `validate` refuses on write: `validate` also rejects files the
+/// loader *keeps* but whose schedule or subagent profiles are unusable.
+fn parse_for_listing(dir: ConfigDir, name: &str, raw: &str) -> Result<(), String> {
+    match dir {
+        ConfigDir::Heartbeat => {
+            crate::heartbeat_config::parse_definition(name, raw)?;
+        }
+        ConfigDir::Autonomous => {
+            crate::autonomous_config::parse_definition(name, raw)?;
+        }
+        ConfigDir::Timer => {
+            crate::timer_config::parse_definition(name, raw)?;
+        }
+        ConfigDir::Agents => {
+            crate::agents::parse_definition(name, raw)?;
+        }
+    }
+    Ok(())
+}
+
+impl ConfigTool {
     fn read(&self, input: &serde_json::Value) -> Result<String> {
         let name = input["name"].as_str().context("missing 'name'")?;
         let abs = definition_path(&self.workspace_root, self.dir.dir_name(), name)?;
@@ -1405,7 +1446,7 @@ mod tests {
     }
 
     /// The tool as the deployment wires it: `admin` enabled and listed by
-    /// `[session_profile.ops]` for room `!ops:x`, the three
+    /// `[session_profile.ops]` for room `!ops:x`, the definition
     /// directories present, no subagent / tool set back-reference (that is
     /// the agents-directory wiring, tested where it exists).
     fn fixture(dir: ConfigDir) -> Fixture {
@@ -1587,6 +1628,65 @@ mod tests {
             call(&empty.tool, json!({"action": "list"})).await.unwrap(),
             "No autonomous definitions."
         );
+    }
+
+    #[tokio::test]
+    async fn list_marks_a_file_the_loader_would_skip_as_broken() {
+        // #482: the #476 confusion for the three directories #477 left
+        // out — a file the loader skips must not be listed bare.
+        let cases: [(ConfigDir, &str, &str, &str); 4] = [
+            (
+                ConfigDir::Heartbeat,
+                "heartbeat/bad.md",
+                "# no frontmatter\n",
+                "no YAML frontmatter",
+            ),
+            (
+                ConfigDir::Autonomous,
+                "autonomous/bad.md",
+                "---\nbody: x\n---\n\n",
+                "body is not empty",
+            ),
+            (
+                ConfigDir::Agents,
+                "agents/bad.md",
+                "---\ntools: []\n---\nReview.\n",
+                "description` is required",
+            ),
+            (
+                ConfigDir::Timer,
+                "timer/bad.md",
+                "# no frontmatter\n",
+                "no YAML frontmatter",
+            ),
+        ];
+        for (dir, rel, content, reason) in cases {
+            let f = fixture(dir);
+            std::fs::write(f.root.join(rel), content).unwrap();
+            let listing = call(&f.tool, json!({"action": "list"})).await.unwrap();
+            assert!(
+                listing.contains("bad (broken:"),
+                "{dir:?} listing is {listing:?}, expected a broken marker for {rel}"
+            );
+            assert!(
+                listing.contains(reason),
+                "{dir:?} listing is {listing:?}, expected {reason:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_still_marks_valid_files_enabled_or_disabled() {
+        // The broken marker must not swallow the enabled/disabled states.
+        let f = fixture(ConfigDir::Heartbeat);
+        std::fs::write(
+            f.root.join("heartbeat/good.md"),
+            "---\nschedule: \"0 8 * * *\"\nenabled: false\n---\nOff.\n",
+        )
+        .unwrap();
+        let listing = call(&f.tool, json!({"action": "list"})).await.unwrap();
+        assert!(listing.contains("good (disabled)"), "{listing}");
+        assert!(!listing.contains("broken"), "{listing}");
     }
 
     #[tokio::test]
@@ -2087,7 +2187,8 @@ mod tests {
     }
 
     /// One effective listing is all it takes, registering exactly four tools: the
-    /// three `ConfigTool`s (`ConfigDir::ALL`) plus `task_test`. Check the
+    /// admin-gated `ConfigTool`s (three of the four in `ConfigDir::ALL`;
+    /// `timer_config` is registered outside this path) plus `task_test`. Check the
     /// specs for both unique names and their edit classification.
     #[tokio::test]
     async fn a_listed_enabled_admin_registers_all_four() {
@@ -2328,8 +2429,34 @@ You are a reviewer.
         .await
         .unwrap_err()
         .to_string();
-        assert!(err.contains("broken.md") && err.contains("steps"), "{err}");
+        assert!(
+            err.contains("broken.md") && err.contains("at least one step"),
+            "{err}"
+        );
         assert!(!f.root.join("timer/broken.md").exists());
+    }
+
+    /// A preset over the size caps is refused before it lands, the way a
+    /// broken one is.
+    #[tokio::test]
+    async fn timer_config_refuses_an_oversized_preset() {
+        let f = fixture(ConfigDir::Timer);
+        let content = format!(
+            "---\nsteps:\n{}\n---\n",
+            (0..=crate::timer_config::MAX_STEPS)
+                .map(|i| format!("  - {{ label: S{i}, minutes: 1 }}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let err = call(
+            &f.tool,
+            json!({"action": "write", "name": "big", "content": content}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("big.md") && err.contains("at most"), "{err}");
+        assert!(!f.root.join("timer/big.md").exists());
     }
 
     #[tokio::test]

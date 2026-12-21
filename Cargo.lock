@@ -10277,6 +10277,7 @@ dependencies = [
  "same-file",
  "sapphire-agent-core",
  "sapphire-framework",
+ "sapphire-framework-net",
  "sapphire-framework-server-api",
  "serde",
  "serde_ignored",

@@ -1279,7 +1279,17 @@ impl SubagentTool {
             );
         }
 
-        let system = subagent_system_prompt(def);
+        let mut system = subagent_system_prompt(def);
+        // #436: a subagent inherits the parent's shell/fs tools, so a
+        // worker-shaped parent's guard must travel with the delegation —
+        // otherwise the child processes injected content with the same
+        // reach and no warning.
+        if ctx.state.config.guards_host_paths(&ctx.session_profile) {
+            system.push_str("\n\n---\n\n");
+            system.push_str(&crate::workspace::render_host_path_guard(
+                ctx.state.workspace.dir(),
+            ));
+        }
         let mut specs = subagent_tool_specs(
             def,
             &ctx.visible_specs,
@@ -2567,6 +2577,17 @@ mod tests {
                 .clone()
         }
 
+        /// The `system` prompt the most recent `chat()` call received.
+        fn last_system(&self) -> Option<String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .last()
+                .expect("a call was recorded")
+                .0
+                .clone()
+        }
+
         /// The `tool_specs` the most recent `chat()` call received.
         fn last_specs(&self) -> Vec<ToolSpec> {
             self.calls
@@ -2720,6 +2741,14 @@ mod tests {
         visible_specs: Vec<ToolSpec>,
         progress: std::sync::Arc<dyn crate::serve::TurnHost>,
     ) -> std::sync::Arc<crate::serve::TurnContext> {
+        // The fixture's only session profile, named explicitly: picking
+        // it by HashMap order would make every guard test order-dependent
+        // the moment a second profile exists (#473).
+        let session_profile = "developer".to_string();
+        assert!(
+            state.config.session_profiles.contains_key(&session_profile),
+            "the test fixture must carry the 'developer' session profile"
+        );
         std::sync::Arc::new(crate::serve::TurnContext {
             state,
             provider,
@@ -2733,7 +2762,10 @@ mod tests {
             // pass because a test handed it a `Some`.
             session_id: None,
             subagent_depth: 0,
-            session_profile: "default".into(),
+            // The fixture state's only session profile, so a test that
+            // re-points `permission` on it (the #436 guard test) also
+            // moves the profile this context resolves through.
+            session_profile,
         })
     }
 
@@ -2824,6 +2856,84 @@ mod tests {
             !texts.iter().any(|t| t.contains("PARENT ONLY")),
             "nothing from outside the stored child history may reach a \
              resumed call: {texts:?}"
+        );
+    }
+
+    /// #436: a subagent inherits the parent's shell/fs tools, so the
+    /// host-path guard must travel with the delegation. A worker-shaped
+    /// parent (shell+fs, no admin) gets the block appended to the
+    /// child's system prompt; an admin parent does not.
+    #[tokio::test]
+    async fn a_worker_shaped_parent_passes_the_host_path_guard_to_its_child() {
+        let tool = SubagentTool::new(resumable_defs(), false);
+        let mut state = crate::serve::ServeState::for_test(false);
+        {
+            let st = Arc::get_mut(&mut state).unwrap();
+            st.config.permission_profiles.insert(
+                "admin".into(),
+                crate::config::PermissionProfileConfig {
+                    tools: vec![
+                        crate::config::ToolGroup::Fs,
+                        crate::config::ToolGroup::Shell,
+                        crate::config::ToolGroup::Admin,
+                    ],
+                },
+            );
+            st.config
+                .session_profiles
+                .get_mut("developer")
+                .unwrap()
+                .permission = Some("admin".into());
+        }
+        let admin_provider = ScriptedProvider::new(vec![text_response("ok")]);
+        let admin_ctx = turn_context(
+            std::sync::Arc::clone(&state),
+            std::sync::Arc::clone(&admin_provider) as std::sync::Arc<dyn crate::provider::Provider>,
+            vec![spec_named("shell")],
+        );
+        crate::serve::scope_turn_context(
+            admin_ctx,
+            tool.execute(&serde_json::json!({"agent": "impl", "prompt": "go"})),
+        )
+        .await
+        .unwrap();
+        // `expect`, not `unwrap_or_default`: an absent call must fail the
+        // test, not degrade to "" and pass the negative assertion
+        // vacuously (#473).
+        let admin_system = admin_provider
+            .last_system()
+            .expect("a system prompt was sent");
+        assert!(
+            !admin_system.contains("Untouchable Runtime Paths"),
+            "an admin parent's child must not carry the guard: {admin_system}"
+        );
+
+        // Worker shape: the child's prompt must carry the guard.
+        let mut state = crate::serve::ServeState::for_test(false);
+        {
+            let st = Arc::get_mut(&mut state).unwrap();
+            st.config
+                .session_profiles
+                .get_mut("developer")
+                .unwrap()
+                .permission = Some("default".into());
+        }
+        let provider = ScriptedProvider::new(vec![text_response("ok")]);
+        let ctx = turn_context(
+            std::sync::Arc::clone(&state),
+            std::sync::Arc::clone(&provider) as std::sync::Arc<dyn crate::provider::Provider>,
+            vec![spec_named("shell")],
+        );
+        crate::serve::scope_turn_context(
+            ctx,
+            tool.execute(&serde_json::json!({"agent": "impl", "prompt": "go"})),
+        )
+        .await
+        .unwrap();
+        let child_system = provider.last_system().expect("a system prompt was sent");
+        assert!(
+            child_system.contains("Untouchable Runtime Paths"),
+            "a worker-shaped parent's child must see the guard: {child_system}"
         );
     }
 
@@ -3671,7 +3781,7 @@ mod tests {
             messages: &[ChatMessage],
             tools: Option<&[ToolSpec]>,
         ) -> anyhow::Result<crate::provider::ChatResponse> {
-            if system == Some(self.child_prompt.as_str()) {
+            if system.is_some_and(|s| s.starts_with(&self.child_prompt)) {
                 self.child.chat(system, messages, tools).await
             } else {
                 self.parent.chat(system, messages, tools).await
@@ -4161,6 +4271,9 @@ mod tests {
         ]);
         let child = GatedProvider::new(vec![text_response("child done")]);
         let provider = std::sync::Arc::new(ByPromptProvider {
+            // A prefix, not equality: a worker-shaped parent appends the
+            // #436 guard block to the child's prompt, and this test's
+            // fixture runs under the `default` (fs+mcp) profile.
             child_prompt: "You are a worker.".to_string(),
             child: std::sync::Arc::clone(&child) as std::sync::Arc<dyn crate::provider::Provider>,
             parent: std::sync::Arc::clone(&parent) as std::sync::Arc<dyn crate::provider::Provider>,

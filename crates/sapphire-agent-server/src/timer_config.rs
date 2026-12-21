@@ -31,6 +31,27 @@ pub const MIN_STEP_MINUTES: f64 = 1.0;
 /// `timer_preset` override.
 pub const MAX_CYCLES: u32 = 24;
 
+/// The most steps one preset may run per cycle. A preset is written from
+/// any room, and every step's end is one model turn, so an unbounded
+/// step list would let one start outlast the turn-rate cap `MAX_CYCLES`
+/// was meant to impose (24 cycles of 10,000 one-minute steps is 166 days
+/// of firing).
+pub const MAX_STEPS: usize = 64;
+
+/// The most bytes the preset body may hold. The body is added to every
+/// fired step's prompt in the room that started the preset, so an
+/// unbounded body inflates that room's token cost on every step.
+pub const MAX_BODY_BYTES: usize = 4_000;
+
+/// The most bytes one step's label may hold. Labels appear in every
+/// message the timer sends, so they are bounded like the body.
+pub const MAX_LABEL_BYTES: usize = 120;
+
+/// The most model turns one run may cost: `steps * cycles`. Every step's
+/// end is a turn, so the cycle cap alone still allowed 1,536 turns from a
+/// single start.
+pub const MAX_TURNS_PER_RUN: usize = 512;
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TimerStep {
@@ -74,12 +95,6 @@ pub fn parse_definition(name: &str, raw: &str) -> Result<TimerPreset, String> {
         .ok_or_else(|| "no YAML frontmatter: the file must start with a `---` line".to_string())?;
     let meta: TimerPresetMeta =
         serde_norway::from_str(fm).map_err(|e| format!("invalid frontmatter: {e}"))?;
-    if meta.cycles == 0 || meta.cycles > MAX_CYCLES {
-        return Err(format!("`cycles` must be between 1 and {MAX_CYCLES}"));
-    }
-    if meta.steps.is_empty() {
-        return Err("`steps` is empty: a preset needs at least one step".to_string());
-    }
     for step in &meta.steps {
         if !step.minutes.is_finite() || step.minutes < MIN_STEP_MINUTES {
             return Err(format!(
@@ -88,12 +103,78 @@ pub fn parse_definition(name: &str, raw: &str) -> Result<TimerPreset, String> {
             ));
         }
     }
+    let body = body.trim().to_string();
+    check_preset(name, meta.cycles, &meta.steps, &body)?;
     Ok(TimerPreset {
         name: name.to_string(),
         cycles: meta.cycles,
         steps: meta.steps,
-        body: body.trim().to_string(),
+        body,
     })
+}
+
+/// The size limits a preset must satisfy, whatever produced it.
+///
+/// `parse_definition` calls this for a file, and `TimerManager::set_preset`
+/// calls it for whatever it is handed, so no route to the manager can
+/// carry a preset past the bounds.
+pub fn check_preset(
+    name: &str,
+    cycles: u32,
+    steps: &[TimerStep],
+    body: &str,
+) -> Result<(), String> {
+    if cycles == 0 || cycles > MAX_CYCLES {
+        return Err(format!(
+            "preset '{name}': {cycles} cycles must be between 1 and {MAX_CYCLES}"
+        ));
+    }
+    if steps.is_empty() {
+        return Err("a preset needs at least one step".to_string());
+    }
+    if steps.len() > MAX_STEPS {
+        return Err(format!(
+            "preset '{name}' has {} steps: at most {MAX_STEPS}",
+            steps.len()
+        ));
+    }
+    if steps.len() * cycles as usize > MAX_TURNS_PER_RUN {
+        return Err(format!(
+            "preset '{name}': {} step(s) over {cycles} cycle(s) is {} turns, at most {MAX_TURNS_PER_RUN}",
+            steps.len(),
+            steps.len() * cycles as usize
+        ));
+    }
+    for step in steps {
+        if step.label.len() > MAX_LABEL_BYTES {
+            return Err(format!(
+                "preset '{name}' step '{}' has a label of {} bytes: at most {MAX_LABEL_BYTES}",
+                truncate(&step.label),
+                step.label.len()
+            ));
+        }
+    }
+    if body.len() > MAX_BODY_BYTES {
+        return Err(format!(
+            "preset '{name}' has a body of {} bytes: at most {MAX_BODY_BYTES}",
+            body.len()
+        ));
+    }
+    Ok(())
+}
+
+/// A label, shortened enough to quote in an error without echoing the
+/// whole oversized value back. The head is 40 *characters* while the
+/// bound it quotes is 120 *bytes*, so for a non-ASCII label the two
+/// units in one message can disagree; that is deliberate — the bound is
+/// what is enforced, the quote is only for reading.
+fn truncate(s: &str) -> String {
+    let head: String = s.chars().take(40).collect();
+    if s.len() <= 40 {
+        head
+    } else {
+        format!("{head}…")
+    }
 }
 
 /// Every preset under `dir`, sorted by name. Files that cannot be read
@@ -217,6 +298,102 @@ mod tests {
         for (what, raw) in bad {
             assert!(parse_definition("x", raw).is_err(), "{what} was accepted");
         }
+    }
+
+    #[test]
+    fn a_preset_too_long_to_fire_is_refused() {
+        let steps = (0..=MAX_STEPS)
+            .map(|i| format!("  - {{ label: S{i}, minutes: 1 }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let raw = format!("---\nsteps:\n{steps}\n---\n");
+        let err = parse_definition("x", &raw).unwrap_err();
+        assert!(err.contains(&format!("at most {MAX_STEPS}")), "{err}");
+
+        // The turn cap bites on its own: 64 steps over 9 cycles is 576
+        // turns, at the step cap but over the 512-turn budget.
+        let steps = (0..MAX_STEPS)
+            .map(|i| format!("  - {{ label: S{i}, minutes: 1 }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let raw = format!("---\ncycles: 9\nsteps:\n{steps}\n---\n");
+        let err = parse_definition("x", &raw).unwrap_err();
+        assert!(
+            err.contains(&format!("at most {MAX_TURNS_PER_RUN}")),
+            "{err}"
+        );
+
+        // Both caps are inclusive on their own: 64 steps of one cycle.
+        let ok = format!(
+            "---\nsteps:\n{}\n---\n",
+            (0..MAX_STEPS)
+                .map(|i| format!("  - {{ label: S{i}, minutes: 1 }}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert!(parse_definition("x", &ok).is_ok());
+    }
+
+    #[test]
+    fn a_long_body_or_label_is_refused() {
+        let raw = format!(
+            "---\nsteps:\n  - {{ label: {}, minutes: 1 }}\n---\n{}\n",
+            "L".repeat(MAX_LABEL_BYTES + 1),
+            "B".repeat(MAX_BODY_BYTES + 1)
+        );
+        let err = parse_definition("x", &raw).unwrap_err();
+        assert!(err.contains("label"), "{err}");
+        // The oversized value is not echoed back in full.
+        assert!(err.len() < 200, "{err}");
+
+        let raw = format!(
+            "---\nsteps:\n  - {{ label: A, minutes: 1 }}\n---\n{}\n",
+            "B".repeat(MAX_BODY_BYTES + 1)
+        );
+        assert!(parse_definition("x", &raw).unwrap_err().contains("body"));
+
+        let raw = format!(
+            "---\nsteps:\n  - {{ label: {}, minutes: 1 }}\n---\n{}\n",
+            "L".repeat(MAX_LABEL_BYTES),
+            "B".repeat(MAX_BODY_BYTES)
+        );
+        assert!(parse_definition("x", &raw).is_ok());
+    }
+
+    /// `check_preset` is what the manager calls, so it must refuse what
+    /// `parse_definition` refuses — including the caps on cycles and on
+    /// the total turn count, which only the file path checks today.
+    #[test]
+    fn check_preset_refuses_what_parse_definition_refuses() {
+        let step = |label: &str| TimerStep {
+            label: label.into(),
+            minutes: 1.0,
+        };
+        assert!(check_preset("x", 1, &[step("A")], "").is_ok());
+        assert!(check_preset("x", MAX_CYCLES + 1, &[step("A")], "").is_err());
+        assert!(check_preset("x", 1, &[], "").is_err());
+        assert!(
+            check_preset(
+                "x",
+                1,
+                &(0..=MAX_STEPS)
+                    .map(|i| step(&format!("S{i}")))
+                    .collect::<Vec<_>>(),
+                ""
+            )
+            .is_err()
+        );
+        assert!(
+            check_preset(
+                "x",
+                2,
+                &(0..300).map(|i| step(&format!("S{i}"))).collect::<Vec<_>>(),
+                ""
+            )
+            .is_err()
+        );
+        assert!(check_preset("x", 1, &[step(&"L".repeat(MAX_LABEL_BYTES + 1))], "").is_err());
+        assert!(check_preset("x", 1, &[step("A")], &"B".repeat(MAX_BODY_BYTES + 1)).is_err());
     }
 
     /// The bounds are inclusive: a one-minute step and 24 cycles are fine.

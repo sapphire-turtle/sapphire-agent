@@ -548,6 +548,7 @@ impl Agent {
                         config,
                     }
                 }),
+                self.config.guards_host_paths(profile_name),
             )
             .await;
 
@@ -672,6 +673,11 @@ impl Agent {
     /// `run_turn`, with a panic caught and logged so the caller still
     /// reaches `leave_and_redispatch`: a record left behind by an unwind
     /// would queue every later message in the room forever.
+    ///
+    /// The unwind handler marks the turn finished too (#486): its work is
+    /// over, and a `!stop` landing before the record is redispatched must
+    /// be told nothing is running, not that a turn which died in a panic
+    /// stopped.
     async fn run_turn_guarded(
         self: Arc<Self>,
         incoming: crate::channel::IncomingMessage,
@@ -679,14 +685,16 @@ impl Agent {
         cancel: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<()> {
         use futures_util::FutureExt;
-        let room = incoming.room_id.clone();
-        std::panic::AssertUnwindSafe(self.run_turn(incoming, unattended_profile, cancel))
+        let key: ConversationKey = (incoming.room_id.clone(), incoming.thread_id.clone());
+        if std::panic::AssertUnwindSafe(self.clone().run_turn(incoming, unattended_profile, cancel))
             .catch_unwind()
             .await
-            .unwrap_or_else(|_| {
-                error!("A turn in {room} panicked; the room is released");
-                Ok(())
-            })
+            .is_err()
+        {
+            error!("A turn in {} panicked; the room is released", key.0);
+            self.mark_turn_finished(&key).await;
+        }
+        Ok(())
     }
 
     /// Register a turn for `key`, or queue `incoming` in the one already
@@ -757,9 +765,16 @@ impl Agent {
             .await;
     }
 
-    /// Stop the turn running in `key`. `false` when none is.
+    /// Stop the turn running in `key`. `false` when none is running, or
+    /// when the record is one whose turn already finished and is only
+    /// waiting to be redispatched (#465): the room is told nothing is
+    /// running, not that a finished turn stopped.
     async fn stop_turn(&self, key: &ConversationKey) -> bool {
         match self.active_turns.lock().await.get(key) {
+            Some(turn) if turn.finished => {
+                info!("A !stop arrived for {key:?} after its turn finished; nothing to stop");
+                false
+            }
             Some(turn) => {
                 info!("Stopping the turn in {key:?} at the room's request");
                 turn.cancel.cancel();
@@ -813,6 +828,16 @@ impl Agent {
             let _ = self.persist(session_id, &msg);
         }
         !queued.is_empty()
+    }
+
+    /// Mark the turn for `key` finished, so a `!stop` landing before
+    /// `leave_and_redispatch` removes the record is told honestly that
+    /// nothing is running (#465, #486).
+    async fn mark_turn_finished(&self, key: &ConversationKey) {
+        let mut turns = self.active_turns.lock().await;
+        if let Some(turn) = turns.get_mut(key) {
+            turn.finished = true;
+        }
     }
 
     /// End the turn for `key`. Whatever it left unread starts the next
@@ -988,6 +1013,9 @@ impl Agent {
                     &spec.name,
                 )
             });
+            // #414: same narrowing as the serve path, so both turn loops
+            // offer `a2a_send` with only this profile's agents.
+            crate::tools::a2a_tools::specialize_specs(specs, &self.config, &profile_name);
         }
 
         // Context compression config
@@ -1133,6 +1161,7 @@ impl Agent {
                             incoming.room_id.clone(),
                         ))
                         .await;
+                    self.mark_turn_finished(&key).await;
                     return Ok(());
                 }
                 Ok(resp) if !resp.has_tool_calls() => {
@@ -1217,15 +1246,23 @@ impl Agent {
                     // the refusals below supply their tool_results.
                     // Check the exact list offered on this turn before policy:
                     // permission to run a kind does not make a hidden name available.
-                    let (offered, not_offered): (Vec<_>, Vec<_>) =
-                        tool_calls.into_iter().partition(|call| {
-                            tool_specs.as_ref().is_some_and(|specs| {
-                                specs.iter().any(|spec| spec.name == call.name)
-                            })
-                        });
-                    let mut refused: Vec<_> = not_offered
-                        .into_iter()
-                        .map(|call| {
+                    //
+                    // The partition keeps each call's index in the original
+                    // `tool_calls`, so a refused call's tool_result can be
+                    // stored at that position below (#464) instead of
+                    // trailing the resolved ones.
+                    let mut refused: Vec<(usize, String, String)> = Vec::new();
+                    // Every call's id in the original order — one slot
+                    // per call in the stored results, so a refused
+                    // call's result lands at its own position (#464).
+                    let mut all_call_ids: Vec<String> = Vec::new();
+                    let mut permitted: Vec<crate::provider::ToolCall> = Vec::new();
+                    for (call_idx, call) in tool_calls.into_iter().enumerate() {
+                        let is_offered = tool_specs
+                            .as_ref()
+                            .is_some_and(|specs| specs.iter().any(|spec| spec.name == call.name));
+                        all_call_ids.push(call.id.clone());
+                        if !is_offered {
                             let reason = entries
                                 .iter()
                                 .find(|e| e.name == call.name)
@@ -1242,22 +1279,60 @@ impl Agent {
                                         crate::tools::policy::Refusal::NotOffered,
                                     )
                                 });
-                            (call.id, reason)
-                        })
-                        .collect();
-                    let (tool_calls, policy_refused) =
-                        crate::tools::policy::partition_without_asking(
-                            &permission,
-                            &offered,
-                            &entries,
+                            refused.push((call_idx, call.id.clone(), reason));
+                            continue;
+                        }
+                        match entries
+                            .iter()
+                            .find(|entry| entry.name == call.name)
+                            .map(|entry| crate::tools::policy::allow(&permission, entry))
+                        {
+                            Some(crate::tools::policy::Allow::Allow) => {
+                                permitted.push(call);
+                            }
+                            Some(crate::tools::policy::Allow::Deny) => {
+                                let entry = entries
+                                    .iter()
+                                    .find(|entry| entry.name == call.name)
+                                    .expect("the entry was just found");
+                                refused.push((
+                                    call_idx,
+                                    call.id.clone(),
+                                    crate::tools::policy::unavailable_message(&permission, entry),
+                                ));
+                            }
+                            _ => refused.push((
+                                call_idx,
+                                call.id.clone(),
+                                crate::tools::policy::refusal_message(
+                                    &call.name,
+                                    crate::tools::policy::Refusal::NeedsApproval,
+                                ),
+                            )),
+                        }
+                    }
+                    let tool_calls = permitted;
+                    for (call_idx, id, reason) in &refused {
+                        info!(
+                            "Refused tool call {id} (at {call_idx}) on the channel path: {reason}"
                         );
-                    refused.extend(policy_refused);
-                    for (id, reason) in &refused {
-                        info!("Refused tool call {id} on the channel path: {reason}");
                     }
 
                     let mut handles = Vec::with_capacity(tool_calls.len());
-                    let call_ids: Vec<String> = tool_calls.iter().map(|c| c.id.clone()).collect();
+                    // Each handle carries the call's index in the full
+                    // ordered list, not its position among the permitted
+                    // ones, so the results vector is indexed by call
+                    // order throughout (#464).
+                    let pending_calls: Vec<(usize, String)> = tool_calls
+                        .iter()
+                        .map(|c| {
+                            let idx = all_call_ids
+                                .iter()
+                                .position(|id| id == &c.id)
+                                .expect("every permitted call is in the ordered list");
+                            (idx, c.id.clone())
+                        })
+                        .collect();
                     for call in tool_calls {
                         // An offered call implies a registered ToolSet.
                         let tools = Arc::clone(tools.as_ref().expect("offered tool set"));
@@ -1302,12 +1377,20 @@ impl Agent {
                         ));
                     }
 
-                    let mut results = Vec::with_capacity(handles.len());
-                    let mut pending = call_ids.into_iter().zip(handles);
-                    while let Some((id, mut handle)) = pending.next() {
+                    // Ordered by the original call index, not by the order
+                    // the tools happen to resolve in: a consumer that pairs
+                    // `results[i]` with `tool_calls[i]` (replay tooling,
+                    // transcript diffing) would otherwise read a
+                    // corrupted history. The Anthropic API does not require
+                    // the order, so this is about the stored record, not
+                    // the wire.
+                    let mut results: Vec<Option<(String, crate::tools::ToolOutput)>> =
+                        vec![None; all_call_ids.len()];
+                    let mut pending = pending_calls.into_iter().zip(handles);
+                    while let Some(((idx, id), mut handle)) = pending.next() {
                         tokio::select! {
                             r = &mut handle => match r {
-                                Ok(r) => results.push(r),
+                                Ok(r) => results[idx] = Some(r),
                                 Err(e) => {
                                     // Every tool_use owes the model a
                                     // tool_result; a panic leaves the
@@ -1315,7 +1398,7 @@ impl Agent {
                                     // provider call in this session
                                     // rejects the unpaired id.
                                     warn!("Tool task panicked: {e}");
-                                    results.push((
+                                    results[idx] = Some((
                                         id,
                                         crate::tools::ToolOutput::from(format!(
                                             "The tool panicked: {e}"
@@ -1328,16 +1411,16 @@ impl Agent {
                                 // local shell child dies with it
                                 // (`kill_on_drop`).
                                 stopped = true;
-                                for (id, handle) in std::iter::once((id, handle)).chain(pending.by_ref()) {
+                                for ((idx, id), handle) in std::iter::once(((idx, id), handle)).chain(pending.by_ref()) {
                                     // One that already finished keeps its
                                     // real result: a write the model is
                                     // told never finished gets repeated.
                                     if handle.is_finished() {
                                         match handle.await {
-                                            Ok(r) => results.push(r),
+                                            Ok(r) => results[idx] = Some(r),
                                             Err(e) => {
                                                 warn!("Tool task panicked: {e}");
-                                                results.push((
+                                                results[idx] = Some((
                                                     id,
                                                     crate::tools::ToolOutput::from(format!(
                                                         "The tool panicked: {e}"
@@ -1348,7 +1431,7 @@ impl Agent {
                                         continue;
                                     }
                                     handle.abort();
-                                    results.push((id, crate::tools::ToolOutput::from(STOPPED_TOOL_RESULT.to_string())));
+                                    results[idx] = Some((id, crate::tools::ToolOutput::from(STOPPED_TOOL_RESULT.to_string())));
                                 }
                             }
                         }
@@ -1357,16 +1440,23 @@ impl Agent {
                     // Every tool_use owes the model a tool_result, and
                     // the reason is more useful than silence. The turn
                     // continues — the model may have another route.
-                    for (id, reason) in refused {
-                        results.push((id, crate::tools::ToolOutput::from(reason)));
+                    // Refusals go into the same ordered vector at their
+                    // own call position, so they interleave with the
+                    // resolved results instead of trailing them (#464).
+                    for (call_idx, id, reason) in refused {
+                        results[call_idx] = Some((id, crate::tools::ToolOutput::from(reason)));
                     }
 
                     // Split each ToolOutput into the text body (becomes a
                     // tool_result block) and any images (sibling Image
-                    // blocks on the same user message).
+                    // blocks on the same user message). Every slot is
+                    // filled — permitted calls by their result, refused
+                    // ones by their refusal — so `flatten` drops nothing;
+                    // a `None` would mean a call was answered twice or
+                    // never, which the partitions above rule out.
                     let mut text_results = Vec::with_capacity(results.len());
                     let mut images = Vec::new();
-                    for (id, output) in results {
+                    for (id, output) in results.into_iter().flatten() {
                         text_results.push((id, output.text));
                         images.extend(output.images);
                     }
@@ -1410,6 +1500,7 @@ impl Agent {
             .is_some_and(|t| t.reset_by_room);
         if room_reset {
             // `leave_and_redispatch` resets the room and says so.
+            self.mark_turn_finished(&key).await;
             return Ok(());
         }
         if stopped {
@@ -1424,10 +1515,12 @@ impl Agent {
         if reset_requested.load(std::sync::atomic::Ordering::SeqCst) {
             info!("Resetting session {session_id} for {key:?} at the model's request");
             self.reset_conversation(&key, &session_id).await;
+            self.mark_turn_finished(&key).await;
             return Ok(());
         }
 
         if stopped {
+            self.mark_turn_finished(&key).await;
             return Ok(());
         }
 
@@ -1457,6 +1550,7 @@ impl Agent {
             });
         }
 
+        self.mark_turn_finished(&key).await;
         Ok(())
     }
 }
@@ -1508,6 +1602,11 @@ struct ActiveTurn {
     cancel: tokio_util::sync::CancellationToken,
     /// Set by `!reset`: the turn starts the room over once it has stopped.
     reset_by_room: bool,
+    /// Set once the turn's work is done — including when it ended in a
+    /// panic — before `leave_and_redispatch` removes the record. A `!stop`
+    /// landing in that window must not claim to stop a turn that already
+    /// finished (#465, #486).
+    finished: bool,
 }
 
 impl ActiveTurn {
@@ -1517,6 +1616,7 @@ impl ActiveTurn {
             inbox,
             cancel: tokio_util::sync::CancellationToken::new(),
             reset_by_room: false,
+            finished: false,
         }
     }
 }
@@ -2132,6 +2232,88 @@ api_key = "test"
                 crate::tools::config_tools::current_session_profile_for(&self.config)
             ))
         }
+    }
+
+    /// The channel path stores tool results in the order the model made
+    /// the calls, with a refused call's result at its own position —
+    /// not the resolved ones first and the refusals trailing (#464).
+    #[tokio::test]
+    async fn channel_tool_results_are_stored_in_call_order_with_refusals_interleaved() {
+        use serde_json::json;
+        let cfg = crate::config::Config::parse_for_test("[anthropic]\napi_key='test'\n");
+        let tools = Arc::new(crate::tools::ToolSet::new(
+            vec![Box::new(crate::serve::EchoTool::new())],
+            vec![],
+            &cfg,
+        ));
+        let ((agent, _, _), log) = build_test_agent_with_tools(
+            vec![
+                crate::provider::ChatResponse {
+                    prompt_usage: None,
+                    text: None,
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "a".into(),
+                            name: "echo".into(),
+                            input: json!({"text": "A"}),
+                        },
+                        ToolCall {
+                            id: "b".into(),
+                            name: "no_such_tool".into(),
+                            input: json!({}),
+                        },
+                        ToolCall {
+                            id: "c".into(),
+                            name: "echo".into(),
+                            input: json!({"text": "C"}),
+                        },
+                    ],
+                    stop_reason: None,
+                },
+                crate::provider::ChatResponse {
+                    text: Some("done".into()),
+                    prompt_usage: None,
+                    tool_calls: vec![],
+                    stop_reason: None,
+                },
+            ],
+            false,
+            Some((cfg, tools)),
+        );
+        agent.handle_message(incoming("go")).await.unwrap();
+
+        let calls = log.messages();
+        let last = calls.last().expect("the turn ran");
+        let result_ids: Vec<String> = last
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter_map(|part| match part {
+                crate::provider::ContentPart::ToolResult { tool_use_id, .. } => {
+                    Some(tool_use_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            result_ids,
+            vec!["a".to_string(), "b".to_string(), "c".to_string()],
+            "tool results must pair with the calls in call order: {last:?}"
+        );
+        let refused = last
+            .iter()
+            .flat_map(|m| &m.parts)
+            .find_map(|part| match part {
+                crate::provider::ContentPart::ToolResult {
+                    tool_use_id,
+                    content,
+                } if tool_use_id == "b" => Some(content.clone()),
+                _ => None,
+            })
+            .expect("the refused call still owes the model a tool_result");
+        assert!(
+            refused.contains("not available"),
+            "the refusal reason must be preserved: {refused}"
+        );
     }
 
     #[tokio::test]
@@ -3835,6 +4017,78 @@ profile = "chat"
         wait_until(|| bodies(&sent).contains(&"ok".to_string())).await;
     }
 
+    /// A `!stop` landing after the turn finished but before its record is
+    /// redispatched is told nothing is running, not that a finished turn
+    /// stopped (#465).
+    #[tokio::test]
+    async fn a_stop_after_the_turn_finished_says_nothing_is_running() {
+        let (agent, _sent, _typing) = agent_with_scripted_provider(Vec::new());
+        let key = ("test-room".to_string(), None);
+
+        // A live turn stops honestly.
+        assert!(agent.enter_turn(&key, incoming("a"), None).await.is_some());
+        assert!(agent.stop_turn(&key).await, "a live turn stops");
+
+        // Once the turn is marked finished, a further !stop reports
+        // nothing running — the room is not told a finished turn stopped.
+        agent.mark_turn_finished(&key).await;
+        assert!(
+            !agent.stop_turn(&key).await,
+            "a finished turn is not running"
+        );
+    }
+
+    /// A turn that panicked is finished too: the unwind handler marks it,
+    /// so a `!stop` landing before `leave_and_redispatch` removes the
+    /// record is told nothing is running, not that a dead turn stopped
+    /// (#486).
+    #[tokio::test]
+    async fn a_panicked_turn_is_marked_finished() {
+        struct PanicOnce(crate::serve::StubProvider, std::sync::atomic::AtomicBool);
+        #[async_trait::async_trait]
+        impl crate::provider::Provider for PanicOnce {
+            fn name(&self) -> &str {
+                "stub"
+            }
+            async fn chat(
+                &self,
+                system: Option<&str>,
+                messages: &[crate::provider::ChatMessage],
+                tools: Option<&[crate::provider::ToolSpec]>,
+            ) -> anyhow::Result<crate::provider::ChatResponse> {
+                if !self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    panic!("provider bug");
+                }
+                self.0.chat(system, messages, tools).await
+            }
+        }
+        let stub = crate::serve::StubProvider::new(vec![reply("ok")]);
+        let log = stub.call_log();
+        let provider = Arc::new(PanicOnce(stub, std::sync::atomic::AtomicBool::new(false)));
+        let ((agent, _sent, _typing), _log) =
+            build_test_agent_on(provider, log, false, None, None).0;
+
+        let key = ("test-room".to_string(), None);
+        let cancel = agent
+            .enter_turn(&key, incoming("first"), None)
+            .await
+            .expect("a free room takes the turn");
+        let _ = Arc::clone(&agent)
+            .run_turn_guarded(incoming("first"), None, cancel)
+            .await;
+
+        // The record is still there, waiting to be redispatched — and it
+        // says the turn is over.
+        assert!(
+            agent.active_turns.lock().await.contains_key(&key),
+            "the record survives the unwind, to be redispatched"
+        );
+        assert!(
+            !agent.stop_turn(&key).await,
+            "a panicked turn is finished, so nothing is running to stop"
+        );
+    }
+
     /// A tool whose task panics still owes the model a `tool_result`:
     /// the unpaired `tool_use` would make the next provider call in this
     /// session reject the whole history.
@@ -4084,6 +4338,38 @@ api_key = "test"
         let calls = log.messages();
         assert_eq!(calls.len(), 2);
         assert!(!mentions(&calls[1], "loop forever"));
+    }
+
+    /// `!reset` while the turn is blocked in `provider.chat()` — the case
+    /// #466 found untested. The reset is the riskier of the two mid-turn
+    /// words: it closes the session as well as cancelling, and the turn it
+    /// cancels is the one holding the hung call.
+    #[tokio::test]
+    async fn reset_during_the_provider_call() {
+        let (provider, hanging) = crate::serve::StubProvider::new_hanging();
+        let (agent, sent, _typing) = build_test_agent_with_provider(provider, None).0;
+        let key = ("test-room".to_string(), None);
+
+        let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("investigate")));
+        crate::serve::HangingChat::wait_for(&hanging.entered, 1, "the provider call").await;
+        let old_session = agent.active_sessions.lock().await.get(&key).cloned();
+        let mut reset = incoming("!reset");
+        reset.id = "m2".to_string();
+        Arc::clone(&agent).handle_message(reset).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), turn)
+            .await
+            .expect("the reset turn ends")
+            .unwrap()
+            .unwrap();
+
+        crate::serve::HangingChat::wait_for(&hanging.dropped, 1, "the call to be dropped").await;
+        // The room hears the reset, not the "stopped" reply: the turn was
+        // cut by `!reset`, so `leave_and_redispatch` speaks for it.
+        assert_eq!(bodies(&sent), vec!["🔄 Session reset.".to_string()]);
+        // And the room really started over: a new session, not the one the
+        // hung turn was running in.
+        let new_session = agent.active_sessions.lock().await.get(&key).cloned();
+        assert_ne!(new_session, old_session, "the room's session was closed");
     }
 
     /// A message queued before `!reset` runs in the fresh session, not in
