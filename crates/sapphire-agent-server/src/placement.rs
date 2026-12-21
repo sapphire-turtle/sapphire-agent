@@ -716,4 +716,93 @@ mod tests {
         // A retired host's leftover claim is not a conflict.
         assert!(shared_accounts(&me, &mine, &claims, std::slice::from_ref(&me)).is_empty());
     }
+
+    // ── role() against a real SyncRuntime (#479) ────────────────────────────
+    //
+    // `role()` used to make two ledger reads per call: `status()` reads the
+    // device ledger inside, and then `peers()` read it again. It now reads it
+    // once. These tests pin the *answers* that single read gives — the role of
+    // an unsynced host, the role of a synced host that is its own only device,
+    // and the peers list such a host sees. They do not count reads.
+
+    /// A scratch tree with the context's directories pointed into it, and a
+    /// workspace root in it.
+    ///
+    /// Each world gets its own leaked `AppContext`: `set_cache_dir` and
+    /// friends are first-writer-wins (`OnceLock`), so a shared static context
+    /// would hand every test after the first a directory it never chose, and
+    /// the tests run in parallel. Leaking is the framework's own test idiom
+    /// and costs one context per test.
+    struct SyncWorld {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        runtime: Arc<SyncRuntime>,
+    }
+
+    fn sync_world() -> SyncWorld {
+        let ctx: &'static sapphire_framework::workspace::AppContext = Box::leak(Box::new(
+            sapphire_framework::workspace::AppContext::new("sapphire-agent-placement-test"),
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        ctx.set_cache_dir(tmp.path().join("cache"));
+        ctx.set_data_dir(tmp.path().join("data"));
+        ctx.set_config_dir(tmp.path().join("config"));
+        ctx.init(sapphire_framework::workspace::AppKind::Server);
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(root.join(format!(".{}", ctx.app_name))).unwrap();
+        let root = root.canonicalize().unwrap();
+        let net = sapphire_framework_net::peer::LoopbackNetwork::new();
+        // The node gets a data dir of its own, outside the context's: it
+        // writes its invites and availability files there and owns them.
+        let node = sapphire_framework::server::Node::new(
+            ctx,
+            Arc::new(net.transport("role-test")),
+            &tmp.path().join("node"),
+        );
+        let runtime = Arc::new(SyncRuntime::new(ctx, Arc::new(node)));
+        SyncWorld {
+            _tmp: tmp,
+            root,
+            runtime,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsynced_host_is_alone() {
+        let w = sync_world();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+        assert_eq!(placement.role().await, Role::Alone);
+        assert!(placement.runs_background().await);
+    }
+
+    #[tokio::test]
+    async fn a_synced_host_is_a_member_of_its_own_workspace() {
+        let w = sync_world();
+        let workspace_id = w.runtime.enable(&w.root).await.unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+        match placement.role().await {
+            Role::Member { me, peers, .. } => {
+                // The only device in the ledger is this one, and `me` is that
+                // device found inside the peers list — not merely a lookup
+                // that happened to succeed.
+                assert_eq!(peers.len(), 1);
+                let mine = w
+                    .runtime
+                    .this_device(workspace_id)
+                    .expect("a record of its own");
+                assert_eq!(me.map(|d| d.id), Some(mine));
+                assert_eq!(peers.iter().filter(|d| d.id == mine).count(), 1);
+            }
+            other => panic!("expected Member, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn disabling_sync_makes_the_host_alone_again() {
+        let w = sync_world();
+        w.runtime.enable(&w.root).await.unwrap();
+        w.runtime.disable(&w.root).await.unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+        assert_eq!(placement.role().await, Role::Alone);
+    }
 }
