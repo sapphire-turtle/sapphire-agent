@@ -2453,17 +2453,32 @@ mod tests {
             assert!(lp.note_skip(Some(reason.clone())));
             assert_eq!(skips(), 1, "an unchanged reason is not logged twice");
 
-            // A skip never touches the synced status file (#458).
+            // Driven through the production seam, not just the helpers:
+            // the skipped cycle itself must leave the synced status file
+            // untouched (#458), and a cycle that runs must write it.
+            lp.run_placed_cycle(false).await.unwrap();
+            assert_eq!(
+                skips(),
+                1,
+                "the skipped cycle logs the reason it already recorded"
+            );
             assert!(
                 !ws.join("state/autonomous.json").exists(),
                 "a secondary must not write the synced status file"
             );
 
-            // A running cycle clears the record …
-            assert!(!lp.note_skip(None));
-            assert!(lp.last_skip_reason.is_none());
+            // A running cycle clears the record and writes its own state …
+            lp.run_placed_cycle(true).await.unwrap();
+            assert!(
+                lp.last_skip_reason.is_none(),
+                "a cycle that ran clears the skip record"
+            );
+            assert!(
+                ws.join("state/autonomous.json").exists(),
+                "the cycle that ran writes the primary's status file"
+            );
             // … so the next skip of the same reason is logged afresh.
-            assert!(lp.note_skip(Some(reason)));
+            lp.run_placed_cycle(false).await.unwrap();
             assert_eq!(skips(), 2, "the reset makes it log again");
         }
         .with_subscriber(subscriber)
