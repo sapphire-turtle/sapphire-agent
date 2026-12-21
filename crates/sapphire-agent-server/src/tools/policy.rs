@@ -262,6 +262,7 @@ pub fn unavailable_message(profile: &ResolvedPermission, entry: &ToolEntry) -> S
 }
 
 /// Split non-interactive calls, failing closed for unknown names or Ask.
+#[cfg(test)]
 pub fn partition_without_asking(
     profile: &ResolvedPermission,
     calls: &[crate::provider::ToolCall],
