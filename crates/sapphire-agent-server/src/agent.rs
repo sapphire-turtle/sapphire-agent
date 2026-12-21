@@ -3933,6 +3933,10 @@ profile = "chat"
         // The record is still there, waiting to be redispatched — and it
         // says the turn is over.
         assert!(
+            agent.active_turns.lock().await.contains_key(&key),
+            "the record survives the unwind, to be redispatched"
+        );
+        assert!(
             !agent.stop_turn(&key).await,
             "a panicked turn is finished, so nothing is running to stop"
         );
