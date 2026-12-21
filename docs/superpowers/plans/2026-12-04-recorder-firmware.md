@@ -588,6 +588,12 @@ Verification is on device (no host tests: these are thin esp-idf wrappers over `
 - Tasks 1–9 run entirely on the host. Tasks 10–13 need the esp toolchain (ask before installing) and the user's device for the checks; their code builds without a device, but their verification steps are the user flashing and reporting.
 - Task 1 is an independent server PR-sized change; it may ship first.
 
+### Progress (2026-12-21)
+
+- **Task 10 done** (62d5515): builds against ESP-IDF v5.5.5 / esp-idf-svc 0.54; flashed to the CoreS3, it boots and finds 8 MB quad PSRAM. Deviations from the task text: settings are read by `build.rs` into `RECORDER_CFG_*` env vars instead of toml-cfg (toml-cfg misses `cfg.toml` when `CARGO_TARGET_DIR` moves `target/`); `cfg.toml` is flat keys (a `[recorder-app]` table still works); the partition table is applied by espflash via `espflash.toml` (`[idf_format_args] partition_table`), since esp-idf-sys ignores a custom one in `sdkconfig.defaults`.
+- **Task 11 code written, builds and passes clippy, not yet verified on device.** `main` runs a temporary smoke path: NVS boot counter, Wi-Fi up, SNTP, `/audio/hello`, one `/audio/ingest` of a 1 s 440 Hz tone written to the `spool` flash partition (mounted at `/flash`), then a talk turn with the same tone. Next step: fill in `firmware/app/cfg.toml`, flash, check the log (expect `device_id`, ingest `Ok(200)`, a talk `Done` or a plain JSON-RPC error), then mark Task 11 done.
+- Windows host notes: the esp-idf CMake tree overruns the 260-character path limit, so build with a short `CARGO_TARGET_DIR` (e.g. `C:\esp-t`); esp-idf-sys needs a real Python 3 on `PATH`; source `~/export-esp.ps1` (or `~/export-esp.sh` on Linux/macOS) first. Flash with `espflash flash --monitor <elf>` from `firmware/app` so `espflash.toml` applies.
+
 ## Notes for Tasks 10–13 (app obligations)
 
 Added after the final review of Tasks 1–9. The core leaves these to the app; each is required, not optional.
