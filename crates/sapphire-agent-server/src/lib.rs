@@ -2471,7 +2471,14 @@ mod tests {
     #[test]
     fn a_default_crypto_provider_is_installed() {
         install_crypto_provider();
-        let _ = rustls::ClientConfig::builder()
+        // 0.23.49 deprecated the no-provider `builder()` in favour of
+        // `builder_with_provider`; this test's point is that *some* provider
+        // is installed, so naming ring is what it means now.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
     }
