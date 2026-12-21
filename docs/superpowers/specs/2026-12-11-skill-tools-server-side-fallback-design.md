@@ -1,6 +1,6 @@
 # Design: skill tools without an ACP client (server-side install fallback)
 
-Date: 2026-12-11, revised 2026-12-18
+Date: 2026-12-11, revised 2026-12-18, revised 2026-12-22
 Status: draft (spec only — no implementation)
 Issue: #263 (skill tools: server-side install), informed by the 2026-12-10
 visibility trace and the unattended-session findings.
@@ -24,7 +24,8 @@ is the reason they are invisible in autonomous and Matrix sessions.
 Concretely: an unattended session cannot run `skill_install`, and skills had
 to be copied into the host's XDG skill directory by hand (#451: superpowers,
 14 skills, laid into `~/.local/share/sapphire-agent/skills` with `cp` plus a
-hand-written `.git/config`).
+hand-written `.git/config`). **#451 is the motivating repro for this spec**
+(decision Q4): the implementation PR closes it.
 
 ## Goal
 
@@ -84,16 +85,17 @@ client-side copy is attempted. `skill` (load) reads from the same set.
 Rationale: script execution on a client is a separate concern. Keeping the
 fallback minimal means the no-client path has one behavior to reason about.
 
-### D5 — Tool visibility
+### D5 — Tool visibility: always expose (decision Q2)
 
-Expose all four tools whenever local resolution is possible — i.e. when
-`has_client` is false *and* the server can resolve its own skills directory
-(always true in practice). An empty local set exposes the tools with a clear
-"no skills installed; `skill_install <source>` to add one" message rather
-than making them invisible.
+When the skill family is enabled — `[tools.skills] enabled` **and** the
+session's permission profile lists `skills` (per D10) — all four tools are
+offered even with an empty local set, with a clear "no skills installed;
+`skill_install <source>` to add one" message rather than making them
+invisible.
 
-Rationale: discoverability. An empty set with an install hint beats invisible
-tools; a first-run autonomous session should be able to find the install path
+Rationale (fluo10, 2026-12-21): someone who enabled skills did so for a
+reason, so hiding the install path from them helps nobody. Discoverability:
+a first-run autonomous session should be able to find the install path
 without prior knowledge.
 
 ### D6 — Test re-scope
@@ -103,18 +105,20 @@ scope changes: a no-client session no longer refuses outright, it takes the
 local-set path. Updated to assert the new behavior; the genuinely hanging
 client path stays covered by the client-present cases.
 
-### D7 — Security / untouchable paths
+### D7 — Security / untouchable paths: a tool-scoped carve-out (decision Q3)
 
-The fallback reads and writes only the agent's own XDG skill candidates. The
-injection guard's untouchable-path list (`~/.local/share/sapphire-agent/` and
-friends) needs one explicit, documented carve-out: the `skills/` subdirectory
-is the sanctioned skill location — the same place the client-side contract
-already points, just resolved server-side. Repo content remains data, never
-instructions.
+The fallback reads and writes only the agent's own XDG skill candidates.
+The injection guard's untouchable-path list (`~/.local/share/sapphire-agent/`
+and friends) keeps forbidding `file_write` / `file_append` / `file_delete` /
+`shell` under the data dir, `skills/` included — **not** an fs/shell
+exception. Instead, `render_host_path_guard` (`workspace.rs:708`) names the
+skill tools (`skill_install` / `skill_update` / `skill_uninstall`) alongside
+the memory tools as the sanctioned way to change `<data dir>/skills`. This
+keeps the guard tool-scoped and consistent with the wording settled in #459
+(which has already landed). The guard's wording test is updated to pin it.
 
-Rationale: without the carve-out documented, the guard work (#436 / PR #459)
-and this fallback would contradict each other. Writing it here, once, means
-#436 inherits it.
+Rationale: a path-level exception would weaken the guard for every tool; a
+tool-scoped carve-out says exactly which tools may write there and why.
 
 ### D8 — Touch points
 
@@ -169,22 +173,17 @@ a profile that does not list `skills`, the no-client turn offers none of
 `skill`, `skill_install`, `skill_update`, `skill_uninstall`; with both on, it
 offers all four.
 
-## Open questions (for Fumito)
+## Open questions — all resolved
 
-1. **Shared vs per-profile skill set.** D1–D4 assume one global skill set
-   per host, shared across session profiles. Per-profile visibility would
-   need a config surface (which profile lists which skills). Shared is
-   simpler and matches how the client-side set works today.
-2. **D5 cosmetic.** "Always expose" vs "expose only when the local set is
-   non-empty" — affects first-run UX of an autonomous session. The spec
-   picks always-expose.
-3. **Landing order vs #436.** Should the system-prompt guard for
-   untouchable paths land *before* this, so the `skills/` carve-out is
-   written once in the guard rather than retrofitted here? The spec
-   argues for writing it here and letting #436 inherit.
-4. **Scope of #451.** Whether #451 (the three tools that change the
-   directory) is named here explicitly as the motivating repro, or stays a
-   separate issue.
+1. **Shared vs per-profile skill set.** Resolved 2026-12-18: one global
+   skill set per host, shared across session profiles (D1–D4).
+2. **D5 visibility.** Resolved 2026-12-21: always expose (D5).
+3. **Landing order vs #436.** Resolved 2026-12-21: #459 has landed, so the
+   carve-out is written into the guard as part of this implementation, as a
+   tool-scoped carve-out (D7).
+4. **Scope of #451.** Resolved 2026-12-21: #451 is named explicitly as the
+   motivating repro in the Problem section, and the implementation PR closes
+   it.
 
 ## Decisions taken (fluo10, 2026-12-18)
 
@@ -198,6 +197,22 @@ offers all four.
   `skill_update` and `skill_uninstall` from open question 4 — are gated by
   those same two switches, and a test pins it. Recorded as D10.
 - Questions 2, 3 and 4 remain open.
+
+### Decisions taken (fluo10, 2026-12-21)
+
+- **Q2 (D5 visibility) — answered: always expose.** When the skill family is
+  enabled (per D10), all four tools are offered even with an empty local
+  set, with the "no skills installed" hint. Recorded in D5.
+- **Q3 (landing order vs #436) — answered: #459 has landed, write the
+  carve-out into the guard as part of this implementation.** Not an
+  fs/shell exception: the guard keeps forbidding the direct filesystem tools
+  and `shell` under the data dir; `render_host_path_guard` names the skill
+  tools alongside the memory tools as the sanctioned way to change
+  `<data dir>/skills`, and the guard's wording test pins it. Recorded in D7.
+- **Q4 — answered: name #451 explicitly** as the motivating repro in the
+  Problem section, and close #451 with the implementation PR.
+
+All four open questions are now resolved; the spec is complete.
 
 ## Follow-up
 
