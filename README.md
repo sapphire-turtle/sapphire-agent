@@ -1004,7 +1004,10 @@ refused before permissions are consulted at all.
 While a task runs, `<workspace>/state/autonomous.json` carries a one-line
 reason (`task: journal, turn 2/3`) so you can tell what the agent is doing
 without reading the session. Task definitions are re-read every cycle, so
-editing one takes effect without a restart.
+editing one takes effect without a restart. A host that is not the primary
+device of a synced workspace skips its cycles and says why in its own log;
+it does not write `state/autonomous.json`, which is synced newest-wins and
+belongs to the primary device (#458).
 
 ## Editing the agent's own definitions
 
