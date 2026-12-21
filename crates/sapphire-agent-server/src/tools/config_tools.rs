@@ -1405,7 +1405,7 @@ mod tests {
     }
 
     /// The tool as the deployment wires it: `admin` enabled and listed by
-    /// `[session_profile.ops]` for room `!ops:x`, the three
+    /// `[session_profile.ops]` for room `!ops:x`, the definition
     /// directories present, no subagent / tool set back-reference (that is
     /// the agents-directory wiring, tested where it exists).
     fn fixture(dir: ConfigDir) -> Fixture {
@@ -2087,7 +2087,8 @@ mod tests {
     }
 
     /// One effective listing is all it takes, registering exactly four tools: the
-    /// three `ConfigTool`s (`ConfigDir::ALL`) plus `task_test`. Check the
+    /// admin-gated `ConfigTool`s (three of the four in `ConfigDir::ALL`;
+    /// `timer_config` is registered outside this path) plus `task_test`. Check the
     /// specs for both unique names and their edit classification.
     #[tokio::test]
     async fn a_listed_enabled_admin_registers_all_four() {
