@@ -672,6 +672,11 @@ impl Agent {
     /// `run_turn`, with a panic caught and logged so the caller still
     /// reaches `leave_and_redispatch`: a record left behind by an unwind
     /// would queue every later message in the room forever.
+    ///
+    /// The unwind handler marks the turn finished too (#486): its work is
+    /// over, and a `!stop` landing before the record is redispatched must
+    /// be told nothing is running, not that a turn which died in a panic
+    /// stopped.
     async fn run_turn_guarded(
         self: Arc<Self>,
         incoming: crate::channel::IncomingMessage,
@@ -679,14 +684,16 @@ impl Agent {
         cancel: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<()> {
         use futures_util::FutureExt;
-        let room = incoming.room_id.clone();
-        std::panic::AssertUnwindSafe(self.run_turn(incoming, unattended_profile, cancel))
+        let key: ConversationKey = (incoming.room_id.clone(), incoming.thread_id.clone());
+        if std::panic::AssertUnwindSafe(self.clone().run_turn(incoming, unattended_profile, cancel))
             .catch_unwind()
             .await
-            .unwrap_or_else(|_| {
-                error!("A turn in {room} panicked; the room is released");
-                Ok(())
-            })
+            .is_err()
+        {
+            error!("A turn in {} panicked; the room is released", key.0);
+            self.mark_turn_finished(&key).await;
+        }
+        Ok(())
     }
 
     /// Register a turn for `key`, or queue `incoming` in the one already
@@ -757,9 +764,16 @@ impl Agent {
             .await;
     }
 
-    /// Stop the turn running in `key`. `false` when none is.
+    /// Stop the turn running in `key`. `false` when none is running, or
+    /// when the record is one whose turn already finished and is only
+    /// waiting to be redispatched (#465): the room is told nothing is
+    /// running, not that a finished turn stopped.
     async fn stop_turn(&self, key: &ConversationKey) -> bool {
         match self.active_turns.lock().await.get(key) {
+            Some(turn) if turn.finished => {
+                info!("A !stop arrived for {key:?} after its turn finished; nothing to stop");
+                false
+            }
             Some(turn) => {
                 info!("Stopping the turn in {key:?} at the room's request");
                 turn.cancel.cancel();
@@ -813,6 +827,16 @@ impl Agent {
             let _ = self.persist(session_id, &msg);
         }
         !queued.is_empty()
+    }
+
+    /// Mark the turn for `key` finished, so a `!stop` landing before
+    /// `leave_and_redispatch` removes the record is told honestly that
+    /// nothing is running (#465, #486).
+    async fn mark_turn_finished(&self, key: &ConversationKey) {
+        let mut turns = self.active_turns.lock().await;
+        if let Some(turn) = turns.get_mut(key) {
+            turn.finished = true;
+        }
     }
 
     /// End the turn for `key`. Whatever it left unread starts the next
@@ -1133,6 +1157,7 @@ impl Agent {
                             incoming.room_id.clone(),
                         ))
                         .await;
+                    self.mark_turn_finished(&key).await;
                     return Ok(());
                 }
                 Ok(resp) if !resp.has_tool_calls() => {
@@ -1410,6 +1435,7 @@ impl Agent {
             .is_some_and(|t| t.reset_by_room);
         if room_reset {
             // `leave_and_redispatch` resets the room and says so.
+            self.mark_turn_finished(&key).await;
             return Ok(());
         }
         if stopped {
@@ -1424,10 +1450,12 @@ impl Agent {
         if reset_requested.load(std::sync::atomic::Ordering::SeqCst) {
             info!("Resetting session {session_id} for {key:?} at the model's request");
             self.reset_conversation(&key, &session_id).await;
+            self.mark_turn_finished(&key).await;
             return Ok(());
         }
 
         if stopped {
+            self.mark_turn_finished(&key).await;
             return Ok(());
         }
 
@@ -1457,6 +1485,7 @@ impl Agent {
             });
         }
 
+        self.mark_turn_finished(&key).await;
         Ok(())
     }
 }
@@ -1508,6 +1537,11 @@ struct ActiveTurn {
     cancel: tokio_util::sync::CancellationToken,
     /// Set by `!reset`: the turn starts the room over once it has stopped.
     reset_by_room: bool,
+    /// Set once the turn's work is done — including when it ended in a
+    /// panic — before `leave_and_redispatch` removes the record. A `!stop`
+    /// landing in that window must not claim to stop a turn that already
+    /// finished (#465, #486).
+    finished: bool,
 }
 
 impl ActiveTurn {
@@ -1517,6 +1551,7 @@ impl ActiveTurn {
             inbox,
             cancel: tokio_util::sync::CancellationToken::new(),
             reset_by_room: false,
+            finished: false,
         }
     }
 }
@@ -3833,6 +3868,78 @@ profile = "chat"
         let _ = Arc::clone(&agent).handle_message(second).await;
 
         wait_until(|| bodies(&sent).contains(&"ok".to_string())).await;
+    }
+
+    /// A `!stop` landing after the turn finished but before its record is
+    /// redispatched is told nothing is running, not that a finished turn
+    /// stopped (#465).
+    #[tokio::test]
+    async fn a_stop_after_the_turn_finished_says_nothing_is_running() {
+        let (agent, _sent, _typing) = agent_with_scripted_provider(Vec::new());
+        let key = ("test-room".to_string(), None);
+
+        // A live turn stops honestly.
+        assert!(agent.enter_turn(&key, incoming("a"), None).await.is_some());
+        assert!(agent.stop_turn(&key).await, "a live turn stops");
+
+        // Once the turn is marked finished, a further !stop reports
+        // nothing running — the room is not told a finished turn stopped.
+        agent.mark_turn_finished(&key).await;
+        assert!(
+            !agent.stop_turn(&key).await,
+            "a finished turn is not running"
+        );
+    }
+
+    /// A turn that panicked is finished too: the unwind handler marks it,
+    /// so a `!stop` landing before `leave_and_redispatch` removes the
+    /// record is told nothing is running, not that a dead turn stopped
+    /// (#486).
+    #[tokio::test]
+    async fn a_panicked_turn_is_marked_finished() {
+        struct PanicOnce(crate::serve::StubProvider, std::sync::atomic::AtomicBool);
+        #[async_trait::async_trait]
+        impl crate::provider::Provider for PanicOnce {
+            fn name(&self) -> &str {
+                "stub"
+            }
+            async fn chat(
+                &self,
+                system: Option<&str>,
+                messages: &[crate::provider::ChatMessage],
+                tools: Option<&[crate::provider::ToolSpec]>,
+            ) -> anyhow::Result<crate::provider::ChatResponse> {
+                if !self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    panic!("provider bug");
+                }
+                self.0.chat(system, messages, tools).await
+            }
+        }
+        let stub = crate::serve::StubProvider::new(vec![reply("ok")]);
+        let log = stub.call_log();
+        let provider = Arc::new(PanicOnce(stub, std::sync::atomic::AtomicBool::new(false)));
+        let ((agent, _sent, _typing), _log) =
+            build_test_agent_on(provider, log, false, None, None).0;
+
+        let key = ("test-room".to_string(), None);
+        let cancel = agent
+            .enter_turn(&key, incoming("first"), None)
+            .await
+            .expect("a free room takes the turn");
+        let _ = Arc::clone(&agent)
+            .run_turn_guarded(incoming("first"), None, cancel)
+            .await;
+
+        // The record is still there, waiting to be redispatched — and it
+        // says the turn is over.
+        assert!(
+            agent.active_turns.lock().await.contains_key(&key),
+            "the record survives the unwind, to be redispatched"
+        );
+        assert!(
+            !agent.stop_turn(&key).await,
+            "a panicked turn is finished, so nothing is running to stop"
+        );
     }
 
     /// A tool whose task panics still owes the model a `tool_result`:
