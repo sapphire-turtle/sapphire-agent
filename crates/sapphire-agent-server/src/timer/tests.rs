@@ -243,6 +243,29 @@ async fn the_manager_refuses_an_oversized_preset() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("label"), "{err}");
+    // The oversized label is not echoed back in full, on this path too.
+    assert!(err.len() < 300, "{err}");
+
+    // The sink refuses a preset whose own cycles are out of range, with
+    // no override in play — the `None => preset.cycles` arm.
+    let err = m
+        .set_preset(
+            TimerPreset {
+                name: "zero".into(),
+                cycles: 0,
+                steps: vec![TimerStep {
+                    label: "Focus".into(),
+                    minutes: 1.0,
+                }],
+                body: String::new(),
+            },
+            None,
+            room(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cycles"), "{err}");
 }
 
 /// A body containing the fence's own closing tag must not end the fence

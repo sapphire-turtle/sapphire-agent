@@ -163,8 +163,11 @@ pub fn check_preset(
     Ok(())
 }
 
-/// A label or body, shortened enough to quote in an error without
-/// echoing the whole oversized value back.
+/// A label, shortened enough to quote in an error without echoing the
+/// whole oversized value back. The head is 40 *characters* while the
+/// bound it quotes is 120 *bytes*, so for a non-ASCII label the two
+/// units in one message can disagree; that is deliberate — the bound is
+/// what is enforced, the quote is only for reading.
 fn truncate(s: &str) -> String {
     let head: String = s.chars().take(40).collect();
     if s.len() <= 40 {
