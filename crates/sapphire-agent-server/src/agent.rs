@@ -731,13 +731,15 @@ impl Agent {
     /// `leave_and_redispatch`, and messages queued meanwhile run in the
     /// new session.
     ///
-    /// What the room sees, and when, differs by path. With a turn running,
-    /// the room gets `RESET_ACK` at once — the turn may be blocked in a
-    /// hung call and cannot answer for itself — and `RESET_REPLY` later,
-    /// as the turn leaves; a second `!reset` while that reset is under way
-    /// stays silent, having been acknowledged already. With none running,
-    /// `leave_and_redispatch` carries the record out immediately and the
-    /// room gets only `RESET_REPLY`.
+    /// What the room sees, and when, differs by path. With a turn running
+    /// and not yet finished, the room gets `RESET_ACK` at once — the turn
+    /// may be blocked in a hung call and cannot answer for itself — and
+    /// `RESET_REPLY` later, as the turn leaves; a second `!reset` while
+    /// that reset is under way stays silent, having been acknowledged
+    /// already. A turn that has already finished is not acknowledged: it
+    /// is not wedged, and `RESET_REPLY` follows at once. With none
+    /// running, `leave_and_redispatch` carries the record out immediately
+    /// and the room gets only `RESET_REPLY`.
     async fn reset_by_room(self: &Arc<Self>, key: &ConversationKey) {
         let ack = {
             let mut turns = self.active_turns.lock().await;
@@ -745,7 +747,12 @@ impl Agent {
                 info!("Resetting {key:?} at the room's request; stopping its turn first");
                 turn.reset_by_room = true;
                 turn.cancel.cancel();
-                !std::mem::replace(&mut turn.acked_reset, true)
+                // A turn that already finished is not wedged and says so
+                // itself, so it is not acknowledged here: `RESET_REPLY`
+                // follows at once and a second message would say the same
+                // thing twice. As in `stop_turn`.
+                let wedged = !turn.finished;
+                wedged && !std::mem::replace(&mut turn.acked_reset, true)
             } else {
                 let mut turn = ActiveTurn::new(String::new(), Vec::new());
                 turn.reset_by_room = true;
@@ -757,7 +764,7 @@ impl Agent {
             // The turn may be wedged in a hung call and cannot say so
             // itself, so the room is acknowledged here; `RESET_REPLY`
             // still follows when it unwinds.
-            let _ = self
+            if let Err(e) = self
                 .channels
                 .send(&OutgoingMessage {
                     content: RESET_ACK.to_string(),
@@ -765,7 +772,10 @@ impl Agent {
                     thread_id: key.1.clone(),
                     reply_to: None,
                 })
-                .await;
+                .await
+            {
+                warn!("Could not acknowledge the reset in {key:?}: {e:#}");
+            }
         }
         self.leave_and_redispatch(key).await;
     }
@@ -4457,6 +4467,43 @@ api_key = "test"
                 "🔄 Session reset.".to_string()
             ],
             "the reset reply still follows when the turn leaves"
+        );
+    }
+
+    /// A second `!reset` while the first is under way is not acknowledged
+    /// again: the room was already told that a reset is under way. Each
+    /// call still carries its own reset out, so the replies are not what
+    /// this pins — the single ack is.
+    #[tokio::test]
+    async fn a_second_reset_while_one_is_under_way_is_not_acknowledged_twice() {
+        let (agent, sent, _typing) = agent_with_scripted_provider(Vec::new());
+        let key = ("test-room".to_string(), None);
+
+        assert!(agent.enter_turn(&key, incoming("a"), None).await.is_some());
+        agent.reset_by_room(&key).await;
+        agent.reset_by_room(&key).await;
+        let acks = bodies(&sent)
+            .iter()
+            .filter(|b| *b == "🔄 Resetting the session…")
+            .count();
+        assert_eq!(acks, 1, "the room is told once, not twice");
+    }
+
+    /// A turn that already finished is not wedged, so it is not
+    /// acknowledged: `RESET_REPLY` alone follows, as with no turn at all.
+    #[tokio::test]
+    async fn a_reset_after_the_turn_finished_is_not_acknowledged() {
+        let (agent, sent, _typing) = agent_with_scripted_provider(Vec::new());
+        let key = ("test-room".to_string(), None);
+
+        assert!(agent.enter_turn(&key, incoming("a"), None).await.is_some());
+        agent.mark_turn_finished(&key).await;
+        agent.reset_by_room(&key).await;
+        agent.leave_and_redispatch(&key).await;
+        assert_eq!(
+            bodies(&sent),
+            vec!["🔄 Session reset.".to_string()],
+            "a finished turn is not told 'resetting' first"
         );
     }
 
