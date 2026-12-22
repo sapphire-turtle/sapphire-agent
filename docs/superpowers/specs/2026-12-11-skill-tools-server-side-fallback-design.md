@@ -98,15 +98,17 @@ reason, so hiding the install path from them helps nobody. Discoverability:
 a first-run autonomous session should be able to find the install path
 without prior knowledge.
 
-**Where the hint lives.** Two empty-set messages already exist and neither is
+**Where the hint lives.** Three empty-set messages already exist and none is
 replaced: `format_list`'s `"No skills found in {}."` (`skill_tools.rs:278`)
-for a directory that exists but holds nothing, and `parse_index`'s
+for a directory that exists but holds nothing, `skill_update`'s no-`name`
+branch's `"No skill sources found in {}."` (`:870`), and `parse_index`'s
 `NO_SKILLS_DIR` bail (`skills.rs:182-190`), which already tells the caller to
-use `skill_install`. The new hint is a third string, emitted by
+use `skill_install`. The new hint is a fourth string, emitted by
 `skill_install` / `skill_update` / `skill_uninstall` when the *local set is
 empty* — the case those three have never had a body for — and it is the one
-D8's test pins. `skill`'s two existing messages keep their wording, so the
-load path's behaviour is unchanged.
+D8's test pins. It does not collide with `:870`, which is on the client path
+that D4 leaves unchanged. `skill`'s two existing messages keep their wording,
+so the load path's behaviour is unchanged.
 
 ### D6 — Test re-scope
 
@@ -163,7 +165,7 @@ tool-scoped carve-out says exactly which tools may write there and why.
   (`:533-544`, wrapping `run_client_command(client, "env", …)`), the install
   existence probe (`:690`), `update_one`'s two git calls (`:778`, `:792`),
   and uninstall's probe / `git status --porcelain` / `rm -rf --` (`:985`,
-  `:1020`, `:1085`). None has a host equivalent. **Design choice: generalise
+  `:1007-1012`, `:1085`). None has a host equivalent. **Design choice: generalise
   over a transport, do not write parallel host functions.** Introduce a small
   `SkillRunner` trait (or enum) with `run(args) -> Output`, `mkdir_p(path)`
   and `exists(path)`, implemented twice — once over `run_client_command`,
