@@ -1,6 +1,6 @@
 # Design: skill tools without an ACP client (server-side install fallback)
 
-Date: 2026-12-11, revised 2026-12-18, revised 2026-12-22
+Date: 2026-12-11, revised 2026-12-18, revised 2026-12-22, revised 2026-12-23
 Status: draft (spec only — no implementation)
 Issue: #263 (skill tools: server-side install), informed by the 2026-12-10
 visibility trace and the unattended-session findings.
@@ -98,24 +98,50 @@ reason, so hiding the install path from them helps nobody. Discoverability:
 a first-run autonomous session should be able to find the install path
 without prior knowledge.
 
+**Where the hint lives.** Two empty-set messages already exist and neither is
+replaced: `format_list`'s `"No skills found in {}."` (`skill_tools.rs:278`)
+for a directory that exists but holds nothing, and `parse_index`'s
+`NO_SKILLS_DIR` bail (`skills.rs:182-190`), which already tells the caller to
+use `skill_install`. The new hint is a third string, emitted by
+`skill_install` / `skill_update` / `skill_uninstall` when the *local set is
+empty* — the case those three have never had a body for — and it is the one
+D8's test pins. `skill`'s two existing messages keep their wording, so the
+load path's behaviour is unchanged.
+
 ### D6 — Test re-scope
 
-`no_editor_refuses_rather_than_hanging` keeps its intent — no hang — but its
-scope changes: a no-client session no longer refuses outright, it takes the
-local-set path. Updated to assert the new behavior; the genuinely hanging
+The no-client tests that encode "no editor ⇒ refusal" are the ones that
+change. They are `with_no_editor_the_host_directory_is_listed`,
+`with_no_editor_a_skill_loads_from_the_host_with_its_directory` and
+`with_no_editor_an_unknown_name_lists_what_exists` (`skill_tools.rs:1303-1346`),
+plus the no-editor assertions inside
+`uninstall_will_not_address_anything_outside_the_skills_directory` (`:1640`,
+whose comment currently says the error would be "no editor is connected").
+Each keeps its intent — no hang, nothing addressed outside the skills
+directory — but the three install/update/uninstall cases now assert the
+local-set behaviour of D3/D4 instead of the refusal. The genuinely hanging
 client path stays covered by the client-present cases.
 
 ### D7 — Security / untouchable paths: a tool-scoped carve-out (decision Q3)
 
 The fallback reads and writes only the agent's own XDG skill candidates.
-The injection guard's untouchable-path list (`~/.local/share/sapphire-agent/`
-and friends) keeps forbidding `file_write` / `file_append` / `file_delete` /
-`shell` under the data dir, `skills/` included — **not** an fs/shell
-exception. Instead, `render_host_path_guard` (`workspace.rs:708`) names the
-skill tools (`skill_install` / `skill_update` / `skill_uninstall`) alongside
-the memory tools as the sanctioned way to change `<data dir>/skills`. This
-keeps the guard tool-scoped and consistent with the wording settled in #459
-(which has already landed). The guard's wording test is updated to pin it.
+The injection guard's untouchable-path list — config, data and cache dirs
+plus the workspace root (`workspace.rs:721-734`) — keeps forbidding
+`file_write` / `file_append` / `file_delete` / `shell` under the data dir,
+`skills/` included — **not** an fs/shell exception. Instead,
+`render_host_path_guard` (`workspace.rs:708`) names the skill tools
+(`skill_install` / `skill_update` / `skill_uninstall`) alongside the memory
+tools as the sanctioned way to change `<data dir>/skills`. This keeps the
+guard tool-scoped and consistent with the wording settled in #459 (which has
+already landed).
+
+The sentence is **unconditional**, not gated on the skill family: the guard
+is rendered for any profile without `admin`, which is orthogonal to `skills`,
+and a guard that changes shape with config would be harder to reason about
+than one that always states the same rule. The wording test
+(`the_host_path_guard_is_opt_in_and_names_the_workspace`, `workspace.rs:793`)
+is extended to pin the new substring naming the three skill tools, alongside
+the existing pins on the memory tools and on the forbidden fs/shell set.
 
 Rationale: a path-level exception would weaken the guard for every tool; a
 tool-scoped carve-out says exactly which tools may write there and why.
@@ -131,6 +157,46 @@ tool-scoped carve-out says exactly which tools may write there and why.
   present, unchanged; none, the local-set path from D3/D4. The
   validate-before-client property each already has is preserved: `validate_source_url`,
   `destination_name` and `validate_entry_name` still run before anything else.
+- **Host-side stand-ins (the bulk of the work).** Every operation in the
+  three tools currently runs through a client-bound helper:
+  `resolve_or_create_dir(&client)` (`:580-593`), `run_git(&client, …)`
+  (`:533-544`, wrapping `run_client_command(client, "env", …)`), the install
+  existence probe (`:690`), `update_one`'s two git calls (`:778`, `:792`),
+  and uninstall's probe / `git status --porcelain` / `rm -rf --` (`:985`,
+  `:1020`, `:1085`). None has a host equivalent. **Design choice: generalise
+  over a transport, do not write parallel host functions.** Introduce a small
+  `SkillRunner` trait (or enum) with `run(args) -> Output`, `mkdir_p(path)`
+  and `exists(path)`, implemented twice — once over `run_client_command`,
+  once over `std::process::Command` on the host — and have the three tools
+  take it as a parameter. That keeps one copy of the argument vectors, which
+  is what `install_pins_the_exact_argument_vectors` (`:1726`) pins.
+- **The git env prefix is part of the contract.** `run_git` sets
+  `GIT_TERMINAL_PROMPT=0` and `GIT_ALLOW_PROTOCOL=https` (`:500-524`); these
+  are the defence against a doctored `.git/config` in an untrusted repo. The
+  host implementation must set the same two, and the argument-vector test is
+  mirrored for the host runner.
+- `skill_update` with no `name` enumerates via `resolve_index(&client, …)`
+  then `top_level_entries` (`:862-880`, `:602-617`). On the host path that
+  becomes `open_host_index(host_skills_dir())` → `top_level_entries`, so both
+  paths answer "what is installed" the same way.
+- **Caching.** `SkillTool` caches the resolved index per session
+  (`:109`, `:141-143`, `:166-211`) and all three tools call `invalidate_cache`
+  after a change (`:727`, `:857`, `:1095`). The no-client load path
+  deliberately does not cache (`load_from_host`'s doc, `:368-371`), so
+  `invalidate_cache` is a no-op there and the existing calls stay as they
+  are. **A no-client `skill_install` is therefore visible to a following
+  `skill` in the same turn with no invalidation** — which is the #451 flow
+  (install, then load) and is what makes it work. Do not add caching to the
+  fallback path.
+- **Tool descriptions.** `skill_install`'s says "onto the editor's machine"
+  (`:644-647`) and `skill_update`'s "installed with skill_install". With the
+  tools now always visible, both say where the change lands in each case.
+- **Stale docs in the same PR:** `skill_tools.rs`'s module doc ("the other
+  three stay editor-only", `:20`) and `agent.rs:952-954` ("the three skill
+  tools that change the editor's directory").
+- **Test seam.** `SkillTool::host_dir` is `#[cfg(test)]`-only (`:110-131`).
+  The three tools' host paths need the same seam, or their tests write to the
+  real data dir.
 - No new resolver module: `skills::index_host_dir` / `host_skills_dir` /
   `open_host_index` already are it (D2).
 - Tests: D6's re-scope, plus local install/update/uninstall, the empty-set
@@ -157,10 +223,11 @@ the skill family on every other path, and by nothing new:
 Both are already wired on every path today: `run_llm_turn` computes
 `skills_enabled = state.config.skills_allowed(&session_profile)` and passes it
 to `turn_tool_predicate`, which drops every `is_skill_tool` name when it is
-false (`serve/mod.rs:3507`, `:2413`); the channels do the same in
-`Agent::handle_message` (`agent.rs:941`, `:970`). So the three tools gain the
-no-client body without gaining a new gate — the existing predicate is the
-gate, and it applies to all four names alike.
+false (`serve/mod.rs:3533`, `:2413`, `is_skill_tool` at `:2423-2428`); the
+channels do the same in `Agent::handle_message` (`agent.rs:966` for the
+config read, `:995-996` for the gate). So the three tools gain the no-client
+body without gaining a new gate — the existing predicate is the gate, and it
+applies to all four names alike.
 
 Consequence, stated for the implementer: with `enabled = false`, or with a
 session whose permission profile does not list `skills`, **none** of the four
@@ -168,10 +235,24 @@ tools is offered — including `skill`, whose no-client body already exists.
 That is the intended reading of "gated by these same two switches", and it is
 what the test in D10 pins.
 
+**Where the test goes.** Three filters sit between config and the model, and
+a test written against only one can pass while another still hides the tools
+— which is the bug being fixed. They are `turn_tool_predicate`
+(`serve/mod.rs:2413`), the channel gate in `Agent::handle_message`
+(`agent.rs:995`), and `crate::tools::turn_offers` (`serve/mod.rs:3572-3583`,
+`agent.rs:1007-1014`), which runs after both and can drop a tool
+independently. The test asserts on the *composed* result of all three for a
+no-client turn, in both the serve path and the channel path.
+
+`host_access` does not change this. `visible_tool_predicate`'s comment calls
+it "the only gate there is" when there is no client (`:2534-2543`); that
+stays true for the tools it already governs, and the skill family's gate
+remains the two switches above. No new interaction is introduced.
+
 Test to add (D10): with `[tools.skills] enabled = false`, and separately with
-a profile that does not list `skills`, the no-client turn offers none of
-`skill`, `skill_install`, `skill_update`, `skill_uninstall`; with both on, it
-offers all four.
+a profile that does not list `skills`, the composed no-client turn offers
+none of `skill`, `skill_install`, `skill_update`, `skill_uninstall`; with
+both on, it offers all four.
 
 ## Open questions — all resolved
 
@@ -196,7 +277,8 @@ offers all four.
   `permission_profile`). The fallback paths — including `skill_install`,
   `skill_update` and `skill_uninstall` from open question 4 — are gated by
   those same two switches, and a test pins it. Recorded as D10.
-- Questions 2, 3 and 4 remain open.
+- Questions 2, 3 and 4 remained open at this round; all three were answered
+  on 2026-12-21, below.
 
 ### Decisions taken (fluo10, 2026-12-21)
 
@@ -218,4 +300,4 @@ All four open questions are now resolved; the spec is complete.
 
 Implementation is the natural next step after approval: reassign this
 draft PR (or the issue) and proceed in an ACP session or as an unattended
-continuation. Issue #263 tracks the feature; this spec is its design.
+one. #451 is closed by that PR, per Q4.
