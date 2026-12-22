@@ -2028,6 +2028,54 @@ mod tests {
         }
     }
 
+    /// A channel whose `send` parks on a gate before recording the
+    /// message, so a test can hold one send in flight — after it has
+    /// begun, before it has returned — and drive something else on
+    /// another task in that window. `entered` fires when `send` starts;
+    /// `release` lets it finish.
+    struct GateChannel {
+        sent: Arc<Mutex<Vec<crate::channel::OutgoingMessage>>>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        /// Set once the first (gated) send has recorded itself, so a
+        /// later, ungated send on the same channel — the `RESET_REPLY` —
+        /// does not also park on the gate.
+        first_gated: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::channel::Channel for GateChannel {
+        fn name(&self) -> &str {
+            "test"
+        }
+
+        async fn send(
+            &self,
+            message: &crate::channel::OutgoingMessage,
+        ) -> anyhow::Result<Vec<String>> {
+            if !self
+                .first_gated
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.sent.lock().unwrap().push(message.clone());
+            Ok(vec![])
+        }
+
+        async fn start_typing(&self, _room_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn listen(
+            &self,
+            _tx: tokio::sync::mpsc::Sender<crate::channel::IncomingMessage>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
     /// A channel whose indicator needs renewing every second, counting
     /// the renewals; for `typing_keepalive_renews_until_stopped`.
     struct RefreshingChannel {
@@ -4475,28 +4523,90 @@ api_key = "test"
     /// A second `!reset` landing while the first is still under way —
     /// the turn has not yet unwound — is not acknowledged again: the room
     /// was already told that a reset is under way. This is the window the
-    /// `acked_reset` flag exists for, so the two resets must both land
-    /// before `leave_and_redispatch` removes the record; calling
-    /// `reset_by_room` back to back without that interleaving would let
-    /// the second call take the no-turn branch instead and never read the
-    /// flag at all.
+    /// `acked_reset` flag exists for.
+    ///
+    /// The window is pinned structurally, not by racing two tasks: the
+    /// first reset's ack send is held open on a gate (see `GateChannel`),
+    /// so `reset_by_room` is still parked inside its own send — before
+    /// its `leave_and_redispatch` — when the second `!reset` is
+    /// delivered. That is the only way to get both resets onto the same
+    /// still-held record deterministically; awaiting each call to
+    /// completion, or even just spawning both without a gate, lets the
+    /// first call's own `leave_and_redispatch` finish first and the
+    /// second take the no-turn branch instead.
     #[tokio::test]
     async fn a_second_reset_while_one_is_under_way_is_not_acknowledged_twice() {
         let (provider, hanging) = crate::serve::StubProvider::new_hanging();
-        let (agent, sent, _typing) = build_test_agent_with_provider(provider, None).0;
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let channel = GateChannel {
+            sent: Arc::clone(&sent),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            first_gated: std::sync::atomic::AtomicBool::new(false),
+        };
+        let channels = crate::channel::Channels::new(
+            vec![(
+                "test".to_string(),
+                Arc::new(channel) as Arc<dyn crate::channel::Channel>,
+            )],
+            std::collections::HashMap::new(),
+        );
+        let (config, tools) = (
+            crate::config::Config::parse_for_test(
+                r#"
+[anthropic]
+api_key = "test"
+"#,
+            ),
+            Arc::new(crate::tools::ToolSet::new(
+                vec![Box::new(crate::serve::EchoTool::new())],
+                Vec::new(),
+                &crate::config::Config::for_test(),
+            )),
+        );
+        let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        let session_store = Arc::new(crate::session::SessionStore::new(
+            dir.path().join("sessions"),
+            "test",
+            None,
+        ));
+        let agent = Arc::new(crate::agent::Agent::new(
+            config,
+            Arc::new(channels),
+            Arc::new(crate::provider::registry::ProviderRegistry::for_test(
+                &["anthropic"],
+                Arc::new(provider),
+            )),
+            Arc::new(crate::workspace::Workspace::new(
+                dir.path().join("workspace"),
+                crate::config::DigestConfig::default(),
+            )),
+            Some(tools),
+            Arc::clone(&session_store),
+            None,
+        ));
         let _key: ConversationKey = ("test-room".to_string(), None);
 
         let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("investigate")));
         crate::serve::HangingChat::wait_for(&hanging.entered, 1, "the provider call").await;
 
-        // Both resets land while the turn is still running and its record
-        // is still held — before `leave_and_redispatch` removes it.
         let mut reset1 = incoming("!reset");
         reset1.id = "m2".to_string();
         let mut reset2 = incoming("!reset");
         reset2.id = "m3".to_string();
-        Arc::clone(&agent).handle_message(reset1).await.unwrap();
-        Arc::clone(&agent).handle_message(reset2).await.unwrap();
+
+        // The first reset's ack send parks on the gate, so it is still
+        // inside `reset_by_room` — before its own `leave_and_redispatch`
+        // — when the second reset lands on the same, still-held record.
+        let r1 = tokio::spawn(Arc::clone(&agent).handle_message(reset1));
+        entered.notified().await;
+        let r2 = tokio::spawn(Arc::clone(&agent).handle_message(reset2));
+
+        release.notify_one();
+        r1.await.unwrap().unwrap();
+        r2.await.unwrap().unwrap();
 
         let acks = bodies(&sent)
             .iter()
