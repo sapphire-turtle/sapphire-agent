@@ -476,7 +476,7 @@ impl AutonomousLoop {
     ///
     /// `None` means the cycle runs: an unsynced workspace, or the primary
     /// device of a synced one. Otherwise the reason names this host and,
-    /// when the ledger named one, the primary device — so a host whose
+    /// when the primary device can be named, it too — so a host whose
     /// loop never fires can tell *why* from its own log (#437).
     ///
     /// The log is the only sink: `state/autonomous.json` is synced
