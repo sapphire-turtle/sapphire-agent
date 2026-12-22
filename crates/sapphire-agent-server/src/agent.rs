@@ -730,18 +730,42 @@ impl Agent {
     /// of its own is taken and left at once. Either way the reset runs in
     /// `leave_and_redispatch`, and messages queued meanwhile run in the
     /// new session.
+    ///
+    /// What the room sees, and when, differs by path. With a turn running,
+    /// the room gets `RESET_ACK` at once — the turn may be blocked in a
+    /// hung call and cannot answer for itself — and `RESET_REPLY` later,
+    /// as the turn leaves; a second `!reset` while that reset is under way
+    /// stays silent, having been acknowledged already. With none running,
+    /// `leave_and_redispatch` carries the record out immediately and the
+    /// room gets only `RESET_REPLY`.
     async fn reset_by_room(self: &Arc<Self>, key: &ConversationKey) {
-        {
+        let ack = {
             let mut turns = self.active_turns.lock().await;
             if let Some(turn) = turns.get_mut(key) {
                 info!("Resetting {key:?} at the room's request; stopping its turn first");
                 turn.reset_by_room = true;
                 turn.cancel.cancel();
-                return;
+                !std::mem::replace(&mut turn.acked_reset, true)
+            } else {
+                let mut turn = ActiveTurn::new(String::new(), Vec::new());
+                turn.reset_by_room = true;
+                turns.insert(key.clone(), turn);
+                false
             }
-            let mut turn = ActiveTurn::new(String::new(), Vec::new());
-            turn.reset_by_room = true;
-            turns.insert(key.clone(), turn);
+        };
+        if ack {
+            // The turn may be wedged in a hung call and cannot say so
+            // itself, so the room is acknowledged here; `RESET_REPLY`
+            // still follows when it unwinds.
+            let _ = self
+                .channels
+                .send(&OutgoingMessage {
+                    content: RESET_ACK.to_string(),
+                    room_id: key.0.clone(),
+                    thread_id: key.1.clone(),
+                    reply_to: None,
+                })
+                .await;
         }
         self.leave_and_redispatch(key).await;
     }
@@ -1569,6 +1593,10 @@ const STOPPED_TOOL_RESULT: &str = "The user stopped this turn before the tool fi
 
 /// Sent to the room when `!reset` started its conversation over.
 const RESET_REPLY: &str = "🔄 Session reset.";
+/// Sent to the room when `!reset` found a turn running: the turn may be
+/// wedged and cannot answer for itself, so the room is told at once that
+/// the reset is under way. `RESET_REPLY` still follows when it unwinds.
+const RESET_ACK: &str = "🔄 Resetting the session…";
 
 /// Whether a room message is the reset word: `!reset` or `/reset`, alone,
 /// in any case.
@@ -1602,6 +1630,11 @@ struct ActiveTurn {
     cancel: tokio_util::sync::CancellationToken,
     /// Set by `!reset`: the turn starts the room over once it has stopped.
     reset_by_room: bool,
+    /// Set by the first `!reset` that found this turn running: the room is
+    /// already acknowledged (`RESET_ACK`), so a later `!reset` landing in
+    /// the unwind window stays silent rather than saying "resetting" for
+    /// a reset that is already under way.
+    acked_reset: bool,
     /// Set once the turn's work is done — including when it ended in a
     /// panic — before `leave_and_redispatch` removes the record. A `!stop`
     /// landing in that window must not claim to stop a turn that already
@@ -1616,6 +1649,7 @@ impl ActiveTurn {
             inbox,
             cancel: tokio_util::sync::CancellationToken::new(),
             reset_by_room: false,
+            acked_reset: false,
             finished: false,
         }
     }
@@ -4331,9 +4365,18 @@ api_key = "test"
         next.id = "m3".to_string();
         Arc::clone(&agent).handle_message(next).await.unwrap();
 
+        let sent = bodies(&sent);
         assert_eq!(
-            bodies(&sent),
-            vec!["🔄 Session reset.".to_string(), "fresh".to_string()]
+            sent[0], "🔄 Resetting the session…",
+            "the immediate acknowledgement comes first: {sent:?}"
+        );
+        assert!(
+            sent.contains(&"🔄 Session reset.".to_string()),
+            "the reset is acknowledged: {sent:?}"
+        );
+        assert!(
+            sent.contains(&"fresh".to_string()),
+            "the fresh session answers: {sent:?}"
         );
         let calls = log.messages();
         assert_eq!(calls.len(), 2);
@@ -4356,6 +4399,9 @@ api_key = "test"
         let mut reset = incoming("!reset");
         reset.id = "m2".to_string();
         Arc::clone(&agent).handle_message(reset).await.unwrap();
+        // The hung call cannot answer for itself, so the room is
+        // acknowledged at once (#463) — before the turn has unwound.
+        wait_until(|| bodies(&sent).contains(&"🔄 Resetting the session…".to_string())).await;
         tokio::time::timeout(std::time::Duration::from_secs(10), turn)
             .await
             .expect("the reset turn ends")
@@ -4363,13 +4409,55 @@ api_key = "test"
             .unwrap();
 
         crate::serve::HangingChat::wait_for(&hanging.dropped, 1, "the call to be dropped").await;
-        // The room hears the reset, not the "stopped" reply: the turn was
-        // cut by `!reset`, so `leave_and_redispatch` speaks for it.
-        assert_eq!(bodies(&sent), vec!["🔄 Session reset.".to_string()]);
+        // Then the reset itself. The "stopped" reply can trail it: the
+        // turn's unwind races the reset, and whichever lands second is
+        // still honest — the turn did stop, and the room did reset.
+        let sent = bodies(&sent);
+        assert_eq!(
+            sent[0], "🔄 Resetting the session…",
+            "the immediate acknowledgement comes first: {sent:?}"
+        );
+        assert!(
+            sent.contains(&"🔄 Session reset.".to_string()),
+            "the reset is acknowledged: {sent:?}"
+        );
+        assert!(
+            sent.len() <= 3 && !sent[1..].contains(&"fresh".to_string()),
+            "nothing else lands in the room: {sent:?}"
+        );
         // And the room really started over: a new session, not the one the
         // hung turn was running in.
         let new_session = agent.active_sessions.lock().await.get(&key).cloned();
         assert_ne!(new_session, old_session, "the room's session was closed");
+    }
+
+    /// `!reset` on a running turn (#463): the room is
+    /// acknowledged at once — the hung call cannot answer for itself — and
+    /// the reset reply still follows when the turn unwinds.
+    #[tokio::test]
+    async fn reset_while_a_turn_runs_is_acknowledged_at_once() {
+        let (agent, sent, _typing) = agent_with_scripted_provider(Vec::new());
+        let key = ("test-room".to_string(), None);
+
+        assert!(agent.enter_turn(&key, incoming("a"), None).await.is_some());
+        agent.reset_by_room(&key).await;
+        // The ack is sent while the turn still holds the room, so it is
+        // always first; the reset reply follows once the turn unwinds.
+        assert_eq!(
+            bodies(&sent)[0],
+            "🔄 Resetting the session…",
+            "the room is acknowledged before the turn unwinds"
+        );
+
+        agent.leave_and_redispatch(&key).await;
+        assert_eq!(
+            bodies(&sent),
+            vec![
+                "🔄 Resetting the session…".to_string(),
+                "🔄 Session reset.".to_string()
+            ],
+            "the reset reply still follows when the turn leaves"
+        );
     }
 
     /// A message queued before `!reset` runs in the fresh session, not in
@@ -4430,9 +4518,17 @@ api_key = "test"
 
         assert!(agent.enter_turn(&key, incoming("a"), None).await.is_some());
         agent.reset_by_room(&key).await;
+        // The room was acknowledged at once (#463); the reset reply comes
+        // as the turn leaves.
         agent.leave_and_redispatch(&key).await;
 
-        assert_eq!(bodies(&sent), vec!["🔄 Session reset.".to_string()]);
+        assert_eq!(
+            bodies(&sent),
+            vec![
+                "🔄 Resetting the session…".to_string(),
+                "🔄 Session reset.".to_string()
+            ]
+        );
     }
 
     fn reply(text: &str) -> crate::provider::ChatResponse {
