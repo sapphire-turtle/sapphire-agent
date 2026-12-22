@@ -752,7 +752,8 @@ impl Agent {
                 // follows at once and a second message would say the same
                 // thing twice. As in `stop_turn`.
                 let wedged = !turn.finished;
-                wedged && !std::mem::replace(&mut turn.acked_reset, true)
+                let already_acked = std::mem::replace(&mut turn.acked_reset, true);
+                wedged && !already_acked
             } else {
                 let mut turn = ActiveTurn::new(String::new(), Vec::new());
                 turn.reset_by_room = true;
@@ -1687,6 +1688,7 @@ fn repeats_last_sent(last_sent: &Option<String>, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::provider::ToolCall;
+    use crate::session::ConversationKey;
     use crate::test_support::test_cache_dir;
     use crate::tools::policy::{Origin, partition_without_asking};
     use sapphire_framework::workspace::{AppContext, Workspace, WorkspaceState};
@@ -4470,23 +4472,43 @@ api_key = "test"
         );
     }
 
-    /// A second `!reset` while the first is under way is not acknowledged
-    /// again: the room was already told that a reset is under way. Each
-    /// call still carries its own reset out, so the replies are not what
-    /// this pins — the single ack is.
+    /// A second `!reset` landing while the first is still under way —
+    /// the turn has not yet unwound — is not acknowledged again: the room
+    /// was already told that a reset is under way. This is the window the
+    /// `acked_reset` flag exists for, so the two resets must both land
+    /// before `leave_and_redispatch` removes the record; calling
+    /// `reset_by_room` back to back without that interleaving would let
+    /// the second call take the no-turn branch instead and never read the
+    /// flag at all.
     #[tokio::test]
     async fn a_second_reset_while_one_is_under_way_is_not_acknowledged_twice() {
-        let (agent, sent, _typing) = agent_with_scripted_provider(Vec::new());
-        let key = ("test-room".to_string(), None);
+        let (provider, hanging) = crate::serve::StubProvider::new_hanging();
+        let (agent, sent, _typing) = build_test_agent_with_provider(provider, None).0;
+        let _key: ConversationKey = ("test-room".to_string(), None);
 
-        assert!(agent.enter_turn(&key, incoming("a"), None).await.is_some());
-        agent.reset_by_room(&key).await;
-        agent.reset_by_room(&key).await;
+        let turn = tokio::spawn(Arc::clone(&agent).handle_message(incoming("investigate")));
+        crate::serve::HangingChat::wait_for(&hanging.entered, 1, "the provider call").await;
+
+        // Both resets land while the turn is still running and its record
+        // is still held — before `leave_and_redispatch` removes it.
+        let mut reset1 = incoming("!reset");
+        reset1.id = "m2".to_string();
+        let mut reset2 = incoming("!reset");
+        reset2.id = "m3".to_string();
+        Arc::clone(&agent).handle_message(reset1).await.unwrap();
+        Arc::clone(&agent).handle_message(reset2).await.unwrap();
+
         let acks = bodies(&sent)
             .iter()
             .filter(|b| *b == "🔄 Resetting the session…")
             .count();
         assert_eq!(acks, 1, "the room is told once, not twice");
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), turn)
+            .await
+            .expect("the reset turn ends")
+            .unwrap()
+            .unwrap();
     }
 
     /// A turn that already finished is not wedged, so it is not
