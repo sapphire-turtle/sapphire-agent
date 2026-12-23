@@ -922,6 +922,11 @@ pub enum TtsProviderConfig {
         /// expose (the field is passed through verbatim).
         #[serde(default)]
         voice: Option<String>,
+        /// Options for [Irodori-TTS-Server](https://github.com/Aratako/Irodori-TTS-Server),
+        /// sent as the request's `irodori` object. Leave it out for
+        /// any other server: OpenAI's endpoint rejects unknown fields.
+        #[serde(default)]
+        irodori: Option<IrodoriTtsOptions>,
     },
     /// Synthetic mock — returns a fixed-length sine wave. Useful for
     /// testing the pipeline plumbing without any model setup.
@@ -940,6 +945,22 @@ pub enum TtsProviderConfig {
     /// and `model_dir` is absent.
     #[serde(rename = "sherpa_onnx")]
     SherpaOnnx(SherpaTtsConfig),
+}
+
+/// Irodori-TTS-Server's own request options (`[tts_provider.<name>.irodori]`),
+/// passed through under the request's `irodori` key. Unset fields are
+/// not sent, so the server's defaults apply.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IrodoriTtsOptions {
+    /// PEFT LoRA adapter directory, as a path the server process can
+    /// see. Loaded per request and not merged into the base checkpoint.
+    #[serde(default)]
+    pub lora_adapter: Option<String>,
+    /// Description of the delivery ("how it is spoken"), applied to
+    /// every utterance. Works with any speaker source.
+    #[serde(default)]
+    pub style_caption: Option<String>,
 }
 
 fn default_mock_duration_ms() -> u32 {
@@ -4551,6 +4572,46 @@ speed       = 1.2
                 assert_eq!(s.provider, "cpu");
             }
             _ => panic!("expected SherpaOnnx variant"),
+        }
+    }
+
+    #[test]
+    fn openai_tts_irodori_options_parse() {
+        let cfg = parse(
+            r#"
+[anthropic]
+api_key = "test"
+
+[tts_provider.irodori]
+type     = "openai_tts"
+base_url = "http://localhost:8088"
+voice    = "alice"
+
+[tts_provider.irodori.irodori]
+lora_adapter  = "/models/adapters/speaker-a"
+style_caption = "明るく元気で、楽しそうな話し方。"
+
+[tts_provider.plain]
+type = "openai_tts"
+"#,
+        );
+        match cfg.tts_providers.get("irodori").expect("provider parses") {
+            TtsProviderConfig::OpenAiTts { irodori, .. } => {
+                let o = irodori.as_ref().expect("irodori table parsed");
+                assert_eq!(
+                    o.lora_adapter.as_deref(),
+                    Some("/models/adapters/speaker-a")
+                );
+                assert_eq!(
+                    o.style_caption.as_deref(),
+                    Some("明るく元気で、楽しそうな話し方。")
+                );
+            }
+            _ => panic!("expected OpenAiTts variant"),
+        }
+        match cfg.tts_providers.get("plain").expect("provider parses") {
+            TtsProviderConfig::OpenAiTts { irodori, .. } => assert!(irodori.is_none()),
+            _ => panic!("expected OpenAiTts variant"),
         }
     }
 

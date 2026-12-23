@@ -730,6 +730,10 @@ system_prompt = "You are a helpful personal assistant."
 # # api_key_env omitted → no Authorization header sent
 # # model / voice: pass through whatever the fork's catalogue defines
 #
+# [tts_provider.openai_selfhosted.irodori]  # Irodori-TTS-Server only
+# lora_adapter  = "/models/adapters/speaker-a"  # path on the TTS server
+# style_caption = "明るく元気で、楽しそうな話し方。"  # delivery, every utterance
+#
 # [tts_provider.vits_ja]            # local TTS, requires --features voice-sherpa
 # type   = "sherpa_onnx"
 # kind   = "vits"
