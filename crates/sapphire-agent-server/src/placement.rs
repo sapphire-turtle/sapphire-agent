@@ -186,9 +186,11 @@ impl Placement {
         // it; the minted id is not in the membership table, so the host is
         // still alone. A missing or unreadable id means this workspace is not
         // synced here, which is the answer `status` gave for a workspace that
-        // was never enabled — the one case where the two differ is an id file
-        // deleted or corrupted while sync is still enabled, where this host
-        // now runs its background work alone until sync is enabled again.
+        // was never enabled. The one case where the two differ is an id file
+        // corrupted while sync is still enabled: `status` took the id from its
+        // in-memory map and kept the host a Member, whereas this mints a fresh
+        // id that is not in the membership table and so runs the background
+        // work alone, until sync is enabled again.
         let workspace_id =
             match sapphire_framework::server::sync::sync_id(crate::APP_CTX.app_name, &s.root) {
                 Ok(id) => id,
@@ -1079,14 +1081,6 @@ mod tests {
     // an unsynced host, the role of a synced host that is its own only device,
     // and the peers list such a host sees. They do not count reads.
 
-    /// A scratch tree with the context's directories pointed into it, and a
-    /// workspace root in it.
-    ///
-    /// Each world gets its own leaked `AppContext`: `set_cache_dir` and
-    /// friends are first-writer-wins (`OnceLock`), so a shared static context
-    /// would hand every test after the first a directory it never chose, and
-    /// the tests run in parallel. Leaking is the framework's own test idiom
-    /// and costs one context per test.
     /// A [`std::io::Write`] that records what was written into `sink`.
     struct LogSink(
         std::io::Cursor<Vec<u8>>,
@@ -1147,6 +1141,14 @@ mod tests {
         warnings.iter().filter(|l| l.contains(needle)).count()
     }
 
+    /// A scratch tree with the context's directories pointed into it, and a
+    /// workspace root in it.
+    ///
+    /// Each world gets its own leaked `AppContext`: `set_cache_dir` and
+    /// friends are first-writer-wins (`OnceLock`), so a shared static context
+    /// would hand every test after the first a directory it never chose, and
+    /// the tests run in parallel. Leaking is the framework's own test idiom
+    /// and costs one context per test.
     struct SyncWorld {
         _tmp: tempfile::TempDir,
         root: PathBuf,
