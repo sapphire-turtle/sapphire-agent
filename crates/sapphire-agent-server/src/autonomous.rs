@@ -9,14 +9,17 @@
 //! # Why only the background device writes the status file
 //!
 //! `state/autonomous.json` is synced newest-wins, so a host other than the
-//! background one — the workspace's `placement.background_device`, else the
-//! primary — writing into it can overwrite the real status and leave
-//! conflict copies behind (#458). So every place that touches placement
-//! follows one rule: a host that is not the background device never writes
-//! that file at all, even on an idle cycle, and its skips go to its own log
-//! instead (#437). That holds whether or not the host runs the tasks pinned
-//! to it by `device:` — such a cycle runs, and its status stays in its log.
-//! The rule is stated here once; the code sites refer back to it.
+//! one that runs all background work writing into it can overwrite the real
+//! status and leave conflict copies behind (#458). That host is the
+//! workspace's `placement.background_device`, else the primary — or, on a
+//! host with no sync at all, the host itself: [`Placement::role`] answers
+//! `Role::Alone` there, which runs every task and writes the file. So every
+//! place that touches placement follows one rule: a host that is not that
+//! one never writes the file at all, even on an idle cycle, and its skips go
+//! to its own log instead (#437). That holds whether or not the host runs
+//! the tasks pinned to it by `device:` — such a cycle runs, and its status
+//! stays in its log. The rule is stated here once; the code sites refer
+//! back to it.
 //!
 //! It is a *poll*, not a cadence. Every cycle re-reads the task
 //! directory, so editing a task file takes effect within `poll_seconds`
