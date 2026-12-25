@@ -10,6 +10,63 @@ Changes up to `0.8.0`, when this crate was a binary of its own, are recorded in
 
 ## [Unreleased]
 
+## [0.16.1](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-server-v0.16.0...sapphire-agent-server-v0.16.1) - 2026-12-25
+
+### Added
+
+- *(prompt)* Untouchable-runtime-paths guard for worker-shaped sessions ([#436](https://github.com/sapphire-turtle/sapphire-agent/pull/436))
+- *(a2a)* Show each session only its own profile's remote agents ([#414](https://github.com/sapphire-turtle/sapphire-agent/pull/414))
+- *(autonomous)* Pin an autonomous task to a device with `device:` ([#494](https://github.com/sapphire-turtle/sapphire-agent/pull/494))
+- *(placement)* Run background work on the workspace's `background_device` ([#495](https://github.com/sapphire-turtle/sapphire-agent/pull/495))
+
+### Changed
+
+- *(timer)* Put the preset bounds at the sink, in bytes
+- *(tools)* Read each definition once in list; correct the doc claim
+- *(autonomous)* One role query per tick, skip_reason(&Role), no dead bool ([#484](https://github.com/sapphire-turtle/sapphire-agent/pull/484))
+- *(autonomous)* Note_skip takes the reason it always got; pin the running branch ([#484](https://github.com/sapphire-turtle/sapphire-agent/pull/484))
+
+### Documentation
+
+- Comments left behind by the timer bridge's removal
+- *(timer)* Fix the stale clamp comment; drop the redundant display clamp
+- *(autonomous)* Skip_reason's doc matches the three-state None
+
+### Fixed
+
+- *(prompt)* Name the workspace path, carry the guard to subagents ([#436](https://github.com/sapphire-turtle/sapphire-agent/pull/436))
+- *(prompt)* Scope the host-path guard to the fs/shell tools ([#436](https://github.com/sapphire-turtle/sapphire-agent/pull/436))
+- *(autonomous)* The skip reason goes to the log, not the synced status file ([#437](https://github.com/sapphire-turtle/sapphire-agent/pull/437))
+- *(prompt)* Scope the host-path guard by tool, not by path ([#436](https://github.com/sapphire-turtle/sapphire-agent/pull/436))
+- *(timer)* Bound preset size and neutralise the notes fence
+- *(autonomous)* Skip diagnostic at info level; fix stale AutonomousState doc
+- *(autonomous)* Keep main's placed-cycle gate, log the richer skip reason
+- *(autonomous)* Drop the dead spawn snapshot and fix the stale state doc
+- *(timer)* One cycles refuser at the sink; fold the duplicate check into check_preset
+- *(a2a)* Specialize_specs takes &mut [ToolSpec] instead of &mut Vec
+- *(a2a)* An empty profile narrows to an empty allowlist, not the full list ([#414](https://github.com/sapphire-turtle/sapphire-agent/pull/414))
+- *(channel)* Store tool results in call order, refusals interleaved ([#464](https://github.com/sapphire-turtle/sapphire-agent/pull/464))
+- *(channel)* Store refusals at their own call position, not trailing ([#464](https://github.com/sapphire-turtle/sapphire-agent/pull/464))
+- *(tools)* Config list marks a file the loader would skip, in every directory ([#482](https://github.com/sapphire-turtle/sapphire-agent/pull/482))
+- *(channel)* A panicked turn is marked finished, so !stop says nothing is running ([#486](https://github.com/sapphire-turtle/sapphire-agent/pull/486))
+- *(server)* Acknowledge !reset at once when a turn is running ([#463](https://github.com/sapphire-turtle/sapphire-agent/pull/463))
+- *(server)* A finished turn is not told 'resetting' first ([#463](https://github.com/sapphire-turtle/sapphire-agent/pull/463))
+
+### Testing
+
+- *(server)* !reset while the turn is blocked in provider.chat()
+- Name the fixture profile, fail on an absent system prompt, account for XDG failure ([#473](https://github.com/sapphire-turtle/sapphire-agent/pull/473))
+- *(autonomous)* Fold the two placement-skip tests into one ([#475](https://github.com/sapphire-turtle/sapphire-agent/pull/475))
+- *(placement)* Pin role() against a real SyncRuntime ([#479](https://github.com/sapphire-turtle/sapphire-agent/pull/479))
+- *(placement)* Give each role test its own AppContext
+- *(channel)* Assert the panicked turn's record survives the unwind (#486 review)
+- *(autonomous)* Drive the skip through run_placed_cycle, not the helpers (#454 review)
+- *(timer)* Pin the sink's None arm and its no-echo error; document the caps (#472 review)
+- *(server)* The second !reset test drives the unwind window it names ([#463](https://github.com/sapphire-turtle/sapphire-agent/pull/463))
+- *(server)* Pin the second-!reset ack with a held send, not a race
+
+
+
 ## [0.16.0](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-server-v0.15.3...sapphire-agent-server-v0.16.0) - 2026-12-18
 
 ### Added
