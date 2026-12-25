@@ -191,11 +191,12 @@ impl Placement {
         // it; the minted id is not in the membership table, so the host is
         // still alone. A missing or unreadable id means this workspace is not
         // synced here, which is the answer `status` gave for a workspace that
-        // was never enabled. The one case where the two differ is an id file
-        // corrupted while sync is still enabled: `status` took the id from its
-        // in-memory map and kept the host a Member, whereas this mints a fresh
-        // id that is not in the membership table and so runs the background
-        // work alone, until sync is enabled again.
+        // was never enabled. The case where the two differ is an id file that
+        // cannot be read while sync is still enabled — corrupt, or unreadable
+        // for any other reason: `status` took the id from its in-memory map
+        // and kept the host a Member, whereas this mints a fresh id that is
+        // not in the membership table and so runs the background work alone,
+        // until sync is enabled again.
         let workspace_id =
             match sapphire_framework::server::sync::sync_id(crate::APP_CTX.app_name, &s.root) {
                 Ok(id) => id,
@@ -274,6 +275,12 @@ impl Placement {
     /// [`Placement::role`] runs on every autonomous tick, every heartbeat check
     /// and every claim-keeper pass, so an unlogged failure would be silent and
     /// an unguarded one would repeat the same line forever.
+    ///
+    /// The guard is never re-armed by a later success: it remembers the last
+    /// cause logged, so a cause that returns after a working tick is not
+    /// logged again, and an A-B-A cycle logs twice, not three times. That is
+    /// deliberate — the point is to stop a *standing* failure repeating, not to
+    /// count occurrences.
     fn warn_sync_id_failure(s: &Synced, cause: &str) {
         let Ok(mut warned) = s.warned_sync_id.lock() else {
             return;
@@ -286,12 +293,12 @@ impl Placement {
 
     /// Log a device-ledger read failure once per distinct cause.
     ///
-    /// The same reasoning as [`Placement::warn_sync_id_failure`]: `role` runs on
-    /// every autonomous tick, every heartbeat check and every claim-keeper pass,
-    /// so a corrupt or unreadable ledger would otherwise repeat this line
-    /// forever. The fallback below it — an empty peer list, then the runtime's
-    /// in-memory election — is the recovery, so nothing is lost by staying
-    /// quiet between distinct causes.
+    /// The same reasoning as [`Placement::warn_sync_id_failure`], including its
+    /// no-re-arm semantics: `role` runs on every autonomous tick, every
+    /// heartbeat check and every claim-keeper pass, so a corrupt or unreadable
+    /// ledger would otherwise repeat this line forever. The fallback below it —
+    /// an empty peer list, then the runtime's in-memory election — is the
+    /// recovery, so nothing is lost by staying quiet between distinct causes.
     fn warn_ledger_failure(s: &Synced, cause: &str) {
         let Ok(mut warned) = s.warned_ledger.lock() else {
             return;
@@ -1257,6 +1264,11 @@ mod tests {
         }
     }
 
+    /// A corrupt id file leaves this host alone.
+    ///
+    /// This pins the *new* path only: the old `status`-based gate answered
+    /// `Member` here, taking the id from its in-memory map. It is the one
+    /// documented divergence, not a behaviour-preservation test.
     #[tokio::test]
     async fn a_corrupt_sync_id_file_makes_the_host_alone() {
         let w = sync_world();
@@ -1269,6 +1281,10 @@ mod tests {
         assert_eq!(placement.role().await, Role::Alone);
     }
 
+    /// A missing id file is minted, and the host is still alone.
+    ///
+    /// Pins the new path only — the old gate answered `Member` without ever
+    /// looking at the file — and the `path.exists()` half is new-path-only too.
     #[tokio::test]
     async fn a_missing_sync_id_file_mints_one_and_stays_alone() {
         let w = sync_world();
@@ -1405,6 +1421,10 @@ mod tests {
 
     /// A distinct cause after the first is logged again: the dedup is per cause,
     /// so a ledger that changes its mind is not silent.
+    ///
+    /// It walks A-B, not A-B-A: the guards are not re-armed by a success, so a
+    /// cause that returns after a working tick is not logged again. That is the
+    /// documented semantics of both guards, not an oversight.
     #[tokio::test]
     async fn a_changed_ledger_failure_is_warned_about_again() {
         let w = sync_world();
