@@ -144,12 +144,14 @@ fn build_tts(name: &str, cfg: &TtsProviderConfig) -> anyhow::Result<Arc<dyn TtsP
             base_url,
             model,
             voice,
+            irodori,
         } => Ok(Arc::new(providers::OpenAiTts::new(
             name.to_string(),
             api_key_env.as_deref(),
             base_url.as_deref(),
             model.as_deref(),
             voice.as_deref(),
+            irodori.clone(),
         )?)),
         TtsProviderConfig::SherpaOnnx(cfg) => {
             #[cfg(feature = "voice-sherpa")]
