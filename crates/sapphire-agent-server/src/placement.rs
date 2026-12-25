@@ -1176,6 +1176,19 @@ mod tests {
         _tmp: tempfile::TempDir,
         root: PathBuf,
         runtime: Arc<SyncRuntime>,
+        /// The fixture's own context. The ledger lives under its app name, so
+        /// a test that spells the directory out by hand stops finding it the
+        /// moment that name changes.
+        ctx: &'static sapphire_framework::workspace::AppContext,
+    }
+
+    impl SyncWorld {
+        /// The workspace's device ledger, `{root}/.{app}/devices/` — the path
+        /// `Node::peers` opens, derived from the fixture's context rather than
+        /// from a literal app name.
+        fn devices_dir(&self) -> PathBuf {
+            sapphire_framework::server::sync::node::devices_dir(self.ctx, &self.root)
+        }
     }
 
     fn sync_world() -> SyncWorld {
@@ -1210,6 +1223,7 @@ mod tests {
             _tmp: tmp,
             root,
             runtime,
+            ctx,
         }
     }
 
@@ -1291,10 +1305,7 @@ mod tests {
     async fn a_ledger_read_failure_is_warned_about_once() {
         let w = sync_world();
         w.runtime.enable(&w.root).await.unwrap();
-        let devices = w
-            .root
-            .join(".sapphire-agent-placement-test")
-            .join("devices");
+        let devices = w.devices_dir();
         std::fs::remove_dir_all(&devices).unwrap();
         std::fs::write(&devices, "not a directory\n").unwrap();
         let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
@@ -1323,10 +1334,7 @@ mod tests {
     async fn a_changed_ledger_failure_is_warned_about_again() {
         let w = sync_world();
         w.runtime.enable(&w.root).await.unwrap();
-        let devices = w
-            .root
-            .join(".sapphire-agent-placement-test")
-            .join("devices");
+        let devices = w.devices_dir();
         std::fs::remove_dir_all(&devices).unwrap();
         std::fs::write(&devices, "not a directory\n").unwrap();
         let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
