@@ -1299,15 +1299,13 @@ mod tests {
     /// and then `peers()`, so every autonomous tick, heartbeat check and
     /// claim-keeper pass paid for the same directory twice.
     ///
-    /// The instrument is this host's own ledger record. `role()` builds `me`
-    /// and `peers` from the directory it reads, so removing the record before a
-    /// call and watching the answer change is watching that read happen: with
-    /// the record gone the host is still a member — membership comes from the
-    /// runtime's table, not the ledger — but `me` is `None` and `peers` is
-    /// empty, which no cached answer from the warm-up call can produce. The
-    /// record is put back after each call, so three calls each read a ledger
-    /// that was missing it, and a call that read twice would have seen the
-    /// restored record on its second read.
+    /// The instrument is this host's own ledger record, and every call reads
+    /// the ledger twice — once with the record gone, once with it put back.
+    /// `role()` builds `me` from the directory it reads, so the first read
+    /// answers `None` and the second answers `Some`: a cached answer would give
+    /// the same one twice, and a single read would give `None` twice, since the
+    /// record is only restored between the two. The host stays a `Member`
+    /// either way — membership comes from the runtime's table, not the ledger.
     ///
     /// The path comes from the fixture's own context, which is the one whose
     /// ledger `role()` opens through `SyncRuntime`.
@@ -1335,18 +1333,30 @@ mod tests {
             .expect("and holds this host's record");
         let written = std::fs::read(&record).unwrap();
 
-        for _ in 0..3 {
-            std::fs::remove_file(&record).unwrap();
-            // The read ran: the answer came from a ledger without this host's
-            // record, so neither `me` nor `peers` can be the warm-up's.
+        /// This host's own record out of the ledger, and `role`'s answer for it.
+        async fn role_me(placement: &Placement) -> Option<GrainId> {
             match placement.role().await {
-                Role::Member { me, peers, .. } => {
-                    assert!(me.is_none(), "a cached answer, not a fresh read");
-                    assert!(peers.is_empty(), "a cached answer, not a fresh read");
-                }
+                Role::Member { me, .. } => me.map(|d| d.id),
                 other => panic!("expected Member, got {other:?}"),
             }
+        }
+
+        for _ in 0..3 {
+            std::fs::remove_file(&record).unwrap();
+            // First read: the ledger without this host's record, so `me` is
+            // gone — the warm-up's answer, which came from a full ledger, is
+            // not what this is.
+            assert!(
+                role_me(&placement).await.is_none(),
+                "a cached answer, not a fresh read"
+            );
+            // Second read, against the restored ledger: a fresh read finds this
+            // host again, a stale one would still answer `None`.
             std::fs::write(&record, &written).unwrap();
+            assert!(
+                role_me(&placement).await.is_some(),
+                "the ledger is back, so a fresh read must find this host"
+            );
         }
     }
 
