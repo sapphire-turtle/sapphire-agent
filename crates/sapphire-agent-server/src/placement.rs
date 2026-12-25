@@ -96,6 +96,10 @@ struct Synced {
     /// The workspace sync id failure [`Placement::role`] last logged, so an
     /// unresolvable id is reported once per distinct cause, not on every tick.
     warned_sync_id: std::sync::Mutex<Option<String>>,
+    /// The device-ledger read failure [`Placement::role`] last logged, for the
+    /// same reason: a corrupt or unreadable ledger must not repeat a line on
+    /// every tick.
+    warned_ledger: std::sync::Mutex<Option<String>>,
 }
 
 impl Placement {
@@ -116,6 +120,7 @@ impl Placement {
                 runtime,
                 root,
                 warned_sync_id: Default::default(),
+                warned_ledger: Default::default(),
             }),
             fixed: None,
             fixed_device: None,
@@ -227,7 +232,7 @@ impl Placement {
                 p.roles_for(workspace_id).and_then(|r| r.primary),
             ),
             Err(e) => {
-                warn!("placement: cannot read the device ledger: {e:#}");
+                Self::warn_ledger_failure(s, &format!("{e:#}"));
                 // No retry: an empty peer list cannot name a primary
                 // anyway, and the in-memory fallback below is the
                 // recovery the comment promises.
@@ -275,6 +280,24 @@ impl Placement {
         };
         if warned.as_deref() != Some(cause) {
             warn!("placement: cannot resolve the workspace sync id: {cause}");
+            *warned = Some(cause.to_owned());
+        }
+    }
+
+    /// Log a device-ledger read failure once per distinct cause.
+    ///
+    /// The same reasoning as [`Placement::warn_sync_id_failure`]: `role` runs on
+    /// every autonomous tick, every heartbeat check and every claim-keeper pass,
+    /// so a corrupt or unreadable ledger would otherwise repeat this line
+    /// forever. The fallback below it — an empty peer list, then the runtime's
+    /// in-memory election — is the recovery, so nothing is lost by staying
+    /// quiet between distinct causes.
+    fn warn_ledger_failure(s: &Synced, cause: &str) {
+        let Ok(mut warned) = s.warned_ledger.lock() else {
+            return;
+        };
+        if warned.as_deref() != Some(cause) {
+            warn!("placement: cannot read the device ledger: {cause}");
             *warned = Some(cause.to_owned());
         }
     }
@@ -1254,6 +1277,75 @@ mod tests {
         w.runtime.disable(&w.root).await.unwrap();
         let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
         assert_eq!(placement.role().await, Role::Alone);
+    }
+
+    /// A device-ledger read failure is warned about once, not on every tick.
+    ///
+    /// `role` runs on every autonomous tick, so an unguarded `warn!` here would
+    /// repeat the same line forever on a host with a corrupt ledger — the same
+    /// shape the sync-id dedup removed. The ledger is made unreadable by putting
+    /// a *file* where `Node::peers` expects its directory: `read_dir` on a
+    /// missing directory yields no entries and so no error, while a file there
+    /// makes it fail.
+    #[tokio::test]
+    async fn a_ledger_read_failure_is_warned_about_once() {
+        let w = sync_world();
+        w.runtime.enable(&w.root).await.unwrap();
+        let devices = w
+            .root
+            .join(".sapphire-agent-placement-test")
+            .join("devices");
+        std::fs::remove_dir_all(&devices).unwrap();
+        std::fs::write(&devices, "not a directory\n").unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+
+        let logs = collect_warns(async {
+            for _ in 0..3 {
+                // The fallback keeps the host a member: an empty peer list and
+                // the runtime's in-memory election, not a silent demotion.
+                assert!(matches!(placement.role().await, Role::Member { .. }));
+            }
+        })
+        .await;
+        assert_eq!(
+            warn_count(&logs, "cannot read the device ledger"),
+            1,
+            "expected one warning, got {logs:?}"
+        );
+    }
+
+    /// A distinct cause after the first is logged again: the dedup is per cause,
+    /// so a ledger that changes its mind is not silent.
+    #[tokio::test]
+    async fn a_changed_ledger_failure_is_warned_about_again() {
+        let w = sync_world();
+        w.runtime.enable(&w.root).await.unwrap();
+        let devices = w
+            .root
+            .join(".sapphire-agent-placement-test")
+            .join("devices");
+        std::fs::remove_dir_all(&devices).unwrap();
+        std::fs::write(&devices, "not a directory\n").unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+
+        let logs = collect_warns(async {
+            placement.role().await;
+            // Restore the ledger, then break it a different way: a bad record
+            // inside it, which fails on parsing rather than on the open. The
+            // second cause is a new failure and must not be swallowed by the
+            // first.
+            std::fs::remove_file(&devices).unwrap();
+            std::fs::create_dir_all(&devices).unwrap();
+            std::fs::write(devices.join("not-a-grain-id.toml"), "name = \"x\"\n").unwrap();
+            placement.role().await;
+            placement.role().await;
+        })
+        .await;
+        assert_eq!(
+            warn_count(&logs, "cannot read the device ledger"),
+            2,
+            "expected two warnings for two distinct causes, got {logs:?}"
+        );
     }
 
     #[tokio::test]
