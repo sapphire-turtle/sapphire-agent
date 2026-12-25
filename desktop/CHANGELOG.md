@@ -14,6 +14,10 @@ and predate any user-facing release of this binary.
 
 ## [Unreleased]
 
+## [0.16.2](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.16.1...v0.16.2) - 2026-12-25
+
+
+
 ## [0.16.1](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.16.0...v0.16.1) - 2026-12-25
 
 ### Other
