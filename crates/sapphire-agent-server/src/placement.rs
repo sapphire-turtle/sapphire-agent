@@ -93,6 +93,9 @@ pub struct Placement {
 struct Synced {
     runtime: Arc<SyncRuntime>,
     root: PathBuf,
+    /// The workspace sync id failure [`Placement::role`] last logged, so an
+    /// unresolvable id is reported once per distinct cause, not on every tick.
+    warned_sync_id: std::sync::Mutex<Option<String>>,
 }
 
 impl Placement {
@@ -109,7 +112,11 @@ impl Placement {
     /// A host whose workspace `root` may be synced through `runtime`.
     pub fn synced(runtime: Arc<SyncRuntime>, root: PathBuf) -> Arc<Placement> {
         Arc::new(Placement {
-            synced: Some(Synced { runtime, root }),
+            synced: Some(Synced {
+                runtime,
+                root,
+                warned_sync_id: Default::default(),
+            }),
             fixed: None,
             fixed_device: None,
             warned_device: Default::default(),
@@ -178,16 +185,20 @@ impl Placement {
         // marker dir but no id file this writes that file once and then reads
         // it; the minted id is not in the membership table, so the host is
         // still alone. A missing or unreadable id means this workspace is not
-        // synced here — the same answer `status` gave, without its cost.
+        // synced here, which is the answer `status` gave for a workspace that
+        // was never enabled — the one case where the two differ is an id file
+        // deleted or corrupted while sync is still enabled, where this host
+        // now runs its background work alone until sync is enabled again.
         let workspace_id =
             match sapphire_framework::server::sync::sync_id(crate::APP_CTX.app_name, &s.root) {
                 Ok(id) => id,
                 // Not synced here, or the id file is unreadable. Either way this
-                // host is alone, which is what it acts on. Logged, because a
-                // corrupt id file would otherwise demote this host to Alone
-                // forever with no trace.
+                // host is alone, which is what it acts on. Logged once per
+                // distinct cause: `role` runs on every tick, and a corrupt id
+                // file would otherwise demote this host to Alone forever with
+                // either no trace or the same line every 30 seconds.
                 Err(e) => {
-                    warn!("placement: cannot resolve the workspace sync id: {e:#}");
+                    Self::warn_sync_id_failure(s, &format!("{e:#}"));
                     return Role::Alone;
                 }
             };
@@ -249,6 +260,21 @@ impl Placement {
         let device = self.background_device();
         self.warn_unplaced(device.as_deref(), &role);
         runs_background_task(device.as_deref(), &role)
+    }
+
+    /// Log an unresolvable workspace sync id once per distinct cause.
+    ///
+    /// [`Placement::role`] runs on every autonomous tick, every heartbeat check
+    /// and every claim-keeper pass, so an unlogged failure would be silent and
+    /// an unguarded one would repeat the same line forever.
+    fn warn_sync_id_failure(s: &Synced, cause: &str) {
+        let Ok(mut warned) = s.warned_sync_id.lock() else {
+            return;
+        };
+        if warned.as_deref() != Some(cause) {
+            warn!("placement: cannot resolve the workspace sync id: {cause}");
+            *warned = Some(cause.to_owned());
+        }
     }
 
     /// On the primary, warn once per value when `placement.background_device` names
@@ -1061,6 +1087,66 @@ mod tests {
     /// would hand every test after the first a directory it never chose, and
     /// the tests run in parallel. Leaking is the framework's own test idiom
     /// and costs one context per test.
+    /// A [`std::io::Write`] that records what was written into `sink`.
+    struct LogSink(
+        std::io::Cursor<Vec<u8>>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    );
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    impl Drop for LogSink {
+        fn drop(&mut self) {
+            self.1
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(self.0.get_ref()).into_owned());
+        }
+    }
+
+    /// Run `f` with a subscriber that records every event's message, and hand
+    /// back the messages it saw. The dedup tests below are about *how often*
+    /// a line is logged, which only a subscriber can say.
+    async fn collect_warns<F>(f: F) -> Vec<String>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let make_writer = {
+            let sink = std::sync::Arc::clone(&sink);
+            move || {
+                LogSink(
+                    std::io::Cursor::new(Vec::new()),
+                    std::sync::Arc::clone(&sink),
+                )
+            }
+        };
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(make_writer)
+            .finish();
+        // The guard has to outlive `f`: a writer is dropped when the event
+        // ends, and that drop is what moves the line into `sink`.
+        let _guard = tracing::subscriber::set_default(subscriber);
+        f.await;
+        let logs = std::mem::take(&mut *sink.lock().unwrap());
+        std::mem::drop(_guard);
+        logs
+    }
+
+    /// How many captured warnings contain `needle`.
+    fn warn_count(warnings: &[String], needle: &str) -> usize {
+        warnings.iter().filter(|l| l.contains(needle)).count()
+    }
+
     struct SyncWorld {
         _tmp: tempfile::TempDir,
         root: PathBuf,
@@ -1166,5 +1252,44 @@ mod tests {
         w.runtime.disable(&w.root).await.unwrap();
         let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
         assert_eq!(placement.role().await, Role::Alone);
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_sync_id_is_warned_about_once() {
+        let w = sync_world();
+        let path = w
+            .root
+            .join(format!(".{}", crate::APP_CTX.app_name))
+            .join("sync-id");
+        std::fs::write(&path, "not-a-grain-id\n").unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+
+        let logs = collect_warns(async {
+            for _ in 0..3 {
+                assert_eq!(placement.role().await, Role::Alone);
+            }
+        })
+        .await;
+        // `role` runs on every tick, so the same corrupt file must not repeat
+        // the line; the count is what the dedup buys.
+        assert_eq!(
+            warn_count(&logs, "cannot resolve the workspace sync id"),
+            1,
+            "expected one warning, got {logs:?}"
+        );
+
+        // A different cause is a different problem and gets its own line: the
+        // marker dir going away is what `sync_id` reports as missing, not the
+        // unreadable file above.
+        std::fs::remove_dir_all(w.root.join(format!(".{}", crate::APP_CTX.app_name))).unwrap();
+        let logs = collect_warns(async {
+            assert_eq!(placement.role().await, Role::Alone);
+        })
+        .await;
+        assert_eq!(
+            warn_count(&logs, "cannot resolve the workspace sync id"),
+            1,
+            "a new cause must be logged: {logs:?}"
+        );
     }
 }
