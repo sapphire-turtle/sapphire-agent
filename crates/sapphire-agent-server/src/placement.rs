@@ -1176,9 +1176,8 @@ mod tests {
         _tmp: tempfile::TempDir,
         root: PathBuf,
         runtime: Arc<SyncRuntime>,
-        /// The fixture's own context. The ledger lives under its app name, so
-        /// a test that spells the directory out by hand stops finding it the
-        /// moment that name changes.
+        /// The fixture's own context: the app name the ledger's directory is
+        /// derived from, so a test never spells that directory out by hand.
         ctx: &'static sapphire_framework::workspace::AppContext,
     }
 
