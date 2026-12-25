@@ -168,10 +168,27 @@ impl Placement {
         let Some(s) = &self.synced else {
             return Role::Alone;
         };
-        let status = s.runtime.status(&s.root).await;
-        let (true, Some(workspace_id)) = (status.enabled, status.workspace_id) else {
+        // A lookup, not `status`: that one also reads the device ledger,
+        // locks the replica and asks the live-peer table, and this runs
+        // on every tick. The ledger is read once, below.
+        //
+        // The identity is the file the runtime writes when sync is enabled, so
+        // this takes no lock and reads no ledger. A missing or unreadable id
+        // means this workspace is not synced here — the same answer `status`
+        // gave, without its cost.
+        let workspace_id =
+            match sapphire_framework::server::sync::sync_id(crate::APP_CTX.app_name, &s.root) {
+                Ok(id) => id,
+                // Not synced here, or the id file is unreadable. Either way this
+                // host is alone, which is what it acts on.
+                Err(_) => return Role::Alone,
+            };
+        // The runtime's membership table knows whether this host was admitted
+        // at all; a workspace enabled and then disabled keeps its id file, so
+        // that table is what says "alone" here.
+        if s.runtime.node().me(workspace_id).is_none() {
             return Role::Alone;
-        };
+        }
         // The workspace's ledger, as this server's node knows it. One
         // call answers both who this host is and who the primary is; a
         // failed read falls back to the runtime's in-memory elected
@@ -1052,7 +1069,21 @@ mod tests {
         ctx.set_config_dir(tmp.path().join("config"));
         ctx.init(sapphire_framework::workspace::AppKind::Server);
         let root = tmp.path().join("ws");
+        // The runtime mints the sync id under its own context's app name, and
+        // `Placement::role` looks it up under the agent's, so the fixture makes
+        // both marker dirs and gives the agent's the same identity.
         std::fs::create_dir_all(root.join(format!(".{}", ctx.app_name))).unwrap();
+        let agent_marker = root.join(format!(".{}", crate::APP_CTX.app_name));
+        std::fs::create_dir_all(&agent_marker).unwrap();
+        let id = sapphire_framework::server::sync::sync_id(ctx.app_name, &root).unwrap();
+        std::fs::write(
+            agent_marker.join("sync-id"),
+            format!(
+                "{id}
+"
+            ),
+        )
+        .unwrap();
         let root = root.canonicalize().unwrap();
         let net = sapphire_framework_net::peer::LoopbackNetwork::new();
         // The node gets a data dir of its own, outside the context's: it
