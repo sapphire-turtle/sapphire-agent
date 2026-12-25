@@ -16,7 +16,7 @@
 //!   monthly logs, memory compaction, autonomous sessions — runs on the
 //!   workspace's primary device, which the framework elects for exactly this
 //!   (#182): [`Placement::runs_background`]. The workspace config's
-//!   `[background] device` moves it to that device, primary or not, and an
+//!   `[placement] background_device` moves it to that device, primary or not, and an
 //!   autonomous task that names a `device:` runs there instead:
 //!   [`runs_background_task`], [`background_device`].
 //!
