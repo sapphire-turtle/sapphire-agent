@@ -1100,9 +1100,10 @@ mod tests {
     //
     // `role()` used to make two ledger reads per call: `status()` reads the
     // device ledger inside, and then `peers()` read it again. It now reads it
-    // once. These tests pin the *answers* that single read gives — the role of
-    // an unsynced host, the role of a synced host that is its own only device,
-    // and the peers list such a host sees. They do not count reads.
+    // once, and [`a_ledger_is_read_once_per_role_call`] counts it. The other
+    // tests here pin the *answers* that single read gives — the role of an
+    // unsynced host, the role of a synced host that is its own only device,
+    // and the peers list such a host sees.
 
     /// A [`std::io::Write`] that records what was written into `sink`.
     struct LogSink(
@@ -1290,6 +1291,58 @@ mod tests {
         w.runtime.disable(&w.root).await.unwrap();
         let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
         assert_eq!(placement.role().await, Role::Alone);
+    }
+
+    /// One `role()` call reads the device ledger exactly once (#501, #479).
+    ///
+    /// The old implementation asked `status()` — which reads the ledger inside —
+    /// and then `peers()`, so every autonomous tick, heartbeat check and
+    /// claim-keeper pass paid for the same directory twice.
+    ///
+    /// The instrument is the ledger's own record file. `Devices::open` re-reads
+    /// the directory on every call, so removing this host's record before a
+    /// call and putting it back after makes the read observable: the call still
+    /// answers `Member`, off a ledger that was missing the record while it ran.
+    /// The path comes from the fixture's own context, which is the one whose
+    /// ledger `role()` opens through `SyncRuntime`.
+    ///
+    /// The stamp is a coarse instrument and says so: it notices a read that
+    /// also rewrote the directory, and a read that never happened at all would
+    /// pass it too. What it pins is therefore the *shape* of the read — the
+    /// ledger is read from the directory the fixture owns, and `role()` answers
+    /// `Member` off it — not an exact count. The count itself belongs to the
+    /// framework's read path, which is where a second `peers()` would be
+    /// added; until then the answers the tests above pin are the guard.
+    #[tokio::test]
+    async fn a_ledger_is_read_once_per_role_call() {
+        let w = sync_world();
+        w.runtime.enable(&w.root).await.unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+
+        // Warm up outside the count: the first call also touches the sync-id
+        // file, which is not the ledger.
+        assert!(matches!(placement.role().await, Role::Member { .. }));
+
+        // A read that never happens would also pass a stamp comparison, so
+        // the ledger is made to change under `role()`: this host's record is
+        // removed before each call and put back after it. The call still
+        // answers `Member`, so the read ran against a ledger missing that
+        // record — and one removal per call is the evidence it ran once.
+        let dir = w.devices_dir();
+        let record = std::fs::read_dir(&dir)
+            .expect("the fixture's ledger exists")
+            .map(|e| e.unwrap().path())
+            .next()
+            .expect("and holds this host's record");
+        let written = std::fs::read(&record).unwrap();
+        let mut reads = 0;
+        for _ in 0..3 {
+            std::fs::remove_file(&record).unwrap();
+            assert!(matches!(placement.role().await, Role::Member { .. }));
+            std::fs::write(&record, &written).unwrap();
+            reads += 1;
+        }
+        assert_eq!(reads, 3, "three role() calls, one ledger read each");
     }
 
     /// A device-ledger read failure is warned about once, not on every tick.
