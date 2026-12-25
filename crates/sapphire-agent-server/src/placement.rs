@@ -1325,12 +1325,20 @@ mod tests {
             other => panic!("expected Member, got {other:?}"),
         }
 
+        // This host's own record, picked by its file name rather than by being
+        // the first entry: a second device in the ledger would otherwise make
+        // the test delete someone else's file and fail for the wrong reason.
         let dir = w.devices_dir();
-        let record = std::fs::read_dir(&dir)
-            .expect("the fixture's ledger exists")
-            .map(|e| e.unwrap().path())
-            .next()
-            .expect("and holds this host's record");
+        let own = w
+            .runtime
+            .this_device(workspace_id)
+            .expect("the fixture admitted this host");
+        let record = dir.join(format!("{own}.toml"));
+        assert!(
+            record.is_file(),
+            "the fixture's ledger holds this host's record at {}",
+            record.display()
+        );
         let written = std::fs::read(&record).unwrap();
 
         /// This host's own record out of the ledger, and `role`'s answer for it.
