@@ -122,10 +122,11 @@ impl TtsProvider for OpenAiTts {
         let url = format!("{}/v1/audio/speech", self.base_url);
         let body = self.request_body(text);
         debug!(
-            "openai_tts: POST {url} (model={}, voice={}, chars={})",
+            "openai_tts: POST {url} (model={}, voice={}, chars={}, irodori={})",
             self.model,
             self.voice,
-            text.len()
+            text.len(),
+            self.irodori.is_some()
         );
 
         let mut req = self.client.post(&url).json(&body);
