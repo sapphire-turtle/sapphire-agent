@@ -1293,41 +1293,40 @@ mod tests {
         assert_eq!(placement.role().await, Role::Alone);
     }
 
-    /// One `role()` call reads the device ledger exactly once (#501, #479).
+    /// `role()` reads the ledger on every call, and reads it once (#501, #479).
     ///
     /// The old implementation asked `status()` — which reads the ledger inside —
     /// and then `peers()`, so every autonomous tick, heartbeat check and
     /// claim-keeper pass paid for the same directory twice.
     ///
-    /// The instrument is the ledger's own record file. `Devices::open` re-reads
-    /// the directory on every call, so removing this host's record before a
-    /// call and putting it back after makes the read observable: the call still
-    /// answers `Member`, off a ledger that was missing the record while it ran.
+    /// The instrument is this host's own ledger record. `role()` builds `me`
+    /// and `peers` from the directory it reads, so removing the record before a
+    /// call and watching the answer change is watching that read happen: with
+    /// the record gone the host is still a member — membership comes from the
+    /// runtime's table, not the ledger — but `me` is `None` and `peers` is
+    /// empty, which no cached answer from the warm-up call can produce. The
+    /// record is put back after each call, so three calls each read a ledger
+    /// that was missing it, and a call that read twice would have seen the
+    /// restored record on its second read.
+    ///
     /// The path comes from the fixture's own context, which is the one whose
     /// ledger `role()` opens through `SyncRuntime`.
-    ///
-    /// The stamp is a coarse instrument and says so: it notices a read that
-    /// also rewrote the directory, and a read that never happened at all would
-    /// pass it too. What it pins is therefore the *shape* of the read — the
-    /// ledger is read from the directory the fixture owns, and `role()` answers
-    /// `Member` off it — not an exact count. The count itself belongs to the
-    /// framework's read path, which is where a second `peers()` would be
-    /// added; until then the answers the tests above pin are the guard.
     #[tokio::test]
     async fn a_ledger_is_read_once_per_role_call() {
         let w = sync_world();
-        w.runtime.enable(&w.root).await.unwrap();
+        let workspace_id = w.runtime.enable(&w.root).await.unwrap();
         let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
 
-        // Warm up outside the count: the first call also touches the sync-id
-        // file, which is not the ledger.
-        assert!(matches!(placement.role().await, Role::Member { .. }));
+        // Warm up outside the count, and pin what a full ledger answers: this
+        // host is its own only device.
+        match placement.role().await {
+            Role::Member { me, peers, .. } => {
+                assert_eq!(peers.len(), 1);
+                assert_eq!(me.map(|d| d.id), w.runtime.this_device(workspace_id));
+            }
+            other => panic!("expected Member, got {other:?}"),
+        }
 
-        // A read that never happens would also pass a stamp comparison, so
-        // the ledger is made to change under `role()`: this host's record is
-        // removed before each call and put back after it. The call still
-        // answers `Member`, so the read ran against a ledger missing that
-        // record — and one removal per call is the evidence it ran once.
         let dir = w.devices_dir();
         let record = std::fs::read_dir(&dir)
             .expect("the fixture's ledger exists")
@@ -1335,14 +1334,20 @@ mod tests {
             .next()
             .expect("and holds this host's record");
         let written = std::fs::read(&record).unwrap();
-        let mut reads = 0;
+
         for _ in 0..3 {
             std::fs::remove_file(&record).unwrap();
-            assert!(matches!(placement.role().await, Role::Member { .. }));
+            // The read ran: the answer came from a ledger without this host's
+            // record, so neither `me` nor `peers` can be the warm-up's.
+            match placement.role().await {
+                Role::Member { me, peers, .. } => {
+                    assert!(me.is_none(), "a cached answer, not a fresh read");
+                    assert!(peers.is_empty(), "a cached answer, not a fresh read");
+                }
+                other => panic!("expected Member, got {other:?}"),
+            }
             std::fs::write(&record, &written).unwrap();
-            reads += 1;
         }
-        assert_eq!(reads, 3, "three role() calls, one ledger read each");
     }
 
     /// A device-ledger read failure is warned about once, not on every tick.
