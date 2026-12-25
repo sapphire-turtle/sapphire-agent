@@ -173,15 +173,23 @@ impl Placement {
         // on every tick. The ledger is read once, below.
         //
         // The identity is the file the runtime writes when sync is enabled, so
-        // this takes no lock and reads no ledger. A missing or unreadable id
-        // means this workspace is not synced here — the same answer `status`
-        // gave, without its cost.
+        // this takes no lock and reads no ledger. A missing id file is not an
+        // error — `sync_id` mints and writes one — so on a host with the
+        // marker dir but no id file this writes that file once and then reads
+        // it; the minted id is not in the membership table, so the host is
+        // still alone. A missing or unreadable id means this workspace is not
+        // synced here — the same answer `status` gave, without its cost.
         let workspace_id =
             match sapphire_framework::server::sync::sync_id(crate::APP_CTX.app_name, &s.root) {
                 Ok(id) => id,
                 // Not synced here, or the id file is unreadable. Either way this
-                // host is alone, which is what it acts on.
-                Err(_) => return Role::Alone,
+                // host is alone, which is what it acts on. Logged, because a
+                // corrupt id file would otherwise demote this host to Alone
+                // forever with no trace.
+                Err(e) => {
+                    warn!("placement: cannot resolve the workspace sync id: {e:#}");
+                    return Role::Alone;
+                }
             };
         // The runtime's membership table knows whether this host was admitted
         // at all; a workspace enabled and then disabled keeps its id file, so
@@ -1076,14 +1084,7 @@ mod tests {
         let agent_marker = root.join(format!(".{}", crate::APP_CTX.app_name));
         std::fs::create_dir_all(&agent_marker).unwrap();
         let id = sapphire_framework::server::sync::sync_id(ctx.app_name, &root).unwrap();
-        std::fs::write(
-            agent_marker.join("sync-id"),
-            format!(
-                "{id}
-"
-            ),
-        )
-        .unwrap();
+        std::fs::write(agent_marker.join("sync-id"), format!("{id}\n")).unwrap();
         let root = root.canonicalize().unwrap();
         let net = sapphire_framework_net::peer::LoopbackNetwork::new();
         // The node gets a data dir of its own, outside the context's: it
@@ -1129,6 +1130,33 @@ mod tests {
             }
             other => panic!("expected Member, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_sync_id_file_makes_the_host_alone() {
+        let w = sync_world();
+        let path = w
+            .root
+            .join(format!(".{}", crate::APP_CTX.app_name))
+            .join("sync-id");
+        std::fs::write(&path, "not-a-grain-id\n").unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+        assert_eq!(placement.role().await, Role::Alone);
+    }
+
+    #[tokio::test]
+    async fn a_missing_sync_id_file_mints_one_and_stays_alone() {
+        let w = sync_world();
+        let path = w
+            .root
+            .join(format!(".{}", crate::APP_CTX.app_name))
+            .join("sync-id");
+        std::fs::remove_file(&path).unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+        // The minted id is not in the membership table, so the host is alone —
+        // and the file now exists for the next tick to read.
+        assert_eq!(placement.role().await, Role::Alone);
+        assert!(path.exists());
     }
 
     #[tokio::test]
