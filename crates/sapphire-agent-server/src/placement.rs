@@ -1301,9 +1301,12 @@ mod tests {
 
         let logs = collect_warns(async {
             for _ in 0..3 {
-                // The fallback keeps the host a member: an empty peer list and
-                // the runtime's in-memory election, not a silent demotion.
-                assert!(matches!(placement.role().await, Role::Member { .. }));
+                // The fallback keeps the host a member with an empty peer list,
+                // not a silent demotion — so the dedup cannot hide a lost role.
+                match placement.role().await {
+                    Role::Member { peers, .. } => assert!(peers.is_empty()),
+                    other => panic!("expected Member, got {other:?}"),
+                }
             }
         })
         .await;
@@ -1329,7 +1332,7 @@ mod tests {
         let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
 
         let logs = collect_warns(async {
-            placement.role().await;
+            assert!(matches!(placement.role().await, Role::Member { .. }));
             // Restore the ledger, then break it a different way: a bad record
             // inside it, which fails on parsing rather than on the open. The
             // second cause is a new failure and must not be swallowed by the
@@ -1337,8 +1340,8 @@ mod tests {
             std::fs::remove_file(&devices).unwrap();
             std::fs::create_dir_all(&devices).unwrap();
             std::fs::write(devices.join("not-a-grain-id.toml"), "name = \"x\"\n").unwrap();
-            placement.role().await;
-            placement.role().await;
+            assert!(matches!(placement.role().await, Role::Member { .. }));
+            assert!(matches!(placement.role().await, Role::Member { .. }));
         })
         .await;
         assert_eq!(
