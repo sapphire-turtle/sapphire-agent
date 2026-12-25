@@ -105,7 +105,6 @@ pub fn marker(task: &str) -> String {
 /// a stopped one. Nothing machine-reads this file. A host other than the
 /// background one never writes it — its skips go to its own log
 /// (#437, #458; see "Why only one host writes the status file").
-/// file").
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutonomousState {
     pub status: String,
