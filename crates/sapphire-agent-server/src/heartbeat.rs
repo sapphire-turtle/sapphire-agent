@@ -8,8 +8,9 @@
 //!    triggers on the agent according to each task's cron schedule.
 //!
 //! When the workspace is synced with other hosts, each runs on one host
-//! only (`placement`): the logs and the compaction on the primary device,
-//! each cron task on the host that can deliver it.
+//! only (`placement`): the logs and the compaction on the workspace's
+//! `placement.background_device`, else the primary device, and each cron
+//! task on the host that can deliver it.
 
 use crate::agent::Agent;
 use crate::config::{Config, DigestConfig};
@@ -414,6 +415,7 @@ impl Heartbeat {
             HeartbeatTarget, HostView, Role, Runner, heartbeat_runner, read_claims,
         };
         let role = self.placement.role().await;
+        let background_device = self.placement.background_device();
         let voice_here = match (&task.voice, &self.serve_state) {
             (Some(v), Some(state)) => state
                 .voice_subscribers
@@ -438,6 +440,7 @@ impl Heartbeat {
             default_room: self.default_room_id.as_deref(),
             claims: &claims,
             voice_here,
+            background_device: background_device.as_deref(),
         };
         match heartbeat_runner(&target, &view) {
             Runner::Here => true,

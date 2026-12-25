@@ -69,6 +69,36 @@ pub const HOST_ONLY_PATHS: &[&[&str]] = &[
     &["remote_agent"],
 ];
 
+/// Paths only the workspace layer may set: settings every host has to
+/// agree on, so one host's own config must not override them.
+///
+/// - `placement.background_device` places the background work on one device. A host
+///   naming another would have two hosts run it, or none.
+pub const WORKSPACE_ONLY_PATHS: &[&[&str]] = &[&["placement", "background_device"]];
+
+/// Drop the [`WORKSPACE_ONLY_PATHS`] from the host layer.
+///
+/// Returns the host document without them and the dot-joined paths that
+/// were dropped, so the caller can warn about them.
+pub fn strip_workspace_only(mut host: toml::Value) -> (toml::Value, Vec<String>) {
+    let mut dropped = Vec::new();
+    for path in WORKSPACE_ONLY_PATHS {
+        let Some((leaf, parents)) = path.split_last() else {
+            continue;
+        };
+        let mut table = host.as_table_mut();
+        for seg in parents {
+            table = table
+                .and_then(|t| t.get_mut(*seg))
+                .and_then(toml::Value::as_table_mut);
+        }
+        if table.and_then(|t| t.remove(*leaf)).is_some() {
+            dropped.push(path.join("."));
+        }
+    }
+    (host, dropped)
+}
+
 /// True when `key` names a credential. See [`CREDENTIAL_KEYS`].
 pub fn is_credential_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
@@ -318,6 +348,29 @@ fn leaf_paths(value: &toml::Value, trail: &mut Vec<String>, out: &mut Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host config cannot set a workspace-only path; the rest of the
+    /// table it sits in, and the rest of the host config, stay.
+    #[test]
+    fn the_host_layer_cannot_set_a_workspace_only_path() {
+        let host: toml::Value = toml::from_str(
+            "day_boundary_hour = 5\n[placement]\nbackground_device = \"desk\"\nother = 1\n",
+        )
+        .unwrap();
+        let (host, dropped) = strip_workspace_only(host);
+        assert_eq!(dropped, vec!["placement.background_device".to_string()]);
+        assert!(
+            host.get("placement")
+                .unwrap()
+                .get("background_device")
+                .is_none()
+        );
+        assert!(host.get("placement").unwrap().get("other").is_some());
+        assert!(host.get("day_boundary_hour").is_some());
+
+        let (_, dropped) = strip_workspace_only(toml::from_str("x = 1").unwrap());
+        assert!(dropped.is_empty());
+    }
 
     fn provenance(entries: &[(&str, Layer)]) -> BTreeMap<String, Layer> {
         entries

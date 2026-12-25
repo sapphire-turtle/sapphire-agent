@@ -86,6 +86,17 @@
 # a value outside that range is clamped, with a warning.
 # consult_timeout_hours = 24
 
+# Which device of a synced workspace runs its background work: the daily,
+# weekly, monthly and yearly logs, the MEMORY.md compaction, the autonomous
+# tasks that name no `device:`, and the heartbeat tasks that name no target.
+# Unset, the primary device does. Set, the named device (by name or id) does,
+# primary or not; while it is down nobody does, and the logs catch up once it
+# is back. Workspace config only (`<workspace>/.sapphire-agent/config.toml`):
+# every host has to agree, so a host config's value is ignored with a warning.
+#
+# [placement]
+# background_device = "my-desktop"
+
 # Day-boundary session policy. One of:
 #   "reset"   — close the session; next message starts a new one (legacy default)
 #   "compact" — keep the session; force-summarize prior-day history into a stub

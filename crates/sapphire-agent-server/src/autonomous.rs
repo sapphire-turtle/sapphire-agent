@@ -377,6 +377,10 @@ pub struct AutonomousLoop {
     /// Tasks whose `device:` names no device of the workspace, already
     /// warned about by the primary, so a typo is reported once.
     unplaced_warned: HashSet<String>,
+    /// The workspace's `placement.background_device` for the current cycle: where a
+    /// task with no `device:` runs. `None` — the primary — outside
+    /// `run_placed_cycle`.
+    default_device: Option<String>,
     /// Called with `(task, session_id)` right after a fresh session is
     /// created, so a test can register a background task for a session
     /// whose id it cannot know in advance (the scripted provider calls no
@@ -408,6 +412,7 @@ impl AutonomousLoop {
             role: crate::placement::Role::Alone,
             writes_status: true,
             unplaced_warned: HashSet::new(),
+            default_device: None,
             #[cfg(test)]
             on_session_created: None,
         }
@@ -489,19 +494,28 @@ impl AutonomousLoop {
 
     /// Why this host skips background work right now, if it does.
     ///
-    /// `None` means the cycle runs: an unsynced workspace, or the primary
-    /// device of a synced one. Otherwise the reason names this host and,
-    /// when the primary device can be named, it too — so a host whose
-    /// loop never fires can tell *why* from its own log (#437).
+    /// `None` means the cycle runs: an unsynced workspace, the device the
+    /// workspace's `placement.background_device` (`default`) names, or — when that
+    /// is unset — the primary device of a synced one. Otherwise the reason
+    /// names this host and the device that runs background work, when it
+    /// can be named — so a host whose loop never fires can tell *why* from
+    /// its own log (#437).
     ///
     /// The log is the only sink: `state/autonomous.json` is synced
-    /// newest-wins, so a secondary writing into it can overwrite the
-    /// primary's real status and leave conflict copies behind (#458). A
-    /// non-primary device must not write that file at all.
-    fn skip_reason(role: &crate::placement::Role) -> Option<String> {
+    /// newest-wins, so a host other than the background one writing into
+    /// it can overwrite the real status and leave conflict copies behind
+    /// (#458). Such a device must not write that file at all.
+    fn skip_reason(role: &crate::placement::Role, default: Option<&str>) -> Option<String> {
+        if crate::placement::runs_background_task(default, role) {
+            return None;
+        }
         match role {
             crate::placement::Role::Alone => None,
-            crate::placement::Role::Member { primary, .. } if *primary => None,
+            crate::placement::Role::Member { me, .. } if default.is_some() => Some(format!(
+                "'{}': not the background device (placement.background_device: {})",
+                me.as_ref().map_or("unknown", |m| m.name.as_str()),
+                default.unwrap_or_default()
+            )),
             crate::placement::Role::Member {
                 me, primary_device, ..
             } => {
@@ -521,13 +535,15 @@ impl AutonomousLoop {
         }
     }
 
-    /// The placed cycle: a non-primary device with no task pinned to it
-    /// reports and returns. One that has such a task runs a cycle over
-    /// those tasks only. Either way it never touches the shared status
-    /// file, so it cannot overwrite the primary's status or leave
-    /// conflict copies behind (#458).
+    /// The placed cycle: a device that is not the background one (the
+    /// workspace's `placement.background_device`, else the primary) and has no task
+    /// pinned to it reports and returns. One that has such a task runs a
+    /// cycle over those tasks only. Either way it never touches the shared
+    /// status file, so it cannot overwrite the background device's status
+    /// or leave conflict copies behind (#458).
     async fn run_placed_cycle(&mut self, role: crate::placement::Role) -> anyhow::Result<()> {
-        let skip = Self::skip_reason(&role);
+        let default = self.placement.background_device();
+        let skip = Self::skip_reason(&role, default.as_deref());
         if let Some(reason) = skip.as_ref() {
             let pinned_here = load_autonomous_dir(&self.workspace_dir.join("autonomous"))
                 .iter()
@@ -544,8 +560,10 @@ impl AutonomousLoop {
         self.last_skip_reason = None;
         self.writes_status = skip.is_none();
         self.role = role;
+        self.default_device = default;
         let result = self.run_cycle().await;
         self.role = crate::placement::Role::Alone;
+        self.default_device = None;
         self.writes_status = true;
         result
     }
@@ -557,9 +575,10 @@ impl AutonomousLoop {
         }
     }
 
-    /// Disable the tasks this host does not run in the placed role. A
-    /// disabled task waits as one switched off would, its interrupted run
-    /// included. The primary also warns, once per task, about a `device:`
+    /// Disable the tasks this host does not run in the placed role: a task
+    /// runs on its `device:`, else on the workspace's `placement.background_device`,
+    /// else on the primary. A disabled task waits as one switched off
+    /// would, its interrupted run included. The primary also warns, once per task, about a `device:`
     /// that names no device of the workspace: no host would run it.
     fn keep_own_tasks(&mut self, tasks: &mut [AutonomousTask]) {
         use crate::placement::{Role, runs_background_task};
@@ -584,7 +603,8 @@ impl AutonomousLoop {
             }
         }
         for t in tasks.iter_mut() {
-            if !runs_background_task(t.device.as_deref(), &self.role) {
+            let device = t.device.as_deref().or(self.default_device.as_deref());
+            if !runs_background_task(device, &self.role) {
                 t.enabled = false;
             }
         }
@@ -2488,6 +2508,61 @@ mod tests {
         );
     }
 
+    /// With `placement.background_device` set, a task with no `device:`
+    /// runs on that device, not on the primary — and that device, not the
+    /// primary, keeps the status file.
+    #[tokio::test]
+    async fn an_unpinned_task_runs_on_the_background_device() {
+        let desk = crate::placement::Device {
+            id: GrainId::random(),
+            name: "desk".to_string(),
+        };
+        let laptop = crate::placement::Device {
+            id: GrainId::random(),
+            name: "laptop".to_string(),
+        };
+        let peers = vec![desk.clone(), laptop.clone()];
+        let primary = crate::placement::Role::Member {
+            me: Some(laptop.clone()),
+            primary: true,
+            primary_device: Some(laptop.clone()),
+            peers: peers.clone(),
+        };
+        let secondary = crate::placement::Role::Member {
+            me: Some(desk),
+            primary: false,
+            primary_device: Some(laptop),
+            peers,
+        };
+        assert_eq!(
+            AutonomousLoop::skip_reason(&primary, Some("desk")).as_deref(),
+            Some("'laptop': not the background device (placement.background_device: desk)")
+        );
+        assert!(AutonomousLoop::skip_reason(&secondary, Some("desk")).is_none());
+
+        let state = crate::serve::ServeState::for_test_scripted(false, vec![response("DONE")]);
+        write_task(&state, "journal", "max_turns: 1");
+        let ws = state.workspace.dir();
+
+        // The primary skips it and leaves the status file alone.
+        let mut lp = AutonomousLoop::new(Arc::clone(&state), None).with_placement(
+            crate::placement::Placement::for_test_background(primary.clone(), "desk"),
+        );
+        lp.run_placed_cycle(primary).await.unwrap();
+        assert!(state.autonomous_session_store.session_rows().is_empty());
+        assert!(lp.last_skip_reason.is_some());
+        assert!(!ws.join("state/autonomous.json").exists());
+
+        // The background device runs it and writes the status file.
+        let mut lp = lp.with_placement(crate::placement::Placement::for_test_background(
+            secondary.clone(),
+            "desk",
+        ));
+        lp.run_placed_cycle(secondary).await.unwrap();
+        assert_eq!(state.autonomous_session_store.session_rows().len(), 1);
+        assert!(ws.join("state/autonomous.json").exists());
+    }
+
     /// A loop whose placement says it runs background work writes no skip
     /// state: an unsynced workspace (or the primary) never records a skip
     /// reason, even when a task file exists.
@@ -2498,7 +2573,7 @@ mod tests {
         let mut lp = AutonomousLoop::new(Arc::clone(&state), None);
         let role = lp.placement.role().await;
         assert!(
-            AutonomousLoop::skip_reason(&role).is_none(),
+            AutonomousLoop::skip_reason(&role, None).is_none(),
             "alone runs background"
         );
         lp.run_placed_cycle(role).await.unwrap();
@@ -2552,7 +2627,7 @@ mod tests {
             let mut lp = AutonomousLoop::new(Arc::clone(&state), None);
             let alone = lp.placement.role().await;
             assert!(
-                AutonomousLoop::skip_reason(&alone).is_none(),
+                AutonomousLoop::skip_reason(&alone, None).is_none(),
                 "a lone host runs"
             );
             lp.run_placed_cycle(alone).await.unwrap();
@@ -2569,7 +2644,7 @@ mod tests {
             let mut lp = lp.with_placement(crate::placement::Placement::for_test_role(
                 secondary.clone(),
             ));
-            let reason = AutonomousLoop::skip_reason(&secondary).expect("a secondary skips");
+            let reason = AutonomousLoop::skip_reason(&secondary, None).expect("a secondary skips");
             assert_eq!(
                 reason, "'laptop': not the primary device (primary: desk)",
                 "the reason names this host and the primary device"
@@ -2584,7 +2659,7 @@ mod tests {
                 peers: vec![],
             };
             assert_eq!(
-                AutonomousLoop::skip_reason(&unnamed).as_deref(),
+                AutonomousLoop::skip_reason(&unnamed, None).as_deref(),
                 Some("'laptop': not the primary device (primary: unknown device)"),
                 "a missing device row names itself, not 'none elected'"
             );

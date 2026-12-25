@@ -151,6 +151,10 @@ pub struct Config {
     /// one feature here that spends compute with nobody waiting.
     #[serde(default)]
     pub autonomous: AutonomousConfig,
+    /// `[placement]`: which device runs the background work of a synced
+    /// workspace. Workspace config only — see [`PlacementConfig`].
+    #[serde(default)]
+    pub placement: PlacementConfig,
     /// Voice pipeline presets, referenced by `[session_profile.<n>].voice_pipeline`.
     #[serde(default, rename = "voice_pipeline")]
     pub voice_pipelines: HashMap<String, VoicePipelineConfig>,
@@ -1746,6 +1750,29 @@ fn default_subagent_cache_retain_days() -> u32 {
     7
 }
 
+/// `[placement]` in the workspace config: where a synced workspace's
+/// background work runs.
+///
+/// Only the workspace layer may set it: every host has to agree on one
+/// device, so a host config's value is dropped at load with a warning
+/// (`config_layer::WORKSPACE_ONLY_PATHS`). Placement reads it from the
+/// workspace file itself on every decision (`placement::background_device`),
+/// not from this struct, so a change synced from another host applies
+/// without a restart and no two hosts act on different values for long;
+/// the field is here so the key parses as known and `verify` shows it.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementConfig {
+    /// The device, by name or id, that runs the daily, weekly, monthly and
+    /// yearly logs, the MEMORY.md compaction, the autonomous tasks that
+    /// name no `device:`, and the heartbeat tasks that name no target.
+    /// Unset, the primary device does. Set, that device does whether or
+    /// not it is the primary, and while it is down nobody does: the logs
+    /// catch up once it is back.
+    #[serde(default)]
+    pub background_device: Option<String>,
+}
+
 /// Autonomous-session configuration. See the design doc, decisions 8–12.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -2879,6 +2906,15 @@ impl Config {
             }
         };
 
+        let (host, host_only_refused) = config_layer::strip_workspace_only(host);
+        if !host_only_refused.is_empty() {
+            tracing::warn!(
+                "Ignoring {} in {}: only the workspace config ({}) may set it",
+                host_only_refused.join(", "),
+                host_path.display(),
+                ws_path.display()
+            );
+        }
         let outcome = config_layer::merge_layers(workspace, host.clone());
         // Deserialize through `serde_ignored` rather than `try_into` so the
         // keys serde drops are collected instead of vanishing. The merged
@@ -4683,6 +4719,36 @@ reasoning_effort = "low"
                 .values()
                 .all(|l| *l == crate::config_layer::Layer::Host)
         );
+    }
+
+    /// `placement.background_device` is the workspace's alone: a host value
+    /// is dropped, and does not override the workspace's.
+    #[test]
+    fn load_layered_takes_the_background_device_from_the_workspace_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let host_path = dir.path().join("config.toml");
+        std::fs::write(
+            &host_path,
+            "[anthropic]\napi_key = \"sk-host\"\n\n[placement]\nbackground_device = \"laptop\"\n",
+        )
+        .unwrap();
+        let loaded = Config::load_layered(&host_path).unwrap();
+        assert_eq!(loaded.config.placement.background_device, None);
+        assert!(loaded.unknown.is_empty(), "{:?}", loaded.unknown);
+
+        let marker = dir.path().join(".sapphire-agent");
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::write(
+            marker.join("config.toml"),
+            "[placement]\nbackground_device = \"desk\"\n",
+        )
+        .unwrap();
+        let loaded = Config::load_layered(&host_path).unwrap();
+        assert_eq!(
+            loaded.config.placement.background_device.as_deref(),
+            Some("desk")
+        );
+        assert!(loaded.unknown.is_empty(), "{:?}", loaded.unknown);
     }
 
     #[test]
