@@ -17,10 +17,10 @@ sapphire-agent-core = { path = "../sapphire-agent-core", version = "0.13.0" }
 # The framework's Settings screen (workspace, devices, appearance, about…)
 # and its client, plus `AppIdentity`. No eframe: the GUI runs inside bevy,
 # not framework-gui's own shell, so only `Settings` is used.
-sapphire-framework-gui = { version = "0.30.0", default-features = false }
+sapphire-framework-gui = { version = "0.31.0", default-features = false }
 # The API keys page's profiles (`Settings::with_key_profiles`): the agent's
 # room profiles, which the app gives.
-sapphire-framework-keys = "0.30.0"
+sapphire-framework-keys = "0.31.0"
 
 # The look store: keeps the theme and language last applied on the device,
 # so the window opens in them before the bridge answers. No eframe either.
@@ -80,7 +80,7 @@ bevy_egui = { git = "https://github.com/sapphire-turtle/bevy_egui", branch = "eg
 # bundled Lucide SVG icons (send). The `svg` feature pulls in resvg, which
 # turns each SVG into a texture at the requested DPI on first use. Pinned
 # to 0.37 so it matches the egui 0.37.x that the bevy_egui fork re-exports.
-egui_extras = { version = "0.37", features = ["svg"] }
+egui_extras = { version = "0.38", features = ["svg"] }
 
 # The agent client is async but bevy's scheduler is sync, so the GUI keeps
 # its own runtime. Multi-threaded so an in-flight turn doesn't hold up a
