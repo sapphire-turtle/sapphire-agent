@@ -15,7 +15,9 @@
 //! - **Background work with no delivery target** — the daily, weekly and
 //!   monthly logs, memory compaction, autonomous sessions — runs on the
 //!   workspace's primary device, which the framework elects for exactly this
-//!   (#182): [`Placement::runs_background`].
+//!   (#182): [`Placement::runs_background`]. An autonomous task that names a
+//!   `device:` runs on that device instead, primary or not:
+//!   [`runs_background_task`].
 //!
 //! A host whose workspace is not synced is the only writer there is, and
 //! runs everything, as before.
@@ -183,6 +185,22 @@ impl Placement {
             Role::Alone => true,
             Role::Member { primary, .. } => primary,
         }
+    }
+}
+
+/// Whether this host runs a background task that names `device` — an
+/// autonomous task's `device:` — given its `role`.
+///
+/// A task that names a device runs on that device, primary or not: the
+/// tools and channels it needs may be set up on that host only. One that
+/// names none runs where all background work does (`runs_background`). A
+/// host whose own device is not known yet runs no pinned task, since it
+/// cannot tell whether the task is its own.
+pub fn runs_background_task(device: Option<&str>, role: &Role) -> bool {
+    match (role, device) {
+        (Role::Alone, _) => true,
+        (Role::Member { primary, .. }, None) => *primary,
+        (Role::Member { me, .. }, Some(selector)) => me.as_ref().is_some_and(|m| m.is(selector)),
     }
 }
 
@@ -511,6 +529,32 @@ mod tests {
             id: GrainId::random(),
             name: name.to_owned(),
         }
+    }
+
+    /// A task pinned by `device:` runs on that device whether or not it
+    /// is the primary, and nowhere else; an unpinned one on the primary.
+    #[test]
+    fn a_pinned_background_task_runs_on_its_device_only() {
+        let desk = dev("desk");
+        let laptop = dev("laptop");
+        let member = |me: Option<&Device>, primary: bool| Role::Member {
+            me: me.cloned(),
+            primary,
+            primary_device: None,
+            peers: vec![desk.clone(), laptop.clone()],
+        };
+        let secondary = member(Some(&desk), false);
+        let primary = member(Some(&laptop), true);
+        let id = desk.id.to_string();
+
+        assert!(runs_background_task(Some("desk"), &secondary));
+        assert!(runs_background_task(Some(&id), &secondary), "by id too");
+        assert!(!runs_background_task(None, &secondary));
+        assert!(!runs_background_task(Some("desk"), &primary));
+        assert!(runs_background_task(None, &primary));
+        assert!(!runs_background_task(Some("desk"), &member(None, true)));
+        assert!(runs_background_task(Some("desk"), &Role::Alone));
+        assert!(runs_background_task(None, &Role::Alone));
     }
 
     fn claim(d: &Device, rooms: &[&str]) -> Claim {

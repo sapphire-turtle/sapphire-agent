@@ -35,6 +35,10 @@ struct AutonomousTaskMeta {
     /// declared as 0.
     #[serde(default = "default_max_turns")]
     max_turns: usize,
+    /// The device that runs this task, by name or id, once the workspace
+    /// is synced. Unset, the primary device runs it.
+    #[serde(default)]
+    device: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -58,6 +62,10 @@ pub struct AutonomousTask {
     pub priority: i64,
     pub cooldown_days: u32,
     pub max_turns: usize,
+    /// `device:` — the device that runs it, by name or id, when the
+    /// workspace is synced; whether or not it is the primary. `None`: the
+    /// primary device runs it (`placement::runs_background_task`).
+    pub device: Option<String>,
     /// The Markdown body, used verbatim as the instruction.
     pub body: String,
 }
@@ -122,6 +130,7 @@ fn parse_task(name: String, raw: &str) -> Option<AutonomousTask> {
         priority: meta.priority,
         cooldown_days: meta.cooldown_days,
         max_turns: meta.max_turns.max(1),
+        device: meta.device,
         body,
     })
 }
@@ -180,6 +189,7 @@ mod tests {
         assert_eq!(t.priority, 100);
         assert_eq!(t.cooldown_days, 0);
         assert_eq!(t.max_turns, 3);
+        assert_eq!(t.device, None);
         assert_eq!(t.body, "Do the thing.\n");
     }
 
@@ -189,7 +199,7 @@ mod tests {
         write(
             d.path(),
             "refactor.md",
-            "---\nenabled: false\npriority: 10\ncooldown_days: 30\nmax_turns: 5\n---\nRefactor.\n",
+            "---\nenabled: false\npriority: 10\ncooldown_days: 30\nmax_turns: 5\ndevice: spph12\n---\nRefactor.\n",
         );
 
         let tasks = load_autonomous_dir(d.path());
@@ -199,6 +209,7 @@ mod tests {
         assert_eq!(t.priority, 10);
         assert_eq!(t.cooldown_days, 30);
         assert_eq!(t.max_turns, 5);
+        assert_eq!(t.device.as_deref(), Some("spph12"));
     }
 
     /// `max_turns: 0` would mean "make a session and close it without a

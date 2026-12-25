@@ -365,6 +365,18 @@ pub struct AutonomousLoop {
     /// so an unchanged skip is logged once, not every tick (#437).
     /// `None` while the loop runs background work.
     last_skip_reason: Option<String>,
+    /// The role the current cycle was placed with: which tasks are this
+    /// host's (`placement::runs_background_task`). `Alone` — every task —
+    /// outside `run_placed_cycle`.
+    role: crate::placement::Role,
+    /// Whether this cycle may write the synced status file: only a host
+    /// that runs all background work does. A non-primary device that runs
+    /// only the tasks pinned to it by `device:` keeps its status to its
+    /// log (#458).
+    writes_status: bool,
+    /// Tasks whose `device:` names no device of the workspace, already
+    /// warned about by the primary, so a typo is reported once.
+    unplaced_warned: HashSet<String>,
     /// Called with `(task, session_id)` right after a fresh session is
     /// created, so a test can register a background task for a session
     /// whose id it cannot know in advance (the scripted provider calls no
@@ -393,6 +405,9 @@ impl AutonomousLoop {
             task_file_missing: HashSet::new(),
             placement: crate::placement::Placement::alone(),
             last_skip_reason: None,
+            role: crate::placement::Role::Alone,
+            writes_status: true,
+            unplaced_warned: HashSet::new(),
             #[cfg(test)]
             on_session_created: None,
         }
@@ -506,41 +521,93 @@ impl AutonomousLoop {
         }
     }
 
-    /// The placed cycle: a non-primary device reports and returns without
-    /// touching the shared status file, so an idle cycle cannot overwrite
-    /// the primary's status or leave conflict copies behind (#458).
+    /// The placed cycle: a non-primary device with no task pinned to it
+    /// reports and returns. One that has such a task runs a cycle over
+    /// those tasks only. Either way it never touches the shared status
+    /// file, so it cannot overwrite the primary's status or leave
+    /// conflict copies behind (#458).
     async fn run_placed_cycle(&mut self, role: crate::placement::Role) -> anyhow::Result<()> {
-        // Gate before the cycle, not inside it: a non-primary device must not
-        // touch the shared status file at all, not even on an idle cycle.
-        if let Some(reason) = Self::skip_reason(&role) {
-            self.note_skip(reason);
-            return Ok(());
+        let skip = Self::skip_reason(&role);
+        if let Some(reason) = skip.as_ref() {
+            let pinned_here = load_autonomous_dir(&self.workspace_dir.join("autonomous"))
+                .iter()
+                .any(|t| {
+                    t.enabled
+                        && t.device.is_some()
+                        && crate::placement::runs_background_task(t.device.as_deref(), &role)
+                });
+            if !pinned_here {
+                self.note_skip(reason.clone());
+                return Ok(());
+            }
         }
         self.last_skip_reason = None;
-        self.run_cycle().await
+        self.writes_status = skip.is_none();
+        self.role = role;
+        let result = self.run_cycle().await;
+        self.role = crate::placement::Role::Alone;
+        self.writes_status = true;
+        result
+    }
+
+    /// Write the status file, when this cycle may (`writes_status`).
+    fn write_status(&self, status: &str, reason: String) {
+        if self.writes_status {
+            write_state(&self.workspace_dir, status, reason);
+        }
+    }
+
+    /// Disable the tasks this host does not run in the placed role. A
+    /// disabled task waits as one switched off would, its interrupted run
+    /// included. The primary also warns, once per task, about a `device:`
+    /// that names no device of the workspace: no host would run it.
+    fn keep_own_tasks(&mut self, tasks: &mut [AutonomousTask]) {
+        use crate::placement::{Role, runs_background_task};
+        if let Role::Member {
+            primary: true,
+            peers,
+            ..
+        } = &self.role
+        {
+            for t in tasks.iter() {
+                let Some(sel) = t.device.as_deref() else {
+                    continue;
+                };
+                if !t.enabled || peers.is_empty() || peers.iter().any(|p| p.is(sel)) {
+                    self.unplaced_warned.remove(&t.name);
+                } else if self.unplaced_warned.insert(t.name.clone()) {
+                    warn!(
+                        "autonomous: no host runs task {}: its device '{sel}' is not a device of this workspace",
+                        t.name
+                    );
+                }
+            }
+        }
+        for t in tasks.iter_mut() {
+            if !runs_background_task(t.device.as_deref(), &self.role) {
+                t.enabled = false;
+            }
+        }
     }
 
     /// One pass: idle? task? run it. Separated from `run` so a test can
     /// drive a cycle with no clock in the way.
     pub async fn run_cycle(&mut self) -> anyhow::Result<()> {
         let now = Timestamp::now();
-        let tasks = load_autonomous_dir(&self.workspace_dir.join("autonomous"));
+        let mut tasks = load_autonomous_dir(&self.workspace_dir.join("autonomous"));
+        self.keep_own_tasks(&mut tasks);
         if tasks.iter().all(|t| !t.enabled) {
             // Nothing to run, but records still to tidy: one whose task file
             // was the last and is gone is closed here, or never.
             let store = Arc::clone(&self.state.autonomous_session_store);
             let rows = store.session_rows();
             let _ = self.interrupted_run(&tasks, &rows, &store).await;
-            write_state(&self.workspace_dir, "idle", "no tasks".to_string());
+            self.write_status("idle", "no tasks".to_string());
             return Ok(());
         }
 
         if !is_idle(&self.busy_rows(), now, self.idle) {
-            write_state(
-                &self.workspace_dir,
-                "idle",
-                "busy: another session is active".to_string(),
-            );
+            self.write_status("idle", "busy: another session is active".to_string());
             return Ok(());
         }
 
@@ -582,7 +649,7 @@ impl AutonomousLoop {
         })
         .cloned();
         let Some(task) = picked else {
-            write_state(&self.workspace_dir, "idle", "nothing due".to_string());
+            self.write_status("idle", "nothing due".to_string());
             return Ok(());
         };
 
@@ -807,8 +874,7 @@ impl AutonomousLoop {
             } else {
                 format!("{}\n{CONTINUE_PROMPT}", marker(&task.name))
             };
-            write_state(
-                &self.workspace_dir,
+            self.write_status(
                 "running",
                 format!("task: {}, turn {}/{}", task.name, turns + 1, task.max_turns),
             );
@@ -861,8 +927,7 @@ impl AutonomousLoop {
                     "autonomous: {} suspended after {turns} turn(s), waiting on background tasks",
                     task.name
                 );
-                write_state(
-                    &self.workspace_dir,
+                self.write_status(
                     "idle",
                     format!("task: {} waiting on background tasks", task.name),
                 );
@@ -907,8 +972,7 @@ impl AutonomousLoop {
             "autonomous: {} finished after {turns} turn(s) (done={said_done}, capped={capped})",
             task.name
         );
-        write_state(
-            &self.workspace_dir,
+        self.write_status(
             "idle",
             format!("task: {} finished after {turns} turn(s)", task.name),
         );
@@ -958,6 +1022,7 @@ mod tests {
             priority: 100,
             cooldown_days: 0,
             max_turns: 1,
+            device: None,
             body: "Do the thing.\n".to_string(),
         }
     }
@@ -2358,6 +2423,68 @@ mod tests {
         assert!(
             !state.background.has_pending_or_inbox(&sid),
             "the capped session's registry is torn down"
+        );
+    }
+
+    /// A task pinned by `device:` runs on that device even when it is not
+    /// the primary — without the secondary writing the synced status file
+    /// (#458) — while the primary leaves it alone, and a secondary with no
+    /// task of its own still skips.
+    #[tokio::test]
+    async fn a_task_pinned_to_a_secondary_runs_there_only() {
+        let desk = crate::placement::Device {
+            id: GrainId::random(),
+            name: "desk".to_string(),
+        };
+        let laptop = crate::placement::Device {
+            id: GrainId::random(),
+            name: "laptop".to_string(),
+        };
+        let peers = vec![desk.clone(), laptop.clone()];
+        let secondary = crate::placement::Role::Member {
+            me: Some(desk.clone()),
+            primary: false,
+            primary_device: Some(laptop.clone()),
+            peers: peers.clone(),
+        };
+        let primary = crate::placement::Role::Member {
+            me: Some(laptop.clone()),
+            primary: true,
+            primary_device: Some(laptop),
+            peers,
+        };
+
+        // The primary does not run a task pinned to another device.
+        let state = crate::serve::ServeState::for_test_scripted(false, vec![response("DONE")]);
+        write_task(&state, "journal", "max_turns: 1\ndevice: desk");
+        let ws = state.workspace.dir();
+        let mut lp = AutonomousLoop::new(Arc::clone(&state), None);
+        lp.run_placed_cycle(primary).await.unwrap();
+        assert!(state.autonomous_session_store.session_rows().is_empty());
+        let st: AutonomousState = serde_json::from_str(
+            &std::fs::read_to_string(ws.join("state/autonomous.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(st.reason, "no tasks", "{st:?}");
+
+        // The device it names runs it, though it is not the primary, and
+        // leaves the synced status file alone.
+        let _ = std::fs::remove_file(ws.join("state/autonomous.json"));
+        lp.run_placed_cycle(secondary.clone()).await.unwrap();
+        assert_eq!(state.autonomous_session_store.session_rows().len(), 1);
+        assert!(lp.last_skip_reason.is_none());
+        assert!(
+            !ws.join("state/autonomous.json").exists(),
+            "a secondary must not write the synced status file"
+        );
+
+        // A secondary with no task pinned to it skips as before.
+        write_task(&state, "journal", "max_turns: 1\ndevice: laptop");
+        lp.run_placed_cycle(secondary).await.unwrap();
+        assert_eq!(state.autonomous_session_store.session_rows().len(), 1);
+        assert!(
+            lp.last_skip_reason.is_some(),
+            "a secondary with no task skips"
         );
     }
 
