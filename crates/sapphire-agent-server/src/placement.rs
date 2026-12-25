@@ -15,9 +15,10 @@
 //! - **Background work with no delivery target** — the daily, weekly and
 //!   monthly logs, memory compaction, autonomous sessions — runs on the
 //!   workspace's primary device, which the framework elects for exactly this
-//!   (#182): [`Placement::runs_background`]. An autonomous task that names a
-//!   `device:` runs on that device instead, primary or not:
-//!   [`runs_background_task`].
+//!   (#182): [`Placement::runs_background`]. The workspace config's
+//!   `[placement] background_device` moves it to that device, primary or not, and an
+//!   autonomous task that names a `device:` runs there instead:
+//!   [`runs_background_task`], [`background_device`].
 //!
 //! A host whose workspace is not synced is the only writer there is, and
 //! runs everything, as before.
@@ -81,6 +82,12 @@ pub struct Placement {
     /// test seam of [`Placement::for_test_role`]. `None` on every host
     /// built by `alone` or `synced`, whose role the runtime decides.
     fixed: Option<Role>,
+    /// The `placement.background_device` [`Placement::background_device`] answers
+    /// for a placement built by `for_test_role`, which has no workspace.
+    fixed_device: Option<String>,
+    /// The `placement.background_device` the primary last warned names no device, so
+    /// a typo is reported once, not every tick.
+    warned_device: std::sync::Mutex<Option<String>>,
 }
 
 struct Synced {
@@ -94,6 +101,8 @@ impl Placement {
         Arc::new(Placement {
             synced: None,
             fixed: None,
+            fixed_device: None,
+            warned_device: Default::default(),
         })
     }
 
@@ -102,6 +111,8 @@ impl Placement {
         Arc::new(Placement {
             synced: Some(Synced { runtime, root }),
             fixed: None,
+            fixed_device: None,
+            warned_device: Default::default(),
         })
     }
 
@@ -118,7 +129,34 @@ impl Placement {
         Arc::new(Placement {
             synced: None,
             fixed: Some(fixed),
+            fixed_device: None,
+            warned_device: Default::default(),
         })
+    }
+
+    /// [`Placement::for_test_role`] with `placement.background_device` set to `device`.
+    #[cfg(test)]
+    pub(crate) fn for_test_background(fixed: Role, device: &str) -> Arc<Placement> {
+        Arc::new(Placement {
+            synced: None,
+            fixed: Some(fixed),
+            fixed_device: Some(device.to_owned()),
+            warned_device: Default::default(),
+        })
+    }
+
+    /// The workspace config's `placement.background_device`, read now.
+    ///
+    /// Read from the synced file on every call rather than from the config
+    /// loaded at startup: a change that syncs in from another host takes
+    /// effect at once, so hosts do not act on different values until each
+    /// is restarted. A host-local config cannot set it
+    /// (`config_layer::WORKSPACE_ONLY_PATHS`).
+    pub fn background_device(&self) -> Option<String> {
+        if self.fixed.is_some() {
+            return self.fixed_device.clone();
+        }
+        background_device(&self.synced.as_ref()?.root)
     }
 
     /// This host's role now. Asks the sync runtime each time: sync can be turned
@@ -179,23 +217,69 @@ impl Placement {
     }
 
     /// Whether this host runs the work that must happen once and has no
-    /// delivery target: alone, or the primary device.
+    /// delivery target: alone, the workspace's `placement.background_device`, or —
+    /// when that is unset — the primary device.
     pub async fn runs_background(&self) -> bool {
-        match self.role().await {
-            Role::Alone => true,
-            Role::Member { primary, .. } => primary,
+        let role = self.role().await;
+        let device = self.background_device();
+        self.warn_unplaced(device.as_deref(), &role);
+        runs_background_task(device.as_deref(), &role)
+    }
+
+    /// On the primary, warn once per value when `placement.background_device` names
+    /// no device of the workspace: no host runs the background work then.
+    pub fn warn_unplaced(&self, device: Option<&str>, role: &Role) {
+        let Role::Member {
+            primary: true,
+            peers,
+            ..
+        } = role
+        else {
+            return;
+        };
+        let Ok(mut warned) = self.warned_device.lock() else {
+            return;
+        };
+        match device {
+            Some(sel) if !peers.is_empty() && !peers.iter().any(|p| p.is(sel)) => {
+                if warned.as_deref() != Some(sel) {
+                    warn!(
+                        "placement: placement.background_device '{sel}' is not a device of this workspace; \
+                         no host runs the background work"
+                    );
+                    *warned = Some(sel.to_owned());
+                }
+            }
+            _ => *warned = None,
         }
     }
 }
 
-/// Whether this host runs a background task that names `device` — an
-/// autonomous task's `device:` — given its `role`.
+/// `placement.background_device` from the workspace config under `root`, if set.
 ///
-/// A task that names a device runs on that device, primary or not: the
-/// tools and channels it needs may be set up on that host only. One that
-/// names none runs where all background work does (`runs_background`). A
-/// host whose own device is not known yet runs no pinned task, since it
-/// cannot tell whether the task is its own.
+/// A missing or malformed file is no device: the startup load already
+/// warns about a malformed one, and every host falls back to the primary
+/// alike.
+pub fn background_device(root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(crate::config::workspace_config_path(root)).ok()?;
+    let doc: toml::Value = toml::from_str(&text).ok()?;
+    let device = doc
+        .get("placement")?
+        .get("background_device")?
+        .as_str()?
+        .trim();
+    (!device.is_empty()).then(|| device.to_owned())
+}
+
+/// Whether this host runs background work placed on `device` — an
+/// autonomous task's `device:`, else the workspace's `placement.background_device` —
+/// given its `role`.
+///
+/// Work placed on a device runs on that device, primary or not: the tools
+/// and channels it needs may be set up on that host only. While that
+/// device is down, nobody runs it. Work placed nowhere runs on the
+/// primary. A host whose own device is not known yet runs no placed
+/// work, since it cannot tell whether the work is its own.
 pub fn runs_background_task(device: Option<&str>, role: &Role) -> bool {
     match (role, device) {
         (Role::Alone, _) => true,
@@ -233,6 +317,9 @@ pub struct HostView<'a> {
     pub claims: &'a [Claim],
     /// Whether the heartbeat's voice satellite is subscribed to this host.
     pub voice_here: bool,
+    /// The workspace's `placement.background_device`: where a heartbeat with no
+    /// target runs, in place of the primary.
+    pub background_device: Option<&'a str>,
 }
 
 /// Who runs a heartbeat.
@@ -253,7 +340,7 @@ pub enum Runner {
 /// | `device:` | that device |
 /// | `room_id:` | the host that serves the room |
 /// | `voice:` only | the host the satellite is subscribed to |
-/// | none | the primary, delivering to its default room |
+/// | none | the workspace's `placement.background_device`, else the primary, delivering to its default room |
 ///
 /// With both `room_id` and `voice`, the room's host runs it, and its voice
 /// fallback stays inside that host: whether the satellite is subscribed to
@@ -300,16 +387,24 @@ pub fn heartbeat_runner(target: &HeartbeatTarget, view: &HostView<'_>) -> Runner
             Runner::Elsewhere
         };
     }
-    if !primary {
+    // No target: the background device runs it, else the primary. Who
+    // reports that it cannot is the same host — it is the one that knows.
+    let (here, which) = match view.background_device {
+        Some(selector) => match me {
+            Some(me) => (me.is(selector), "the background device"),
+            None => return quiet_unless(primary, "this host's device is not known yet"),
+        },
+        None => (primary, "the primary device"),
+    };
+    if !here {
         return Runner::Elsewhere;
     }
     match view.default_room {
         Some(_) => Runner::Here,
-        None => Runner::Nobody(
-            "it names no target, and the primary device has no chat channel; give it a \
+        None => Runner::Nobody(format!(
+            "it names no target, and {which} has no chat channel; give it a \
              `room_id:` or a `device:`"
-                .to_owned(),
-        ),
+        )),
     }
 }
 
@@ -591,6 +686,14 @@ mod tests {
         }
 
         fn runners(&self, target: &HeartbeatTarget) -> Vec<(String, Runner)> {
+            self.runners_with(target, None)
+        }
+
+        fn runners_with(
+            &self,
+            target: &HeartbeatTarget,
+            background_device: Option<&str>,
+        ) -> Vec<(String, Runner)> {
             let peers = vec![self.desk.clone(), self.laptop.clone()];
             [
                 (&self.desk, true, "!desk", false),
@@ -613,6 +716,7 @@ mod tests {
                     default_room: Some(room),
                     claims: &self.claims,
                     voice_here,
+                    background_device,
                 };
                 (me.name.clone(), heartbeat_runner(target, &view))
             })
@@ -688,6 +792,69 @@ mod tests {
         assert_eq!(w.the_one_runner(&HeartbeatTarget::default()), "desk");
     }
 
+    /// With `placement.background_device` set, a heartbeat with no target
+    /// runs there instead of on the primary; a target still wins.
+    #[test]
+    fn a_heartbeat_with_no_target_runs_on_the_background_device() {
+        let w = World::new();
+        let here = |t: &HeartbeatTarget| -> Vec<String> {
+            w.runners_with(t, Some("laptop"))
+                .into_iter()
+                .filter(|(_, r)| *r == Runner::Here)
+                .map(|(n, _)| n)
+                .collect()
+        };
+        assert_eq!(here(&HeartbeatTarget::default()), vec!["laptop"]);
+        let room = HeartbeatTarget {
+            room_id: Some("!desk".into()),
+            ..Default::default()
+        };
+        assert_eq!(here(&room), vec!["desk"], "a target still wins");
+        // A device that is no host runs it nowhere; nobody else steps in.
+        assert!(
+            w.runners_with(&HeartbeatTarget::default(), Some("gone"))
+                .iter()
+                .all(|(_, r)| *r == Runner::Elsewhere)
+        );
+    }
+
+    /// `placement.background_device` comes from the workspace config file.
+    #[test]
+    fn the_background_device_is_read_from_the_workspace_config() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(background_device(d.path()), None, "no file");
+        let path = crate::config::workspace_config_path(d.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "[placement]\nbackground_device = \"spph12\"\n").unwrap();
+        assert_eq!(background_device(d.path()).as_deref(), Some("spph12"));
+        std::fs::write(&path, "[placement]\nbackground_device = \"  \"\n").unwrap();
+        assert_eq!(background_device(d.path()), None, "blank is unset");
+        std::fs::write(&path, "[placement\n").unwrap();
+        assert_eq!(background_device(d.path()), None, "malformed is unset");
+    }
+
+    /// The background device runs background work though it is not the
+    /// primary, and the primary then does not.
+    #[tokio::test]
+    async fn runs_background_follows_the_background_device() {
+        let desk = dev("desk");
+        let laptop = dev("laptop");
+        let role = |me: &Device, primary: bool| Role::Member {
+            me: Some(me.clone()),
+            primary,
+            primary_device: None,
+            peers: vec![desk.clone(), laptop.clone()],
+        };
+        let on = |r: Role| Placement::for_test_background(r, "laptop");
+        assert!(on(role(&laptop, false)).runs_background().await);
+        assert!(!on(role(&desk, true)).runs_background().await);
+        assert!(
+            Placement::for_test_role(role(&desk, true))
+                .runs_background()
+                .await
+        );
+    }
+
     #[test]
     fn a_room_nobody_serves_is_reported_once_by_the_primary() {
         let w = World::new();
@@ -731,6 +898,7 @@ mod tests {
             default_room: None,
             claims: &w.claims,
             voice_here: false,
+            background_device: None,
         };
         let unlisted = HeartbeatTarget {
             room_id: Some("98765".into()),
@@ -758,6 +926,7 @@ mod tests {
             default_room: None,
             claims: &[],
             voice_here: false,
+            background_device: None,
         };
         for t in [
             HeartbeatTarget::default(),

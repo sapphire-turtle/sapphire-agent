@@ -1443,7 +1443,8 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
 
             // ── Catch-up and heartbeat ──────────────────────────────────────
             // Outside the channel block: the logs and the compaction run on
-            // the primary device of a synced workspace (`placement`), which
+            // the background device of a synced workspace — its
+            // `placement.background_device`, else the primary (`placement`) — which
             // need not have a chat channel. The startup catch-up runs only if
             // this host already knows it is that device; the hourly
             // catch-up loop picks up what this skips.
