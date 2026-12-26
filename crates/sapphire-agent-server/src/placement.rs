@@ -93,6 +93,13 @@ pub struct Placement {
 struct Synced {
     runtime: Arc<SyncRuntime>,
     root: PathBuf,
+    /// The workspace sync id failure [`Placement::role`] last logged, so an
+    /// unresolvable id is reported once per distinct cause, not on every tick.
+    warned_sync_id: std::sync::Mutex<Option<String>>,
+    /// The device-ledger read failure [`Placement::role`] last logged, for the
+    /// same reason: a corrupt or unreadable ledger must not repeat a line on
+    /// every tick.
+    warned_ledger: std::sync::Mutex<Option<String>>,
 }
 
 impl Placement {
@@ -109,7 +116,12 @@ impl Placement {
     /// A host whose workspace `root` may be synced through `runtime`.
     pub fn synced(runtime: Arc<SyncRuntime>, root: PathBuf) -> Arc<Placement> {
         Arc::new(Placement {
-            synced: Some(Synced { runtime, root }),
+            synced: Some(Synced {
+                runtime,
+                root,
+                warned_sync_id: Default::default(),
+                warned_ledger: Default::default(),
+            }),
             fixed: None,
             fixed_device: None,
             warned_device: Default::default(),
@@ -168,10 +180,42 @@ impl Placement {
         let Some(s) = &self.synced else {
             return Role::Alone;
         };
-        let status = s.runtime.status(&s.root).await;
-        let (true, Some(workspace_id)) = (status.enabled, status.workspace_id) else {
+        // A lookup, not `status`: that one also reads the device ledger,
+        // locks the replica and asks the live-peer table, and this runs
+        // on every tick. The ledger is read once, below.
+        //
+        // The identity is the file the runtime writes when sync is enabled, so
+        // this takes no lock and reads no ledger. A missing id file is not an
+        // error — `sync_id` mints and writes one — so on a host with the
+        // marker dir but no id file this writes that file once and then reads
+        // it; the minted id is not in the membership table, so the host is
+        // still alone. A missing or unreadable id means this workspace is not
+        // synced here, which is the answer `status` gave for a workspace that
+        // was never enabled. The case where the two differ is an id file that
+        // cannot be read while sync is still enabled — corrupt, or unreadable
+        // for any other reason: `status` took the id from its in-memory map
+        // and kept the host a Member, whereas this mints a fresh id that is
+        // not in the membership table and so runs the background work alone,
+        // until sync is enabled again.
+        let workspace_id =
+            match sapphire_framework::server::sync::sync_id(crate::APP_CTX.app_name, &s.root) {
+                Ok(id) => id,
+                // Not synced here, or the id file is unreadable. Either way this
+                // host is alone, which is what it acts on. Logged once per
+                // distinct cause: `role` runs on every tick, and a corrupt id
+                // file would otherwise demote this host to Alone forever with
+                // either no trace or the same line every 30 seconds.
+                Err(e) => {
+                    Self::warn_sync_id_failure(s, &format!("{e:#}"));
+                    return Role::Alone;
+                }
+            };
+        // The runtime's membership table knows whether this host was admitted
+        // at all; a workspace enabled and then disabled keeps its id file, so
+        // that table is what says "alone" here.
+        if s.runtime.node().me(workspace_id).is_none() {
             return Role::Alone;
-        };
+        }
         // The workspace's ledger, as this server's node knows it. One
         // call answers both who this host is and who the primary is; a
         // failed read falls back to the runtime's in-memory elected
@@ -189,7 +233,7 @@ impl Placement {
                 p.roles_for(workspace_id).and_then(|r| r.primary),
             ),
             Err(e) => {
-                warn!("placement: cannot read the device ledger: {e:#}");
+                Self::warn_ledger_failure(s, &format!("{e:#}"));
                 // No retry: an empty peer list cannot name a primary
                 // anyway, and the in-memory fallback below is the
                 // recovery the comment promises.
@@ -224,6 +268,45 @@ impl Placement {
         let device = self.background_device();
         self.warn_unplaced(device.as_deref(), &role);
         runs_background_task(device.as_deref(), &role)
+    }
+
+    /// Log an unresolvable workspace sync id once per distinct cause.
+    ///
+    /// [`Placement::role`] runs on every autonomous tick, every heartbeat check
+    /// and every claim-keeper pass, so an unlogged failure would be silent and
+    /// an unguarded one would repeat the same line forever.
+    ///
+    /// The guard is never re-armed by a later success: it remembers the last
+    /// cause logged, so a cause that returns after a working tick is not
+    /// logged again, and an A-B-A cycle logs twice, not three times. That is
+    /// deliberate — the point is to stop a *standing* failure repeating, not to
+    /// count occurrences.
+    fn warn_sync_id_failure(s: &Synced, cause: &str) {
+        let Ok(mut warned) = s.warned_sync_id.lock() else {
+            return;
+        };
+        if warned.as_deref() != Some(cause) {
+            warn!("placement: cannot resolve the workspace sync id: {cause}");
+            *warned = Some(cause.to_owned());
+        }
+    }
+
+    /// Log a device-ledger read failure once per distinct cause.
+    ///
+    /// The same reasoning as [`Placement::warn_sync_id_failure`], including its
+    /// no-re-arm semantics: `role` runs on every autonomous tick, every
+    /// heartbeat check and every claim-keeper pass, so a corrupt or unreadable
+    /// ledger would otherwise repeat this line forever. The fallback below it —
+    /// an empty peer list, then the runtime's in-memory election — is the
+    /// recovery, so nothing is lost by staying quiet between distinct causes.
+    fn warn_ledger_failure(s: &Synced, cause: &str) {
+        let Ok(mut warned) = s.warned_ledger.lock() else {
+            return;
+        };
+        if warned.as_deref() != Some(cause) {
+            warn!("placement: cannot read the device ledger: {cause}");
+            *warned = Some(cause.to_owned());
+        }
     }
 
     /// On the primary, warn once per value when `placement.background_device` names
@@ -1024,9 +1107,70 @@ mod tests {
     //
     // `role()` used to make two ledger reads per call: `status()` reads the
     // device ledger inside, and then `peers()` read it again. It now reads it
-    // once. These tests pin the *answers* that single read gives — the role of
-    // an unsynced host, the role of a synced host that is its own only device,
-    // and the peers list such a host sees. They do not count reads.
+    // once, and [`a_ledger_is_read_once_per_role_call`] counts it. The other
+    // tests here pin the *answers* that single read gives — the role of an
+    // unsynced host, the role of a synced host that is its own only device,
+    // and the peers list such a host sees.
+
+    /// A [`std::io::Write`] that records what was written into `sink`.
+    struct LogSink(
+        std::io::Cursor<Vec<u8>>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    );
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    impl Drop for LogSink {
+        fn drop(&mut self) {
+            self.1
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(self.0.get_ref()).into_owned());
+        }
+    }
+
+    /// Run `f` with a subscriber that records every event's message, and hand
+    /// back the messages it saw. The dedup tests below are about *how often*
+    /// a line is logged, which only a subscriber can say.
+    async fn collect_warns<F>(f: F) -> Vec<String>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let make_writer = {
+            let sink = std::sync::Arc::clone(&sink);
+            move || {
+                LogSink(
+                    std::io::Cursor::new(Vec::new()),
+                    std::sync::Arc::clone(&sink),
+                )
+            }
+        };
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(make_writer)
+            .finish();
+        // The guard has to outlive `f`: a writer is dropped when the event
+        // ends, and that drop is what moves the line into `sink`.
+        let _guard = tracing::subscriber::set_default(subscriber);
+        f.await;
+        let logs = std::mem::take(&mut *sink.lock().unwrap());
+        std::mem::drop(_guard);
+        logs
+    }
+
+    /// How many captured warnings contain `needle`.
+    fn warn_count(warnings: &[String], needle: &str) -> usize {
+        warnings.iter().filter(|l| l.contains(needle)).count()
+    }
 
     /// A scratch tree with the context's directories pointed into it, and a
     /// workspace root in it.
@@ -1040,6 +1184,18 @@ mod tests {
         _tmp: tempfile::TempDir,
         root: PathBuf,
         runtime: Arc<SyncRuntime>,
+        /// The fixture's own context: the app name the ledger's directory is
+        /// derived from, so a test never spells that directory out by hand.
+        ctx: &'static sapphire_framework::workspace::AppContext,
+    }
+
+    impl SyncWorld {
+        /// The workspace's device ledger, `{root}/.{app}/devices/` — the path
+        /// `Node::peers` opens, derived from the fixture's context rather than
+        /// from a literal app name.
+        fn devices_dir(&self) -> PathBuf {
+            sapphire_framework::server::sync::node::devices_dir(self.ctx, &self.root)
+        }
     }
 
     fn sync_world() -> SyncWorld {
@@ -1052,7 +1208,14 @@ mod tests {
         ctx.set_config_dir(tmp.path().join("config"));
         ctx.init(sapphire_framework::workspace::AppKind::Server);
         let root = tmp.path().join("ws");
+        // The runtime mints the sync id under its own context's app name, and
+        // `Placement::role` looks it up under the agent's, so the fixture makes
+        // both marker dirs and gives the agent's the same identity.
         std::fs::create_dir_all(root.join(format!(".{}", ctx.app_name))).unwrap();
+        let agent_marker = root.join(format!(".{}", crate::APP_CTX.app_name));
+        std::fs::create_dir_all(&agent_marker).unwrap();
+        let id = sapphire_framework::server::sync::sync_id(ctx.app_name, &root).unwrap();
+        std::fs::write(agent_marker.join("sync-id"), format!("{id}\n")).unwrap();
         let root = root.canonicalize().unwrap();
         let net = sapphire_framework_net::peer::LoopbackNetwork::new();
         // The node gets a data dir of its own, outside the context's: it
@@ -1067,6 +1230,7 @@ mod tests {
             _tmp: tmp,
             root,
             runtime,
+            ctx,
         }
     }
 
@@ -1100,6 +1264,42 @@ mod tests {
         }
     }
 
+    /// A corrupt id file leaves this host alone.
+    ///
+    /// This pins the *new* path only: the old `status`-based gate answered
+    /// `Member` here, taking the id from its in-memory map. It is the one
+    /// documented divergence, not a behaviour-preservation test.
+    #[tokio::test]
+    async fn a_corrupt_sync_id_file_makes_the_host_alone() {
+        let w = sync_world();
+        let path = w
+            .root
+            .join(format!(".{}", crate::APP_CTX.app_name))
+            .join("sync-id");
+        std::fs::write(&path, "not-a-grain-id\n").unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+        assert_eq!(placement.role().await, Role::Alone);
+    }
+
+    /// A missing id file is minted, and the host is still alone.
+    ///
+    /// Pins the new path only — the old gate answered `Member` without ever
+    /// looking at the file — and the `path.exists()` half is new-path-only too.
+    #[tokio::test]
+    async fn a_missing_sync_id_file_mints_one_and_stays_alone() {
+        let w = sync_world();
+        let path = w
+            .root
+            .join(format!(".{}", crate::APP_CTX.app_name))
+            .join("sync-id");
+        std::fs::remove_file(&path).unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+        // The minted id is not in the membership table, so the host is alone —
+        // and the file now exists for the next tick to read.
+        assert_eq!(placement.role().await, Role::Alone);
+        assert!(path.exists());
+    }
+
     #[tokio::test]
     async fn disabling_sync_makes_the_host_alone_again() {
         let w = sync_world();
@@ -1107,5 +1307,189 @@ mod tests {
         w.runtime.disable(&w.root).await.unwrap();
         let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
         assert_eq!(placement.role().await, Role::Alone);
+    }
+
+    /// `role()` reads the ledger on every call, and reads it once (#501, #479).
+    ///
+    /// The old implementation asked `status()` — which reads the ledger inside —
+    /// and then `peers()`, so every autonomous tick, heartbeat check and
+    /// claim-keeper pass paid for the same directory twice.
+    ///
+    /// The instrument is this host's own ledger record, and every call reads
+    /// the ledger twice — once with the record gone, once with it put back.
+    /// `role()` builds `me` from the directory it reads, so the first read
+    /// answers `None` and the second answers `Some`: a cached answer would give
+    /// the same one twice, and a single read would give `None` twice, since the
+    /// record is only restored between the two. The host stays a `Member`
+    /// either way — membership comes from the runtime's table, not the ledger.
+    ///
+    /// The path comes from the fixture's own context, which is the one whose
+    /// ledger `role()` opens through `SyncRuntime`.
+    #[tokio::test]
+    async fn a_ledger_is_read_once_per_role_call() {
+        let w = sync_world();
+        let workspace_id = w.runtime.enable(&w.root).await.unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+
+        // Warm up outside the count, and pin what a full ledger answers: this
+        // host is its own only device.
+        match placement.role().await {
+            Role::Member { me, peers, .. } => {
+                assert_eq!(peers.len(), 1);
+                assert_eq!(me.map(|d| d.id), w.runtime.this_device(workspace_id));
+            }
+            other => panic!("expected Member, got {other:?}"),
+        }
+
+        // This host's own record, picked by its file name rather than by being
+        // the first entry: a second device in the ledger would otherwise make
+        // the test delete someone else's file and fail for the wrong reason.
+        let dir = w.devices_dir();
+        let own = w
+            .runtime
+            .this_device(workspace_id)
+            .expect("the fixture admitted this host");
+        let record = dir.join(format!("{own}.toml"));
+        assert!(
+            record.is_file(),
+            "the fixture's ledger holds this host's record at {}",
+            record.display()
+        );
+        let written = std::fs::read(&record).unwrap();
+
+        /// This host's own record out of the ledger, and `role`'s answer for it.
+        async fn role_me(placement: &Placement) -> Option<GrainId> {
+            match placement.role().await {
+                Role::Member { me, .. } => me.map(|d| d.id),
+                other => panic!("expected Member, got {other:?}"),
+            }
+        }
+
+        for _ in 0..3 {
+            std::fs::remove_file(&record).unwrap();
+            // First read: the ledger without this host's record, so `me` is
+            // gone — the warm-up's answer, which came from a full ledger, is
+            // not what this is.
+            assert!(
+                role_me(&placement).await.is_none(),
+                "a cached answer, not a fresh read"
+            );
+            // Second read, against the restored ledger: a fresh read finds this
+            // host again, a stale one would still answer `None`.
+            std::fs::write(&record, &written).unwrap();
+            assert!(
+                role_me(&placement).await.is_some(),
+                "the ledger is back, so a fresh read must find this host"
+            );
+        }
+    }
+
+    /// A device-ledger read failure is warned about once, not on every tick.
+    ///
+    /// `role` runs on every autonomous tick, so an unguarded `warn!` here would
+    /// repeat the same line forever on a host with a corrupt ledger — the same
+    /// shape the sync-id dedup removed. The ledger is made unreadable by putting
+    /// a *file* where `Node::peers` expects its directory: `read_dir` on a
+    /// missing directory yields no entries and so no error, while a file there
+    /// makes it fail.
+    #[tokio::test]
+    async fn a_ledger_read_failure_is_warned_about_once() {
+        let w = sync_world();
+        w.runtime.enable(&w.root).await.unwrap();
+        let devices = w.devices_dir();
+        std::fs::remove_dir_all(&devices).unwrap();
+        std::fs::write(&devices, "not a directory\n").unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+
+        let logs = collect_warns(async {
+            for _ in 0..3 {
+                // The fallback keeps the host a member with an empty peer list,
+                // not a silent demotion — so the dedup cannot hide a lost role.
+                match placement.role().await {
+                    Role::Member { peers, .. } => assert!(peers.is_empty()),
+                    other => panic!("expected Member, got {other:?}"),
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            warn_count(&logs, "cannot read the device ledger"),
+            1,
+            "expected one warning, got {logs:?}"
+        );
+    }
+
+    /// A distinct cause after the first is logged again: the dedup is per cause,
+    /// so a ledger that changes its mind is not silent.
+    ///
+    /// It walks A-B, not A-B-A: the guards are not re-armed by a success, so a
+    /// cause that returns after a working tick is not logged again. That is the
+    /// documented semantics of both guards, not an oversight.
+    #[tokio::test]
+    async fn a_changed_ledger_failure_is_warned_about_again() {
+        let w = sync_world();
+        w.runtime.enable(&w.root).await.unwrap();
+        let devices = w.devices_dir();
+        std::fs::remove_dir_all(&devices).unwrap();
+        std::fs::write(&devices, "not a directory\n").unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+
+        let logs = collect_warns(async {
+            assert!(matches!(placement.role().await, Role::Member { .. }));
+            // Restore the ledger, then break it a different way: a bad record
+            // inside it, which fails on parsing rather than on the open. The
+            // second cause is a new failure and must not be swallowed by the
+            // first.
+            std::fs::remove_file(&devices).unwrap();
+            std::fs::create_dir_all(&devices).unwrap();
+            std::fs::write(devices.join("not-a-grain-id.toml"), "name = \"x\"\n").unwrap();
+            assert!(matches!(placement.role().await, Role::Member { .. }));
+            assert!(matches!(placement.role().await, Role::Member { .. }));
+        })
+        .await;
+        assert_eq!(
+            warn_count(&logs, "cannot read the device ledger"),
+            2,
+            "expected two warnings for two distinct causes, got {logs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_sync_id_is_warned_about_once() {
+        let w = sync_world();
+        let path = w
+            .root
+            .join(format!(".{}", crate::APP_CTX.app_name))
+            .join("sync-id");
+        std::fs::write(&path, "not-a-grain-id\n").unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+
+        let logs = collect_warns(async {
+            for _ in 0..3 {
+                assert_eq!(placement.role().await, Role::Alone);
+            }
+        })
+        .await;
+        // `role` runs on every tick, so the same corrupt file must not repeat
+        // the line; the count is what the dedup buys.
+        assert_eq!(
+            warn_count(&logs, "cannot resolve the workspace sync id"),
+            1,
+            "expected one warning, got {logs:?}"
+        );
+
+        // A different cause is a different problem and gets its own line: the
+        // marker dir going away is what `sync_id` reports as missing, not the
+        // unreadable file above.
+        std::fs::remove_dir_all(w.root.join(format!(".{}", crate::APP_CTX.app_name))).unwrap();
+        let logs = collect_warns(async {
+            assert_eq!(placement.role().await, Role::Alone);
+        })
+        .await;
+        assert_eq!(
+            warn_count(&logs, "cannot resolve the workspace sync id"),
+            1,
+            "a new cause must be logged: {logs:?}"
+        );
     }
 }

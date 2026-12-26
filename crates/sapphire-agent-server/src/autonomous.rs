@@ -6,6 +6,21 @@
 //! runs it as an ordinary session, until that task's `max_turns` is spent
 //! or the model says it is done.
 //!
+//! # Why only one host writes the status file
+//!
+//! `state/autonomous.json` is synced newest-wins, so a host other than the
+//! one that runs all background work writing into it can overwrite the real
+//! status and leave conflict copies behind (#458). That host is the
+//! workspace's `placement.background_device`, else the primary — or, on a
+//! host with no sync at all, the host itself: [`Placement::role`] answers
+//! `Role::Alone` there, which runs every task and writes the file. So every
+//! place that touches placement follows one rule: a host that is not that
+//! one never writes the file at all, even on an idle cycle, and its skips go
+//! to its own log instead (#437). That holds whether or not the host runs
+//! the tasks pinned to it by `device:` — such a cycle runs, and its status
+//! stays in its log. The rule is stated here once; the code sites refer
+//! back to it.
+//!
 //! It is a *poll*, not a cadence. Every cycle re-reads the task
 //! directory, so editing a task file takes effect within `poll_seconds`
 //! and without a restart. A cycle that finds nothing costs one directory
@@ -87,8 +102,9 @@ pub fn marker(task: &str) -> String {
 ///
 /// `status` is `"idle"` or `"running"`, `reason` is the one-line human
 /// answer to "why", and `updated_at` is how a human tells a live loop from
-/// a stopped one. Nothing machine-reads this file. A non-primary device
-/// never writes it — its skips go to its own log (#437, #458).
+/// a stopped one. Nothing machine-reads this file. A host other than the
+/// background one never writes it — its skips go to its own log
+/// (#437, #458; see "Why only one host writes the status file").
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutonomousState {
     pub status: String,
@@ -369,10 +385,10 @@ pub struct AutonomousLoop {
     /// host's (`placement::runs_background_task`). `Alone` — every task —
     /// outside `run_placed_cycle`.
     role: crate::placement::Role,
-    /// Whether this cycle may write the synced status file: only a host
-    /// that runs all background work does. A non-primary device that runs
-    /// only the tasks pinned to it by `device:` keeps its status to its
-    /// log (#458).
+    /// Whether this cycle may write the synced status file: only the
+    /// background device does. A host that runs only the tasks pinned to it
+    /// by `device:` keeps its status to its own log (#458; module doc:
+    /// "Why only one host writes the status file").
     writes_status: bool,
     /// Tasks whose `device:` names no device of the workspace, already
     /// warned about by the primary, so a typo is reported once.
@@ -501,10 +517,9 @@ impl AutonomousLoop {
     /// can be named — so a host whose loop never fires can tell *why* from
     /// its own log (#437).
     ///
-    /// The log is the only sink: `state/autonomous.json` is synced
-    /// newest-wins, so a host other than the background one writing into
-    /// it can overwrite the real status and leave conflict copies behind
-    /// (#458). Such a device must not write that file at all.
+    /// The log is the only sink: a host other than the background one must
+    /// not write the shared status file at all (module doc: "Why only one
+    /// host writes the status file").
     fn skip_reason(role: &crate::placement::Role, default: Option<&str>) -> Option<String> {
         if crate::placement::runs_background_task(default, role) {
             return None;
@@ -536,11 +551,11 @@ impl AutonomousLoop {
     }
 
     /// The placed cycle: a device that is not the background one (the
-    /// workspace's `placement.background_device`, else the primary) and has no task
-    /// pinned to it reports and returns. One that has such a task runs a
+    /// workspace's `placement.background_device`, else the primary) and has no
+    /// task pinned to it reports and returns. One that has such a task runs a
     /// cycle over those tasks only. Either way it never touches the shared
-    /// status file, so it cannot overwrite the background device's status
-    /// or leave conflict copies behind (#458).
+    /// status file (module doc: "Why only one host writes the status
+    /// file").
     async fn run_placed_cycle(&mut self, role: crate::placement::Role) -> anyhow::Result<()> {
         let default = self.placement.background_device();
         let skip = Self::skip_reason(&role, default.as_deref());
