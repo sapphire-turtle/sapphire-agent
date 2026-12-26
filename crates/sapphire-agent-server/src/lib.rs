@@ -1823,7 +1823,13 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
             let memory_ns: Vec<String> = config
                 .all_memory_namespaces()
                 .into_iter()
-                .filter(|ns| workspace_dir.join("memory").join(ns).join("MEMORY.md").is_file())
+                .filter(|ns| {
+                    workspace_dir
+                        .join("memory")
+                        .join(ns)
+                        .join("MEMORY.md")
+                        .is_file()
+                })
                 .collect();
             match memory_ns.len() {
                 0 => println!("  {:<28} -", "MEMORY.md"),
