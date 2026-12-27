@@ -1831,10 +1831,20 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                         .is_file()
                 })
                 .collect();
-            match memory_ns.len() {
-                0 => println!("  {:<28} -", "MEMORY.md"),
-                1 => println!("  {:<28} found ({})", "MEMORY.md", memory_ns[0]),
-                _ => println!("  {:<28} found ({})", "MEMORY.md", memory_ns.join(", ")),
+            if memory_ns.is_empty() {
+                println!("  {:<28} -", "MEMORY.md");
+            } else {
+                println!("  {:<28} found ({})", "MEMORY.md", memory_ns.join(", "));
+            }
+            // A root-level MEMORY.md is not read any more, but it is not
+            // nothing either: migration refuses to move it when both
+            // layouts exist, and a user can drop one back. Say so rather
+            // than print "-" over a file that is sitting right there.
+            for stray in ["MEMORY.md", "memory.md"]
+                .into_iter()
+                .filter(|f| workspace_dir.join(f).is_file())
+            {
+                println!("  {:<28} found (workspace root, not read)", stray);
             }
             let mut profile_names: Vec<&String> = config.session_profiles.keys().collect();
             profile_names.sort();
