@@ -768,17 +768,17 @@ mod tests {
         );
     }
 
-    /// With every base env var unset, `${APPDATA:-}/sapphire-agent/skills`
-    /// collapses to `/sapphire-agent/skills`, `${HOME:-}/Library/...`
-    /// collapses to `/Library/Application Support/sapphire-agent/skills`,
-    /// and the XDG candidate collapses to `/.local/share/sapphire-agent/
+    /// With every base env var unset but `HOME`, `${APPDATA:-}/sapphire-
+    /// agent/skills` collapses to `/sapphire-agent/skills`,
+    /// `${HOME:-}/Library/...` collapses to `<scratch>/Library/...`, and
+    /// the XDG candidate collapses to `/.local/share/sapphire-agent/
     /// skills`. The macOS one is the real danger: `/Library/Application
     /// Support` exists on every macOS install, so a client spawned
     /// without `HOME` could match it and silently resolve to a
     /// system-wide path instead of reporting nothing found. Each
-    /// candidate must be skipped because its *base variable* is unset,
-    /// not because the assembled string happens to match a known-bad
-    /// shape.
+    /// candidate must be skipped because its *base variable* is unset or
+    /// points somewhere the candidate cannot exist, not because the
+    /// assembled string happens to match a known-bad shape.
     ///
     /// **This can only actually fail on macOS.** The collapsed macOS
     /// path, `/Library/Application Support/sapphire-agent/skills`, is
@@ -799,7 +799,7 @@ mod tests {
     /// guard's meaning ("this is not macOS") on every platform, and
     /// makes the test write nothing outside its temp directory.
     #[test]
-    fn the_resolver_reports_absence_when_every_base_var_is_unset() {
+    fn the_resolver_reports_absence_when_only_a_scratch_home_is_set() {
         let Some(sh) = sh() else { return };
         let tmp = tempfile::tempdir().unwrap();
         // `HOME` is pointed at a scratch directory rather than removed:
@@ -851,8 +851,8 @@ mod tests {
         let xdg = tmp.path().join("xdg");
         // `HOME` points at a scratch directory, not the developer's real
         // home: `$HOME/Library/Application Support` must not resolve,
-        // and a shell that reasserts `HOME` from the passwd entry after
-        // `env_remove` must not be able to send the `mkdir -p` there.
+        // and a shell that reasserts `HOME` from the passwd entry must
+        // not be able to send the `mkdir -p` there.
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         let out = Command::new(sh)
@@ -873,6 +873,13 @@ mod tests {
             "stdout was:\n{stdout}"
         );
         assert!(expected.is_dir(), "resolver should have created it");
+        // Containment: the whole point of the scratch `HOME` is that
+        // nothing lands outside the tempdir, even if a shell reasserts
+        // `HOME` from passwd. Pin it rather than assume it.
+        assert!(
+            !home.join("Library").exists(),
+            "resolver wrote outside the tempdir, under {home:?}"
+        );
     }
 
     /// Blocking 1's own regression: candidate 2's *base variable*
@@ -908,7 +915,8 @@ mod tests {
         let appdata_base = tmp.path().join("appdata-never-created");
         // Same reason as above: `HOME` is a scratch directory, so a shell
         // that reasserts it from passwd cannot make the macOS candidate
-        // resolve to a real checkout.
+        // resolve to a real directory, and nothing is written outside
+        // this tempdir.
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
 
