@@ -6,18 +6,16 @@
 //! ```markdown
 //! ---
 //! unique: true                     # optional, default false
-//! variants: [Upright, Reversed]    # optional
 //! choices:
-//!   - The Fool
-//!   - The Magician
+//!   - Rock
+//!   - Paper
+//!   - Scissors
 //! ---
-//! The Major Arcana, each drawn upright or reversed.
+//! Dealt like cards: never the same one twice in a call.
 //! ```
 //!
 //! `unique: false` draws every pick independently (a coin, a die);
 //! `unique: true` deals each choice at most once per call (a card deck).
-//! `variants`, when present, gives every pick one of them independently,
-//! so a unique deck never deals the same card twice in two orientations.
 //!
 //! The file stem is the preset's name, matched ignoring case. The body is
 //! what `random_pick`'s description says about the preset, so it is
@@ -32,10 +30,7 @@ use tracing::warn;
 /// The most choices one preset or call may hold.
 pub const MAX_CHOICES: usize = 1_000;
 
-/// The most variants one preset or call may hold.
-pub const MAX_VARIANTS: usize = 16;
-
-/// The most bytes one choice or variant label may hold.
+/// The most bytes one choice label may hold.
 pub const MAX_LABEL_BYTES: usize = 120;
 
 /// The most bytes a preset body may hold. Every body goes into
@@ -50,8 +45,6 @@ pub const MAX_COUNT: usize = 100;
 struct RandomPresetMeta {
     #[serde(default)]
     unique: bool,
-    #[serde(default, deserialize_with = "labels")]
-    variants: Vec<String>,
     #[serde(deserialize_with = "labels")]
     choices: Vec<String>,
 }
@@ -77,8 +70,6 @@ fn labels<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
 pub struct RandomPool {
     /// Each choice at most once per call when true.
     pub unique: bool,
-    /// One of these is given to every pick; empty for none.
-    pub variants: Vec<String>,
     /// Never empty.
     pub choices: Vec<String>,
 }
@@ -104,7 +95,6 @@ pub fn parse_definition(name: &str, raw: &str) -> Result<RandomPreset, String> {
         serde_norway::from_str(fm).map_err(|e| format!("invalid frontmatter: {e}"))?;
     let pool = RandomPool {
         unique: meta.unique,
-        variants: meta.variants,
         choices: meta.choices,
     };
     check_pool(&pool)?;
@@ -133,15 +123,9 @@ pub fn check_pool(pool: &RandomPool) -> Result<(), String> {
             pool.choices.len()
         ));
     }
-    if pool.variants.len() > MAX_VARIANTS {
-        return Err(format!(
-            "{} variants: at most {MAX_VARIANTS}",
-            pool.variants.len()
-        ));
-    }
-    for label in pool.choices.iter().chain(&pool.variants) {
+    for label in &pool.choices {
         if label.trim().is_empty() {
-            return Err("a choice or variant is empty".to_string());
+            return Err("a choice is empty".to_string());
         }
         if label.len() > MAX_LABEL_BYTES {
             return Err(format!(
@@ -205,51 +189,25 @@ pub fn find_preset(dir: &Path, name: &str) -> Result<RandomPreset> {
         .ok_or_else(|| anyhow!("unknown random preset '{name}'. Known presets: {known:?}"))
 }
 
-/// One pick: an index into `choices`, and one into `variants` when the
-/// pool has any.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Pick {
-    pub choice: usize,
-    pub variant: Option<usize>,
-}
-
-/// Draw `count` picks from `pool`.
+/// Draw `count` picks from `pool`, as indices into its `choices`.
 ///
 /// Refuses a count of zero, one over [`MAX_COUNT`], and, for a unique
 /// pool, one larger than the pool itself.
-pub fn draw<R: Rng + ?Sized>(rng: &mut R, pool: &RandomPool, count: usize) -> Result<Vec<Pick>> {
+pub fn draw<R: Rng + ?Sized>(rng: &mut R, pool: &RandomPool, count: usize) -> Result<Vec<usize>> {
     if count == 0 || count > MAX_COUNT {
         anyhow::bail!("count {count} must be between 1 and {MAX_COUNT}");
     }
     let n = pool.choices.len();
-    let choices: Vec<usize> = if pool.unique {
-        if count > n {
-            anyhow::bail!(
-                "count {count} is more than the {n} choice(s) a unique draw can deal; \
-                 each choice is dealt at most once"
-            );
-        }
-        rand::seq::index::sample(rng, n, count).into_vec()
-    } else {
-        (0..count).map(|_| rng.random_range(0..n)).collect()
-    };
-    let v = pool.variants.len();
-    Ok(choices
-        .into_iter()
-        .map(|choice| Pick {
-            choice,
-            variant: (v > 0).then(|| rng.random_range(0..v)),
-        })
-        .collect())
-}
-
-/// One pick as the model reads it: `The Tower (Reversed)`.
-pub fn label(pool: &RandomPool, pick: Pick) -> String {
-    let choice = &pool.choices[pick.choice];
-    match pick.variant {
-        Some(v) => format!("{choice} ({})", pool.variants[v]),
-        None => choice.clone(),
+    if !pool.unique {
+        return Ok((0..count).map(|_| rng.random_range(0..n)).collect());
     }
+    if count > n {
+        anyhow::bail!(
+            "count {count} is more than the {n} choice(s) a unique draw can deal; \
+             each choice is dealt at most once"
+        );
+    }
+    Ok(rand::seq::index::sample(rng, n, count).into_vec())
 }
 
 #[cfg(test)]
@@ -258,27 +216,26 @@ mod tests {
     use rand::SeedableRng;
     use rand::rngs::StdRng;
 
-    const TAROT: &str = "---\nunique: true\nvariants: [Upright, Reversed]\nchoices:\n  - The Fool\n  - The Magician\n  - The High Priestess\n---\nThe Major Arcana.\n";
+    const HAND: &str =
+        "---\nunique: true\nchoices:\n  - Rock\n  - Paper\n  - Scissors\n---\nDealt like cards.\n";
 
     fn write(dir: &Path, name: &str, raw: &str) {
         std::fs::write(dir.join(name), raw).unwrap();
     }
 
     #[test]
-    fn parses_unique_variants_choices_and_body() {
-        let p = parse_definition("tarot", TAROT).unwrap();
-        assert_eq!(p.name, "tarot");
+    fn parses_unique_choices_and_body() {
+        let p = parse_definition("hand", HAND).unwrap();
+        assert_eq!(p.name, "hand");
         assert!(p.pool.unique);
-        assert_eq!(p.pool.variants, vec!["Upright", "Reversed"]);
-        assert_eq!(p.pool.choices.len(), 3);
-        assert_eq!(p.body, "The Major Arcana.");
+        assert_eq!(p.pool.choices, vec!["Rock", "Paper", "Scissors"]);
+        assert_eq!(p.body, "Dealt like cards.");
     }
 
     #[test]
     fn numbers_are_labels_and_defaults_apply() {
         let p = parse_definition("dice", "---\nchoices: [1, 2, 3, 4, 5, 6]\n---\n").unwrap();
         assert!(!p.pool.unique);
-        assert!(p.pool.variants.is_empty());
         assert_eq!(p.pool.choices, vec!["1", "2", "3", "4", "5", "6"]);
         assert_eq!(p.body, "");
     }
@@ -290,21 +247,15 @@ mod tests {
             ("empty choices", "---\nchoices: []\n---\n".to_string()),
             ("no choices", "---\nunique: true\n---\n".to_string()),
             ("unknown key", "---\nchoice: [a]\n---\n".to_string()),
+            (
+                "a variants key",
+                "---\nvariants: [Up, Down]\nchoices: [a]\n---\n".to_string(),
+            ),
             ("nested label", "---\nchoices: [[a]]\n---\n".to_string()),
             ("blank label", "---\nchoices: [\" \"]\n---\n".to_string()),
             (
                 "long label",
                 format!("---\nchoices: [{}]\n---\n", "L".repeat(MAX_LABEL_BYTES + 1)),
-            ),
-            (
-                "too many variants",
-                format!(
-                    "---\nvariants: [{}]\nchoices: [a]\n---\n",
-                    (0..=MAX_VARIANTS)
-                        .map(|i| i.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
             ),
             (
                 "long body",
@@ -321,14 +272,12 @@ mod tests {
 
     #[test]
     fn a_unique_draw_deals_each_choice_at_most_once() {
-        let pool = parse_definition("tarot", TAROT).unwrap().pool;
+        let pool = parse_definition("hand", HAND).unwrap().pool;
         let mut rng = StdRng::seed_from_u64(7);
         for _ in 0..50 {
-            let picks = draw(&mut rng, &pool, 3).unwrap();
-            let mut seen: Vec<usize> = picks.iter().map(|p| p.choice).collect();
+            let mut seen = draw(&mut rng, &pool, 3).unwrap();
             seen.sort();
             assert_eq!(seen, vec![0, 1, 2]);
-            assert!(picks.iter().all(|p| p.variant.is_some_and(|v| v < 2)));
         }
         assert!(draw(&mut rng, &pool, 4).is_err());
     }
@@ -337,50 +286,38 @@ mod tests {
     fn an_independent_draw_may_repeat_and_reach_every_choice() {
         let pool = RandomPool {
             unique: false,
-            variants: vec![],
             choices: vec!["Heads".into(), "Tails".into()],
         };
         let mut rng = StdRng::seed_from_u64(1);
         let picks = draw(&mut rng, &pool, MAX_COUNT).unwrap();
         assert_eq!(picks.len(), MAX_COUNT);
-        assert!(picks.iter().any(|p| p.choice == 0));
-        assert!(picks.iter().any(|p| p.choice == 1));
-        assert!(picks.iter().all(|p| p.variant.is_none()));
+        assert!(picks.contains(&0));
+        assert!(picks.contains(&1));
         assert!(draw(&mut rng, &pool, 0).is_err());
         assert!(draw(&mut rng, &pool, MAX_COUNT + 1).is_err());
     }
 
     #[test]
-    fn label_names_the_variant() {
-        let pool = parse_definition("tarot", TAROT).unwrap().pool;
-        let pick = Pick {
-            choice: 2,
-            variant: Some(1),
-        };
-        assert_eq!(label(&pool, pick), "The High Priestess (Reversed)");
-    }
-
-    #[test]
     fn the_loader_skips_bad_files_and_sorts() {
         let d = tempfile::tempdir().unwrap();
-        write(d.path(), "tarot.md", TAROT);
+        write(d.path(), "hand.md", HAND);
         write(d.path(), "broken.md", "---\nchoices: []\n---\n");
         write(d.path(), "coin.md", "---\nchoices: [Heads, Tails]\n---\n");
-        write(d.path(), "notes.txt", TAROT);
+        write(d.path(), "notes.txt", HAND);
         let names: Vec<String> = load_random_dir(d.path())
             .into_iter()
             .map(|p| p.name)
             .collect();
-        assert_eq!(names, vec!["coin", "tarot"]);
+        assert_eq!(names, vec!["coin", "hand"]);
     }
 
     #[test]
     fn find_preset_ignores_case_and_lists_known_names_when_missing() {
         let d = tempfile::tempdir().unwrap();
-        write(d.path(), "tarot.md", TAROT);
-        assert_eq!(find_preset(d.path(), "Tarot").unwrap().name, "tarot");
+        write(d.path(), "hand.md", HAND);
+        assert_eq!(find_preset(d.path(), "Hand").unwrap().name, "hand");
         let err = find_preset(d.path(), "runes").unwrap_err().to_string();
         assert!(err.contains("unknown random preset 'runes'"), "{err}");
-        assert!(err.contains("tarot"), "{err}");
+        assert!(err.contains("hand"), "{err}");
     }
 }

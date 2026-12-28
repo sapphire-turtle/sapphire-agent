@@ -906,7 +906,7 @@ system_prompt = "You are a helpful personal assistant."
 
 # ── Random pick ─────────────────────────────────────────────────────
 # Built in, with nothing to configure here: `random_pick` draws from a
-# preset (<workspace>/random/<name>.md; `init` ships coin, dice and tarot)
+# preset (<workspace>/random/<name>.md; `init` ships coin and dice)
 # or from choices given in the call. `random_config` edits the presets
 # from any room.
 

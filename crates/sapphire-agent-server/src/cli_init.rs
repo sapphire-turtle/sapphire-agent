@@ -69,10 +69,6 @@ const TEMPLATES: &[(&str, &str)] = &[
         "random/dice.md",
         include_str!("../templates/workspace/random-dice.md"),
     ),
-    (
-        "random/tarot.md",
-        include_str!("../templates/workspace/random-tarot.md"),
-    ),
 ];
 
 /// Directories created empty. The periodic-log writers fill them at their own
@@ -218,7 +214,6 @@ mod tests {
         "timer/pomodoro.md",
         "random/coin.md",
         "random/dice.md",
-        "random/tarot.md",
     ];
 
     /// The shipped preset is one the timer can start.
@@ -234,8 +229,7 @@ mod tests {
         assert_eq!(preset.steps.len(), 2);
     }
 
-    /// The shipped random presets are ones `random_pick` can draw from,
-    /// tarot as 22 cards in two orientations, dealt without repeats.
+    /// The shipped random presets are ones `random_pick` can draw from.
     #[test]
     fn the_random_presets_parse() {
         let parse = |name: &str| {
@@ -253,10 +247,6 @@ mod tests {
         let dice = parse("dice");
         assert_eq!(dice.pool.choices, vec!["1", "2", "3", "4", "5", "6"]);
         assert!(!dice.pool.unique);
-        let tarot = parse("tarot");
-        assert_eq!(tarot.pool.choices.len(), 22);
-        assert_eq!(tarot.pool.variants, vec!["Upright", "Reversed"]);
-        assert!(tarot.pool.unique);
     }
 
     #[test]

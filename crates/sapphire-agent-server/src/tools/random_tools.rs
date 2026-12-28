@@ -1,5 +1,5 @@
 //! `random_pick`: draw N times from a preset or from choices given in the
-//! call — a coin, a die, a tarot spread.
+//! call — a coin, a die, a card from a deck.
 //!
 //! Presets are `<workspace>/random/*.md` (see `crate::random_config`),
 //! edited with `random_config`. The presets are listed in the tool's own
@@ -17,8 +17,8 @@ use serde_json::json;
 use crate::config::Config;
 use crate::provider::ToolSpec;
 use crate::random_config::{
-    MAX_CHOICES, MAX_COUNT, MAX_VARIANTS, RandomPool, RandomPreset, check_pool, draw, find_preset,
-    label, load_random_dir,
+    MAX_CHOICES, MAX_COUNT, RandomPool, RandomPreset, check_pool, draw, find_preset,
+    load_random_dir,
 };
 use crate::tools::config_tools::{ConfigDir, ConfigTool};
 use crate::tools::{Tool, ToolKind, ToolSet};
@@ -31,12 +31,6 @@ const MAX_LISTED: usize = 32;
 /// One line for a preset in the description.
 fn describe_preset(p: &RandomPreset) -> String {
     let mut line = format!("- `{}`: {} choice(s)", p.name, p.pool.choices.len());
-    if !p.pool.variants.is_empty() {
-        line.push_str(&format!(
-            ", each drawn with one of [{}]",
-            p.pool.variants.join(" / ")
-        ));
-    }
     line.push_str(if p.pool.unique {
         ", unique (each choice at most once per call)"
     } else {
@@ -103,15 +97,6 @@ pub fn random_pick_spec(dir: &Path) -> ToolSpec {
                         like dealing cards. Default false (repeats allowed, like dice).",
                     "default": false
                 },
-                "variants": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": format!(
-                        "With `choices`: give every pick one of these too, independently \
-                         (e.g. [\"Upright\", \"Reversed\"]). At most {MAX_VARIANTS}."
-                    ),
-                    "maxItems": MAX_VARIANTS
-                },
                 "count": {
                     "type": "integer",
                     "description": "How many picks. Default 1. With a unique draw, at most the number of choices.",
@@ -169,7 +154,6 @@ impl Tool for RandomPickTool {
                 .unwrap_or(usize::MAX),
         };
         let choices = string_list(input, "choices")?;
-        let variants = string_list(input, "variants")?;
         let unique = match &input["unique"] {
             serde_json::Value::Null => None,
             v => Some(v.as_bool().context("'unique' must be true or false")?),
@@ -178,10 +162,10 @@ impl Tool for RandomPickTool {
             (Some(_), Some(_)) => anyhow::bail!("give `preset` or `choices`, not both"),
             (None, None) => anyhow::bail!("give a `preset` name or your own `choices`"),
             (Some(name), None) => {
-                if unique.is_some() || variants.is_some() {
+                if unique.is_some() {
                     anyhow::bail!(
-                        "`unique` and `variants` go with your own `choices`; a preset sets \
-                         its own (edit it with `random_config` to change them)"
+                        "`unique` goes with your own `choices`; a preset sets its own \
+                         (edit it with `random_config` to change it)"
                     );
                 }
                 let preset = find_preset(&self.dir, name)?;
@@ -190,7 +174,6 @@ impl Tool for RandomPickTool {
             (None, Some(choices)) => {
                 let pool = RandomPool {
                     unique: unique.unwrap_or(false),
-                    variants: variants.unwrap_or_default(),
                     choices,
                 };
                 check_pool(&pool).map_err(anyhow::Error::msg)?;
@@ -199,7 +182,7 @@ impl Tool for RandomPickTool {
         };
         // Drawn in one sync step: the thread-local RNG is not `Send`.
         let picks = draw(&mut rand::rng(), &pool, count)?;
-        let labels: Vec<String> = picks.iter().map(|p| label(&pool, *p)).collect();
+        let labels: Vec<&str> = picks.iter().map(|&i| pool.choices[i].as_str()).collect();
         let mut out = format!(
             "Drew {count} from {source}{}:\n",
             if pool.unique { ", without repeats" } else { "" }
@@ -209,7 +192,7 @@ impl Tool for RandomPickTool {
         }
         // Dice: when every pick is a plain number, the total saves the
         // model doing arithmetic it might get wrong.
-        if count > 1 && pool.variants.is_empty() {
+        if count > 1 {
             let numbers: Option<Vec<i64>> = labels.iter().map(|l| l.trim().parse().ok()).collect();
             if let Some(numbers) = numbers {
                 out.push_str(&format!("Total: {}\n", numbers.iter().sum::<i64>()));
@@ -258,7 +241,8 @@ pub(crate) async fn refresh_random_pick_spec(tool_set: &Weak<ToolSet>, dir: &Pat
 mod tests {
     use super::*;
 
-    const TAROT: &str = "---\nunique: true\nvariants: [Upright, Reversed]\nchoices: [The Fool, The Magician, The High Priestess]\n---\nThe Major Arcana.\n";
+    const HAND: &str =
+        "---\nunique: true\nchoices: [Rock, Paper, Scissors]\n---\nDealt like cards.\n";
 
     fn tool_with(files: &[(&str, &str)]) -> (tempfile::TempDir, RandomPickTool) {
         let d = tempfile::tempdir().unwrap();
@@ -272,7 +256,7 @@ mod tests {
     #[test]
     fn the_description_lists_presets_with_their_bodies() {
         let (_d, tool) = tool_with(&[
-            ("tarot.md", TAROT),
+            ("hand.md", HAND),
             ("coin.md", "---\nchoices: [Heads, Tails]\n---\n"),
         ]);
         let desc = &tool.spec().description;
@@ -280,33 +264,28 @@ mod tests {
             desc.contains("- `coin`: 2 choice(s), repeats allowed"),
             "{desc}"
         );
-        assert!(
-            desc.contains(
-                "- `tarot`: 3 choice(s), each drawn with one of [Upright / Reversed], unique"
-            ),
-            "{desc}"
-        );
-        assert!(desc.contains("The Major Arcana."), "{desc}");
+        assert!(desc.contains("- `hand`: 3 choice(s), unique"), "{desc}");
+        assert!(desc.contains("Dealt like cards."), "{desc}");
         let (_d, empty) = tool_with(&[]);
         assert!(empty.spec().description.contains("(none yet)"));
     }
 
     #[tokio::test]
-    async fn a_preset_spread_deals_distinct_cards() {
-        let (_d, tool) = tool_with(&[("tarot.md", TAROT)]);
+    async fn a_unique_preset_deals_distinct_choices() {
+        let (_d, tool) = tool_with(&[("hand.md", HAND)]);
         let out = tool
-            .execute(&json!({"preset": "Tarot", "count": 3}))
+            .execute(&json!({"preset": "Hand", "count": 3}))
             .await
             .unwrap();
         assert!(
-            out.starts_with("Drew 3 from preset 'tarot', without repeats:"),
+            out.starts_with("Drew 3 from preset 'hand', without repeats:"),
             "{out}"
         );
-        for card in ["The Fool (", "The Magician (", "The High Priestess ("] {
+        for card in ["Rock", "Paper", "Scissors"] {
             assert_eq!(out.matches(card).count(), 1, "{out}");
         }
         let err = tool
-            .execute(&json!({"preset": "tarot", "count": 4}))
+            .execute(&json!({"preset": "hand", "count": 4}))
             .await
             .unwrap_err()
             .to_string();
@@ -356,10 +335,10 @@ mod tests {
                 .to_string()
         };
         assert!(offered().await.contains("(none yet)"));
-        edit.execute(&json!({"action": "write", "name": "tarot", "content": TAROT}))
+        edit.execute(&json!({"action": "write", "name": "hand", "content": HAND}))
             .await
             .unwrap();
-        assert!(offered().await.contains("- `tarot`: 3 choice(s)"));
+        assert!(offered().await.contains("- `hand`: 3 choice(s)"));
         assert!(
             edit.execute(
                 &json!({"action": "write", "name": "bad", "content": "---\nchoices: []\n---\n"})
@@ -369,7 +348,7 @@ mod tests {
         );
         assert!(!root.join("random/bad.md").exists());
         assert!(
-            edit.execute(&json!({"action": "set_enabled", "name": "tarot", "enabled": false}))
+            edit.execute(&json!({"action": "set_enabled", "name": "hand", "enabled": false}))
                 .await
                 .is_err()
         );
@@ -377,11 +356,11 @@ mod tests {
 
     #[tokio::test]
     async fn bad_calls_are_refused() {
-        let (_d, tool) = tool_with(&[("tarot.md", TAROT)]);
+        let (_d, tool) = tool_with(&[("hand.md", HAND)]);
         for input in [
             json!({}),
-            json!({"preset": "tarot", "choices": ["a"]}),
-            json!({"preset": "tarot", "unique": false}),
+            json!({"preset": "hand", "choices": ["a"]}),
+            json!({"preset": "hand", "unique": false}),
             json!({"preset": "runes"}),
             json!({"choices": []}),
             json!({"choices": ["a"], "count": 0}),

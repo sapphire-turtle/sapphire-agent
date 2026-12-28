@@ -372,9 +372,8 @@ impl ConfigTool {
             description.push_str(
                 " A preset is what `random_pick` draws from: frontmatter `choices` (a list \
                  of labels, at most 1,000, each at most 120 bytes), `unique` (optional, \
-                 default false; true deals each choice at most once per call, like cards) \
-                 and `variants` (optional, at most 16, e.g. `[Upright, Reversed]`; every \
-                 pick also gets one of them independently). The body, at most 1,000 bytes, \
+                 default false; true deals each choice at most once per call, like cards). \
+                 The body, at most 1,000 bytes, \
                  describes the preset and is shown in `random_pick`'s description, which a \
                  `write` refreshes at once. A preset has no `enabled:` flag, so \
                  `set_enabled` is not one of this tool's actions.",
