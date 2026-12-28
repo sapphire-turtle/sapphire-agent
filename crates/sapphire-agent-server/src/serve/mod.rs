@@ -19,6 +19,7 @@ pub mod acp_permissions;
 pub mod acp_tunnel;
 pub mod avatar_ipc;
 pub mod chat_ipc;
+mod device_turn;
 
 use crate::acp_session::AcpSessionStore;
 use crate::channel::RoomInfo;
@@ -1746,13 +1747,8 @@ pub enum VoicePushError {
 
 /// Server-initiated voice push: run the LLM turn against the voice
 /// session bound to `device_id` and stream the TTS audio to the
-/// satellite subscribed via `voice/subscribe`.
-///
-/// The satellite supplied its current `room_profile` when it
-/// subscribed — that value is the authoritative reverse index, so the
-/// caller never has to duplicate it (a satellite's room_profile can
-/// only change via a fresh subscription, which atomically replaces
-/// the binding).
+/// satellite subscribed via `voice/subscribe`. See
+/// [`device_turn::run_device_turn`], which does the work.
 ///
 /// `task_name` becomes the heartbeat task identifier echoed in the
 /// `PushStart` event so the satellite can label notifications.
@@ -1762,152 +1758,17 @@ pub(crate) async fn push_voice_text_to_subscriber(
     task_name: Option<String>,
     user_text: String,
 ) -> Result<(), VoicePushError> {
-    // Look up the active subscription up front — if the satellite is
-    // offline, surface that without burning an LLM call. The map also
-    // tells us which room_profile the satellite is bound to.
-    let (room_profile, push_tx) = {
-        let subs = state.voice_subscribers.lock().await;
-        match subs.get(&device_id) {
-            Some(sub) => (sub.room_profile.clone(), sub.tx.clone()),
-            None => return Err(VoicePushError::Offline),
-        }
-    };
-    if state.config.room_profile(&room_profile).is_none() {
-        return Err(VoicePushError::NotConfigured);
-    }
-
-    // Resolve / lazily-create the device-default session for this
-    // `(device_id, room_profile)` pair under that profile's memory
-    // namespace, then pin the room_profile so `resolve_voice_pipeline`
-    // and `run_llm_turn` find the right config. See #122.
-    let namespace = state
-        .config
-        .namespace_for_room_profile(&room_profile)
-        .to_string();
-    let session_id = state
-        .device_default_session_store
-        .find_or_create_for_device(
-            &device_id,
-            &room_profile,
-            &namespace,
-            state.config.day_boundary_hour,
-        )
-        .map_err(|e| VoicePushError::Other(format!("device-default lookup: {e}")))?;
-    state
-        .session_room_profiles
-        .lock()
-        .await
-        .insert(session_id.clone(), room_profile.clone());
-
-    let pipeline = match resolve_voice_pipeline(&state, &session_id).await {
-        Ok(p) => p,
-        Err(VoicePipelineLookup::NoVoice) => return Err(VoicePushError::NoVoice),
-        Err(VoicePipelineLookup::NotConfigured) => return Err(VoicePushError::NotConfigured),
-    };
-    let voice_registry = state.voice.as_ref().ok_or(VoicePushError::NoVoice)?.clone();
-    let tts = voice_registry.tts(&pipeline.tts_provider).ok_or_else(|| {
-        VoicePushError::Other(format!(
-            "tts_provider '{}' not instantiated",
-            pipeline.tts_provider
-        ))
-    })?;
-
-    // Notify the satellite that a push is starting so it can mute the
-    // mic before the first audio chunk lands.
-    let _ = push_tx
-        .send(crate::voice::VoicePushItem::Start {
-            task: task_name.clone(),
-        })
-        .await;
-
-    // LLM turn (no SSE response channel — nobody watches this
-    // heartbeat-injected turn's tool_start/tool_end progress).
-    // Heartbeat-injected user line — synthesised by the timer pipeline,
-    // not authored by a human, so no input modality applies.
-    let injected_msg = ChatMessage {
-        role: crate::provider::Role::User,
-        parts: vec![crate::provider::ContentPart::Text(user_text.clone())],
-        input_kind: None,
-        user_id: None,
-    };
-    let outcome = run_llm_turn(
-        Arc::clone(&state),
-        session_id.clone(),
-        injected_msg,
-        Arc::new(NullProgress),
-        Some(crate::timer::TimerOrigin::Voice {
-            device_id: device_id.clone(),
-        }),
+    device_turn::run_device_turn(
+        state,
+        device_id,
+        device_turn::TurnInput::Push {
+            task_name,
+            user_text,
+            task_profile: None,
+        },
     )
-    .await;
-    let reply_text = match outcome.text {
-        Some(t) => t,
-        None => {
-            let msg = "LLM turn produced no text".to_string();
-            let _ = push_tx
-                .send(crate::voice::VoicePushItem::Error(msg.clone()))
-                .await;
-            let _ = push_tx.send(crate::voice::VoicePushItem::Done).await;
-            return Err(VoicePushError::Other(msg));
-        }
-    };
-    let _ = push_tx
-        .send(crate::voice::VoicePushItem::AssistantText(
-            reply_text.clone(),
-        ))
-        .await;
-
-    // TTS: stream chunks to the subscriber as soon as they're synthesised.
-    let (pcm_tx, mut pcm_rx) = mpsc::channel::<Vec<i16>>(32);
-    let reply_for_tts = reply_text.clone();
-    let synth_handle =
-        tokio::spawn(async move { tts.synthesize_stream(&reply_for_tts, pcm_tx).await });
-    let mut chunks_emitted = 0usize;
-    while let Some(chunk) = pcm_rx.recv().await {
-        if push_tx
-            .send(crate::voice::VoicePushItem::AudioChunk(chunk))
-            .await
-            .is_err()
-        {
-            // Satellite disconnected mid-stream; abort the synth task.
-            synth_handle.abort();
-            return Err(VoicePushError::Offline);
-        }
-        chunks_emitted += 1;
-    }
-    match synth_handle.await {
-        Ok(Ok(())) if chunks_emitted == 0 => {
-            let msg = format!("TTS provider '{}' produced no audio", pipeline.tts_provider);
-            warn!("{msg}");
-            let _ = push_tx
-                .send(crate::voice::VoicePushItem::Error(msg.clone()))
-                .await;
-            let _ = push_tx.send(crate::voice::VoicePushItem::Done).await;
-            return Err(VoicePushError::Other(msg));
-        }
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            let msg = format!("TTS synthesis failed: {e:#}");
-            error!("{msg}");
-            let _ = push_tx
-                .send(crate::voice::VoicePushItem::Error(msg.clone()))
-                .await;
-            let _ = push_tx.send(crate::voice::VoicePushItem::Done).await;
-            return Err(VoicePushError::Other(msg));
-        }
-        Err(join_err) => {
-            let msg = format!("TTS task panicked: {join_err}");
-            error!("{msg}");
-            let _ = push_tx
-                .send(crate::voice::VoicePushItem::Error(msg.clone()))
-                .await;
-            let _ = push_tx.send(crate::voice::VoicePushItem::Done).await;
-            return Err(VoicePushError::Other(msg));
-        }
-    }
-
-    let _ = push_tx.send(crate::voice::VoicePushItem::Done).await;
-    Ok(())
+    .await
+    .map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -2081,6 +1942,17 @@ pub(crate) trait TurnHost: Send + Sync {
     /// A host must return the same `AvatarTurn` for the whole turn — it
     /// carries the turn's one gesture.
     fn avatar(&self) -> Option<Arc<crate::tools::avatar_tools::AvatarTurn>> {
+        None
+    }
+
+    /// The device conversation this turn belongs to, when it is one.
+    ///
+    /// `None` by default: only a conversation turn on a device that
+    /// declared `converse` answers. `run_llm_turn` offers
+    /// `end_conversation` only when this does, and the tool reads it
+    /// through a task-local, as the avatar tools read `avatar`. A host
+    /// must return the same `DeviceTurn` for the whole turn.
+    fn device_turn(&self) -> Option<Arc<crate::tools::device_tools::DeviceTurn>> {
         None
     }
 
@@ -2386,6 +2258,11 @@ fn turn_tool_predicate(
         if crate::tools::avatar_tools::is_avatar_tool(name) {
             return has_avatar;
         }
+        // Kept here and decided by `device_tools::specialize_specs`,
+        // which knows whether this turn is a device conversation.
+        if crate::tools::device_tools::is_device_tool(name) {
+            return true;
+        }
         if name == crate::tools::ask_human::NAME {
             return has_consult;
         }
@@ -2457,6 +2334,12 @@ pub(crate) fn visible_tool_predicate(
         // speaks for. `run_llm_turn` lets them back in when the turn's
         // client declared one.
         if crate::tools::avatar_tools::is_avatar_tool(name) {
+            return false;
+        }
+
+        // Likewise `end_conversation`: a device conversation is a per-turn
+        // fact, and `run_llm_turn` lets it back in for one.
+        if crate::tools::device_tools::is_device_tool(name) {
             return false;
         }
 
@@ -2996,6 +2879,9 @@ impl TurnLoop<'_> {
                     // no avatar, which is what makes the avatar tools
                     // refuse there.
                     let avatar = progress.avatar();
+                    // And `None` on every turn that is not a device
+                    // conversation, which makes `end_conversation` refuse.
+                    let device_turn = progress.device_turn();
                     // What `tools::subagent::SubagentTool` needs to run a
                     // nested conversation, scoped around every call this
                     // round the same way the timer/ACP task-locals are —
@@ -3025,6 +2911,7 @@ impl TurnLoop<'_> {
                             let turn_ctx = Arc::clone(&turn_ctx);
                             let admin_room_profile = admin_room_profile.clone();
                             let avatar = avatar.clone();
+                            let device_turn = device_turn.clone();
                             async move {
                                 let fut = crate::tools::workspace_tools::scope_memory_namespace(
                                     ns,
@@ -3067,6 +2954,8 @@ impl TurnLoop<'_> {
                                 // is the answer the avatar tools refuse on.
                                 let fut =
                                     crate::tools::avatar_tools::scope_avatar_turn(avatar, fut);
+                                let fut =
+                                    crate::tools::device_tools::scope_device_turn(device_turn, fut);
                                 let fut = scope_turn_context(turn_ctx, fut);
                                 // Both remaining scopes have to wrap
                                 // execution too: the timer bridge reads one
@@ -3467,6 +3356,7 @@ pub(crate) async fn run_llm_turn(
         &mut tool_specs,
         avatar.as_ref().map(|a| a.caps()),
     );
+    crate::tools::device_tools::specialize_specs(&mut tool_specs, progress.device_turn().is_some());
     // The client's own tools for this session go after the shared ones, and
     // are not subject to `visible_tool_predicate`, which is about the
     // shared set's host tools.
@@ -7238,6 +7128,20 @@ mod tests {
             assert!(!names.contains(&"set_expression".to_string()), "{names:?}");
             assert!(!names.contains(&"play_action".to_string()), "{names:?}");
             assert!(!names.contains(&"set_pose".to_string()), "{names:?}");
+        }
+    }
+
+    /// Likewise `end_conversation`: only a device conversation turn offers
+    /// it, so the channels (which use this predicate alone) never see it.
+    #[test]
+    fn end_conversation_is_hidden_on_every_path() {
+        for bits in 0..32u8 {
+            let f = |i: u8| bits & (1 << i) != 0;
+            let visible = visible_tool_predicate(f(0), f(1), f(2), f(3), f(4));
+            assert!(
+                !visible(crate::tools::device_tools::END_CONVERSATION),
+                "visible for flags {bits:05b}"
+            );
         }
     }
 

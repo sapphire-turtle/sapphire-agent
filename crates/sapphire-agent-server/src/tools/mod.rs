@@ -8,6 +8,7 @@ pub mod builtin_tools;
 pub mod client_exec;
 pub mod client_tools;
 pub mod config_tools;
+pub mod device_tools;
 pub mod policy;
 pub mod session_tools;
 pub mod skill_tools;

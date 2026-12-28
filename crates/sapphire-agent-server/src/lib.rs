@@ -960,6 +960,11 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
             tool_set
                 .register_tool(Box::new(tools::avatar_tools::SetPoseTool))
                 .await;
+            // Likewise `end_conversation`, offered only to a conversation
+            // turn on a desk device (see `tools::device_tools`).
+            tool_set
+                .register_tool(Box::new(tools::device_tools::EndConversationTool))
+                .await;
 
             // ── ACP session store (sessions/<namespace>/acp/) ───────────────
             // Separate from `cross_device_session_store`: ACP is an
