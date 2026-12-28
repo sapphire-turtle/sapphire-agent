@@ -76,7 +76,9 @@ pub fn match_wake(text: &str, names: &[String]) -> Option<WakeMatch> {
     }
     let (start, len) = best?;
     let end_byte = mapped[start + len - 1].2;
-    let rest = text[end_byte..].trim_start_matches(is_dropped).to_string();
+    let rest = text[end_byte..]
+        .trim_start_matches(|c| normalize_char(c).is_none())
+        .to_string();
     Some(WakeMatch { rest })
 }
 
@@ -119,6 +121,13 @@ mod tests {
     fn mid_sentence_mention_still_wakes_with_text_after() {
         let m = match_wake("サフィーナって名前いいよね", &names(&["さふぃーな"])).unwrap();
         assert_eq!(m.rest, "って名前いいよね");
+    }
+
+    #[test]
+    fn fullwidth_punctuation_is_trimmed_from_rest() {
+        let n = names(&["さふぃーな", "saphina"]);
+        assert_eq!(match_wake("サフィーナ，", &n).unwrap().rest, "");
+        assert_eq!(match_wake("Saphina，what", &n).unwrap().rest, "what");
     }
 
     #[test]
