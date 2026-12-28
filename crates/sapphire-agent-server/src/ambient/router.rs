@@ -6,6 +6,7 @@
 //! changes what a segment *means*, and a decision point introduced later
 //! would have to be threaded through the whole pipeline.
 
+#[cfg(test)]
 use super::ingest::Segment;
 
 /// What a device is currently doing, as tracked by `ConversationTracker`.
@@ -29,6 +30,7 @@ pub enum Disposition {
 /// safety property the explicit flag exists for: the agent must never
 /// answer something said six hours ago because the recording of it just
 /// arrived.
+#[cfg(test)]
 pub fn route(seg: &Segment, state: DeviceState) -> Disposition {
     route_live(seg.live, state)
 }

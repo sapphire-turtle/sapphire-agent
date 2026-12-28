@@ -60,6 +60,7 @@ impl ConversationTracker {
         }
     }
 
+    #[cfg(test)]
     pub fn state(&self) -> DeviceState {
         self.state
     }

@@ -6547,7 +6547,7 @@ mod tests {
                 break;
             }
         }
-        kinds.dedup();
+        kinds.dedup_by(|a, b| a == b && *a == "audio_chunk");
         assert_eq!(
             kinds,
             [
