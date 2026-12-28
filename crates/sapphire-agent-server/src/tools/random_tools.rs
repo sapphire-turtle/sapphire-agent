@@ -64,8 +64,8 @@ pub fn random_pick_spec(dir: &Path) -> ToolSpec {
     };
     let description = format!(
         "Draw at random, `count` times: from a preset by `preset`, or from your own \
-         `choices`. Use this whenever the user asks for a coin flip, a dice roll, a tarot \
-         reading, a lottery or any random choice — never make the result up yourself. \
+         `choices`. Use this whenever the user asks for a coin flip, a dice roll, a lottery \
+         or any random choice — never make the result up yourself. \
          The result is for your eyes only: relay every pick to the user in your reply. \
          Presets are the Markdown files under <workspace>/random/, edited with \
          `random_config`. Presets:\n{listing}"
