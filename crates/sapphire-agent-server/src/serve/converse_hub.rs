@@ -160,6 +160,10 @@ impl TurnSummary {
     }
 }
 
+/// How long a device's full stream may hold up the hub before its
+/// events are dropped.
+const DELIVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// The error a panicked turn resolves its push with.
 const PANICKED: &str = "device turn panicked";
 
@@ -170,7 +174,8 @@ pub(crate) struct ConverseHub {
     /// [`bind`](Self::bind) / [`spawn`](Self::spawn) in production.
     runner: OnceLock<Arc<dyn DeviceTurnRunner>>,
     /// Never held across an `.await`; device events are sent after it
-    /// is released, so one slow device cannot stall the others.
+    /// is released. A device that stops reading its stream can hold up
+    /// the hub loop for at most [`DELIVER_TIMEOUT`] per batch of events.
     devices: Mutex<HashMap<String, Device>>,
     next_turn: AtomicU64,
 }
@@ -431,8 +436,17 @@ impl ConverseHub {
             return;
         };
         for item in items {
-            if tx.send(item).await.is_err() {
-                return;
+            match tx.send_timeout(item, DELIVER_TIMEOUT).await {
+                Ok(()) => {}
+                Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
+                    // The rest would wait just as long: drop them too.
+                    warn!(
+                        "voice stream of device {device_id} is not being read; \
+                         dropping conversation events"
+                    );
+                    return;
+                }
+                Err(mpsc::error::SendTimeoutError::Closed(_)) => return,
             }
         }
     }
@@ -1242,6 +1256,35 @@ mod tests {
         assert_eq!(take(&mut rx, 2).await, vec!["conversation_started", "wake"]);
         h.no_turn();
         assert_eq!(h.hub.tracker_state("ghost"), None);
+    }
+
+    /// A device that stops reading its stream holds up the hub loop for
+    /// a bounded time only; the next device still hears its wake.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_device_does_not_block_the_others() {
+        let h = harness();
+        let (stalled_tx, _stalled_rx) = mpsc::channel(1);
+        stalled_tx.try_send(VoicePushItem::Thinking).unwrap();
+        h.stub
+            .subs
+            .lock()
+            .unwrap()
+            .insert(DEV.into(), (stalled_tx, true));
+        let (tx, mut other) = mpsc::channel(8);
+        h.stub
+            .subs
+            .lock()
+            .unwrap()
+            .insert("desk-2".into(), (tx, true));
+        let (live_tx, live_rx) = mpsc::channel(8);
+        h.hub.spawn(Weak::new(), live_rx);
+        live_tx.send(live(DEV, "サフィーナ")).await.unwrap();
+        live_tx.send(live("desk-2", "サフィーナ")).await.unwrap();
+        let got = tokio::time::timeout(StdDuration::from_secs(30), other.recv()).await;
+        assert!(
+            matches!(got, Ok(Some(VoicePushItem::ConversationStarted))),
+            "{got:?}"
+        );
     }
 
     #[tokio::test]
