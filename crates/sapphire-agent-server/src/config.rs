@@ -469,6 +469,27 @@ impl ConverseConfig {
     }
 }
 
+impl AmbientConfig {
+    /// Conversation is live: `[ambient]` is on (so live transcripts flow
+    /// and the conversation hub ticks) and a wake name is set. The one
+    /// condition the hub, `voice/converse|interrupt` and the startup
+    /// wiring all go by.
+    pub fn conversation_enabled(&self) -> bool {
+        self.enabled && self.converse.enabled()
+    }
+
+    /// The conversation config in force: `[ambient.converse]` when
+    /// [`conversation_enabled`](Self::conversation_enabled), otherwise
+    /// the default, which is off.
+    pub fn live_converse(&self) -> ConverseConfig {
+        if self.conversation_enabled() {
+            self.converse.clone()
+        } else {
+            ConverseConfig::default()
+        }
+    }
+}
+
 fn default_audio_retention_days() -> u32 {
     7
 }
@@ -3819,6 +3840,23 @@ wake_names = ["さふぃーな", "saphina"]
         .unwrap();
         assert!(cfg.converse.enabled());
         assert_eq!(cfg.converse.wake_names, vec!["さふぃーな", "saphina"]);
+        // `[ambient]` itself is off, so conversation is not live.
+        assert!(!cfg.conversation_enabled());
+        assert!(!cfg.live_converse().enabled());
+    }
+
+    #[test]
+    fn conversation_is_live_only_with_ambient_on_and_a_wake_name() {
+        let cfg: crate::config::AmbientConfig = toml::from_str(
+            r#"
+enabled = true
+[converse]
+wake_names = ["さふぃーな"]
+"#,
+        )
+        .unwrap();
+        assert!(cfg.conversation_enabled());
+        assert_eq!(cfg.live_converse().wake_names, vec!["さふぃーな"]);
     }
 
     #[test]

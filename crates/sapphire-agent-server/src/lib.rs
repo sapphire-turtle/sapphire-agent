@@ -948,7 +948,7 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                 tokio::sync::mpsc::Receiver<ambient::worker::LiveUtterance>,
             > = None;
             if let Some(mut runtime) = ambient_runtime {
-                if config.ambient.converse.enabled() {
+                if config.ambient.conversation_enabled() {
                     let (tx, rx) = tokio::sync::mpsc::channel(config.ambient.max_queue);
                     runtime.set_converse_sink(tx);
                     converse_rx = Some(rx);

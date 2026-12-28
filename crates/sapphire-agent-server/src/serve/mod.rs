@@ -222,7 +222,7 @@ impl ServeState {
         subagent_cache: Option<Arc<SubagentCache>>,
         background: Arc<crate::background::BackgroundTasks>,
     ) -> Self {
-        let converse_hub = converse_hub::ConverseHub::new(config.ambient.converse.clone());
+        let converse_hub = converse_hub::ConverseHub::new(config.ambient.live_converse());
         Self {
             config,
             registry,
@@ -1370,7 +1370,7 @@ async fn converse_refusal(
     req_id: &Value,
     device_id: &str,
 ) -> Option<axum::response::Response> {
-    if !(state.config.ambient.enabled && state.config.ambient.converse.enabled()) {
+    if !state.config.ambient.conversation_enabled() {
         return Some(
             error_response(req_id.clone(), -32602, "conversation is not enabled").into_response(),
         );
@@ -4366,7 +4366,7 @@ rooms    = []
                 .expect("test subagent_cache fixture should open"),
         );
 
-        let converse_hub = converse_hub::ConverseHub::new(config.ambient.converse.clone());
+        let converse_hub = converse_hub::ConverseHub::new(config.ambient.live_converse());
         Arc::new(Self {
             config,
             registry: Arc::new(registry),
@@ -6236,7 +6236,10 @@ mod tests {
             StubProvider::new(Vec::new()),
             crate::config::ToolRounds::default(),
             DEFAULT_TEST_ACP_KEEPALIVE_SECS,
-            |config| config.ambient.converse.wake_names = vec!["サフィーナ".into()],
+            |config| {
+                config.ambient.enabled = true;
+                config.ambient.converse.wake_names = vec!["サフィーナ".into()];
+            },
         );
         let device_id = state
             .device_auth
@@ -6419,6 +6422,47 @@ mod tests {
             assert_eq!(v["error"]["code"], -32602, "{v}");
             assert_eq!(v["error"]["message"], "conversation is not enabled", "{v}");
         }
+    }
+
+    /// Wake names alone do not make conversation live: with `[ambient]`
+    /// off nothing ticks a conversation to its end, so none may open.
+    #[tokio::test]
+    async fn a_push_opens_no_conversation_when_ambient_is_off() {
+        let state =
+            device_turn::tests::voice_state_with(vec![device_turn::tests::reply("ok")], |config| {
+                config.ambient.enabled = false;
+                config.ambient.converse.wake_names = vec!["さふぃーな".into()];
+            })
+            .0;
+        let device_id = fixture_device_id(&state).await;
+        let mut rx = register(&state, &device_id, true).await;
+        assert!(
+            push_voice_text_to_subscriber(
+                Arc::clone(&state),
+                device_id.clone(),
+                None,
+                "timer fired".into(),
+            )
+            .await
+            .is_ok()
+        );
+        let mut items = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            if !matches!(item, crate::voice::VoicePushItem::AudioChunk(_)) {
+                items.push(item);
+            }
+        }
+        assert!(
+            matches!(items.last(), Some(crate::voice::VoicePushItem::Done)),
+            "{items:?}"
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|i| matches!(i, crate::voice::VoicePushItem::ConversationStarted)),
+            "{items:?}"
+        );
+        assert_eq!(state.converse_hub.tracker_state(&device_id), None);
     }
 
     fn ingest_request(segment: &str) -> axum::http::Request<axum::body::Body> {
