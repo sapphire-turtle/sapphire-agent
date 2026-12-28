@@ -375,8 +375,10 @@ impl ConfigTool {
                  default false; true deals each choice at most once per call, like cards). \
                  The body, at most 1,000 bytes, \
                  describes the preset and is shown in `random_pick`'s description, which a \
-                 `write` refreshes at once. A preset has no `enabled:` flag, so \
-                 `set_enabled` is not one of this tool's actions.",
+                 `write` refreshes at once. Every preset is listed in \
+                 `random_pick`'s own description, at most 32 of them and the rest as a \
+                 count. A preset has no `enabled:` flag, so `set_enabled` is not one of \
+                 this tool's actions.",
             );
         } else {
             description.push_str(

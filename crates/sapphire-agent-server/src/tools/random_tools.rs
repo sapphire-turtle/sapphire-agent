@@ -147,11 +147,10 @@ impl Tool for RandomPickTool {
     async fn execute(&self, input: &serde_json::Value) -> Result<String> {
         let count = match &input["count"] {
             serde_json::Value::Null => 1,
-            v => v
-                .as_u64()
-                .context("'count' must be a positive integer")?
-                .try_into()
-                .unwrap_or(usize::MAX),
+            v => {
+                let n = v.as_u64().context("'count' must be a positive integer")?;
+                u64::try_into(n).map_err(|_| anyhow::anyhow!("'count' is too large"))?
+            }
         };
         let choices = string_list(input, "choices")?;
         let unique = match &input["unique"] {
@@ -369,5 +368,33 @@ mod tests {
         ] {
             assert!(tool.execute(&input).await.is_err(), "{input} was accepted");
         }
+    }
+
+    /// Past `MAX_LISTED` the description keeps the first 32 and names the rest
+    /// as a count, so a growing workspace cannot bloat every turn's spec.
+    #[test]
+    fn the_listing_truncates_past_the_cap() {
+        let files: Vec<(String, String)> = (0..(MAX_LISTED + 3))
+            .map(|i| (format!("p{i:02}.md"), HAND.to_string()))
+            .collect();
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(n, c)| (n.as_str(), c.as_str()))
+            .collect();
+        let (_d, tool) = tool_with(&refs);
+        let desc = tool.spec().description.to_string();
+        assert!(desc.contains("- `p00`:"), "{desc}");
+        assert!(
+            desc.contains(&format!("- `p{:02}`:", MAX_LISTED - 1)),
+            "{desc}"
+        );
+        assert!(
+            !desc.contains(&format!("- `p{:02}`:", MAX_LISTED)),
+            "preset {MAX_LISTED} should not be listed: {desc}"
+        );
+        assert!(
+            desc.contains("... and 3 more") || desc.contains("\u{2026} and 3 more"),
+            "{desc}"
+        );
     }
 }
