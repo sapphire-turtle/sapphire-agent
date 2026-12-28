@@ -423,6 +423,50 @@ pub struct AmbientConfig {
     /// Inference threads for the embedding model.
     #[serde(default = "default_embedding_num_threads")]
     pub embedding_num_threads: i32,
+    /// Server-side wake word and live conversation (`[ambient.converse]`).
+    #[serde(default)]
+    pub converse: ConverseConfig,
+}
+
+/// `[ambient.converse]`: wake names and conversation limits for devices
+/// that hold `voice/subscribe` with `converse: true`. With `wake_names`
+/// empty every device stays idle.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConverseConfig {
+    /// Names that wake a device (any script; matching is the tracker's job).
+    #[serde(default)]
+    pub wake_names: Vec<String>,
+    /// Phrases that end a conversation.
+    #[serde(default = "default_end_phrases")]
+    pub end_phrases: Vec<String>,
+    /// Seconds of silence after which a conversation ends. Must be > 0.
+    #[serde(default = "default_converse_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+}
+
+fn default_end_phrases() -> Vec<String> {
+    vec!["おしまい".to_string()]
+}
+fn default_converse_idle_timeout_secs() -> u64 {
+    20
+}
+
+impl Default for ConverseConfig {
+    fn default() -> Self {
+        Self {
+            wake_names: Vec::new(),
+            end_phrases: default_end_phrases(),
+            idle_timeout_secs: default_converse_idle_timeout_secs(),
+        }
+    }
+}
+
+impl ConverseConfig {
+    /// Conversation is on only when at least one wake name is configured.
+    pub fn enabled(&self) -> bool {
+        !self.wake_names.is_empty()
+    }
 }
 
 fn default_audio_retention_days() -> u32 {
@@ -466,6 +510,7 @@ impl Default for AmbientConfig {
             embedding_model_dir: None,
             vad_threshold: default_vad_threshold(),
             embedding_num_threads: default_embedding_num_threads(),
+            converse: ConverseConfig::default(),
         }
     }
 }
@@ -1706,6 +1751,9 @@ api_key = "test"
                     "voice.wake_word_model = '{path}' is not an existing file"
                 ));
             }
+        }
+        if self.ambient.converse.idle_timeout_secs == 0 {
+            errors.push("ambient.converse.idle_timeout_secs must be greater than 0".to_string());
         }
         for (vp_name, vp) in &self.voice_pipelines {
             if !self.stt_providers.contains_key(&vp.stt_provider) {
@@ -3749,6 +3797,48 @@ keepalive_secs = 0
         assert_eq!(cfg.promote_after_days, 2);
         assert_eq!(cfg.max_queue, 1000);
         assert!(cfg.cache_dir.is_none());
+    }
+
+    #[test]
+    fn ambient_converse_defaults_when_absent() {
+        let cfg: crate::config::AmbientConfig = toml::from_str("enabled = true").unwrap();
+        assert!(cfg.converse.wake_names.is_empty());
+        assert_eq!(cfg.converse.end_phrases, vec!["おしまい".to_string()]);
+        assert_eq!(cfg.converse.idle_timeout_secs, 20);
+        assert!(!cfg.converse.enabled());
+    }
+
+    #[test]
+    fn ambient_converse_parses_wake_names() {
+        let cfg: crate::config::AmbientConfig = toml::from_str(
+            r#"
+[converse]
+wake_names = ["さふぃーな", "saphina"]
+"#,
+        )
+        .unwrap();
+        assert!(cfg.converse.enabled());
+        assert_eq!(cfg.converse.wake_names, vec!["さふぃーな", "saphina"]);
+    }
+
+    #[test]
+    fn ambient_converse_rejects_zero_idle_timeout() {
+        let cfg = parse(
+            r#"
+[anthropic]
+api_key = "test"
+
+[ambient.converse]
+idle_timeout_secs = 0
+"#,
+        );
+        let errors = cfg.validate_profiles();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("ambient.converse.idle_timeout_secs")),
+            "got: {errors:?}"
+        );
     }
 
     #[test]

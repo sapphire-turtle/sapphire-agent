@@ -650,6 +650,14 @@ system_prompt = "You are a helpful personal assistant."
 # vad_threshold         = 0.5
 # embedding_num_threads = 2
 #
+# # Server-side wake word and live conversation. Only devices holding
+# # `voice/subscribe` with `converse: true` are affected; with no
+# # wake_names every device stays idle.
+# [ambient.converse]
+# wake_names        = ["さふぃーな", "saphina"]
+# end_phrases       = ["おしまい"]   # default
+# idle_timeout_secs = 20            # default; must be > 0
+#
 # Reference audio for a *named* speaker lives inside the workspace at
 # `voices/<name>/*.wav` — drop a clean sample there and restart (or
 # just wait for auto-enrolment + `speaker_promote`, see below).
