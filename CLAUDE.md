@@ -11,6 +11,7 @@ This workspace ships six crates and uses **conventional-commit scopes** to route
 | `(desktop)` | `desktop/` (bevy GUI client, which runs the CLI too) |
 | `(gui)` | `crates/sapphire-agent-gui/` (the bevy + egui GUI shared by the desktop and a future mobile app) |
 | `(rpc)` | `crates/sapphire-agent-core/` (local IPC chat protocol + client, shared by `chat` and the desktop) |
+| `(stackchan)` | `stackchan/` (CoreS3 + StackChan Body desk companion firmware, nested workspace, not released) |
 | `(core)` | retired with `crates/sapphire-agent-client/` (#278); still skipped by `cliff.toml` |
 | unscoped, or `(agent)` / `(messages)` / `(voice)` / `(serve)` / `(channel)` / `(matrix)` / `(discord)` / `(sessions)` / `(chat)` / `(timer)` / `(heartbeat)` / `(memory)` / `(image-cache)` / `(api)` / `(tools)` / `(search)` / `(fts)` / `(mcp)` / `(features)` / `(workspace)` / `(deps)` | the agent: `crates/sapphire-agent-server/`, `crates/sapphire-agent-cli/` and `headless/`; `(cli)` / `(call)` / `(headless)` too |
 | `(release)`, `(release-plz)`, `(fmt)`, `(ci)`, `(test)` | infrastructure — workspace-wide, no semver impact intended |
@@ -61,7 +62,7 @@ So `cargo build --workspace` links and tests on Linux, macOS and Windows; CI's `
 `cliff.toml` skips commits whose scope is in this list:
 
 ```
-desktop | rpc | core | gui | release | release-plz | fmt | ci | test | deps
+desktop | rpc | core | gui | release | release-plz | fmt | ci | test | deps | stackchan
 ```
 
 - **Sibling crate scope, new addition**: extend the alternation in `cliff.toml` → `[[git.commit_parsers]] message = '^[a-z]+\\((…)\\):'` at the same time as the first commit using it. Otherwise the first such commit will pollute the agent changelog.
