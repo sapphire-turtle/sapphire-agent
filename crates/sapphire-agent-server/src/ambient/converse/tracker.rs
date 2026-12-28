@@ -47,6 +47,16 @@ pub struct ConversationTracker {
     last_activity: Option<DateTime<Utc>>,
     turn_in_flight: bool,
     echo_window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    /// When the last turn's reply audio finishes playing on the device;
+    /// taken by the turn's `on_turn_done`.
+    playback_end: Option<DateTime<Utc>>,
+}
+
+/// When reply audio that started playing at `first_chunk_at` finishes:
+/// the device plays it in real time, however fast it was sent.
+fn playback_end(first_chunk_at: DateTime<Utc>, samples: usize) -> DateTime<Utc> {
+    let ms = samples as i64 * 1000 / REPLY_SAMPLE_RATE;
+    first_chunk_at + Duration::milliseconds(ms)
 }
 
 impl ConversationTracker {
@@ -57,6 +67,7 @@ impl ConversationTracker {
             last_activity: None,
             turn_in_flight: false,
             echo_window: None,
+            playback_end: None,
         }
     }
 
@@ -111,17 +122,20 @@ impl ConversationTracker {
         vec![TrackerEvent::Enqueue(u)]
     }
 
+    /// The turn about to be reported done sent `samples` of reply audio,
+    /// the first at `first_chunk_at`.
     pub fn on_reply_audio(&mut self, first_chunk_at: DateTime<Utc>, samples: usize) {
-        let ms = samples as i64 * 1000 / REPLY_SAMPLE_RATE;
-        self.echo_window = Some((
-            first_chunk_at,
-            first_chunk_at + Duration::milliseconds(ms) + ECHO_TAIL,
-        ));
+        let end = playback_end(first_chunk_at, samples);
+        self.echo_window = Some((first_chunk_at, end + ECHO_TAIL));
+        self.playback_end = Some(end);
     }
 
+    /// A turn finished sending. The idle clock starts when its reply
+    /// finishes playing, not when the last chunk was sent.
     pub fn on_turn_done(&mut self, now: DateTime<Utc>, was_push: bool) -> Vec<TrackerEvent> {
         self.turn_in_flight = false;
-        self.last_activity = Some(now);
+        let played = self.playback_end.take();
+        self.last_activity = Some(played.map_or(now, |end| end.max(now)));
         if was_push && self.state == DeviceState::Idle {
             self.state = DeviceState::Conversing;
             return vec![TrackerEvent::ConversationStarted];
@@ -326,6 +340,21 @@ mod tests {
         assert!(t.on_tick(t0() + secs(79)).is_empty());
         assert_eq!(
             t.on_tick(t0() + secs(80)),
+            vec![TrackerEvent::ConversationEnded]
+        );
+    }
+
+    #[test]
+    fn idle_clock_counts_from_the_end_of_playback() {
+        let mut t = woken();
+        t.set_turn_in_flight(true);
+        // A minute of reply audio, sent in a burst well before it plays out.
+        t.on_reply_audio(t0() + secs(1), 60 * 16_000);
+        assert!(t.on_turn_done(t0() + secs(5), false).is_empty());
+        assert!(t.on_tick(t0() + secs(25)).is_empty());
+        assert!(t.on_tick(t0() + secs(80)).is_empty());
+        assert_eq!(
+            t.on_tick(t0() + secs(81)),
             vec![TrackerEvent::ConversationEnded]
         );
     }
