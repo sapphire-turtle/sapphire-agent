@@ -768,17 +768,17 @@ mod tests {
         );
     }
 
-    /// With every base env var unset, `${APPDATA:-}/sapphire-agent/skills`
-    /// collapses to `/sapphire-agent/skills`, `${HOME:-}/Library/...`
-    /// collapses to `/Library/Application Support/sapphire-agent/skills`,
-    /// and the XDG candidate collapses to `/.local/share/sapphire-agent/
+    /// With every base env var unset but `HOME`, `${APPDATA:-}/sapphire-
+    /// agent/skills` collapses to `/sapphire-agent/skills`,
+    /// `${HOME:-}/Library/...` collapses to `<scratch>/Library/...`, and
+    /// the XDG candidate collapses to `/.local/share/sapphire-agent/
     /// skills`. The macOS one is the real danger: `/Library/Application
     /// Support` exists on every macOS install, so a client spawned
     /// without `HOME` could match it and silently resolve to a
     /// system-wide path instead of reporting nothing found. Each
-    /// candidate must be skipped because its *base variable* is unset,
-    /// not because the assembled string happens to match a known-bad
-    /// shape.
+    /// candidate must be skipped because its *base variable* is unset or
+    /// points somewhere the candidate cannot exist, not because the
+    /// assembled string happens to match a known-bad shape.
     ///
     /// **This can only actually fail on macOS.** The collapsed macOS
     /// path, `/Library/Application Support/sapphire-agent/skills`, is
@@ -788,15 +788,34 @@ mod tests {
     /// not the guard this test is pinning is even present. Do not read
     /// a green run of this test on non-macOS CI as coverage of the
     /// thing it is named for.
+    ///
+    /// `HOME` is set to a scratch directory rather than removed. The
+    /// guard under test is `-n "${HOME:-}"`, and removing the variable
+    /// does not reliably remove it from the child: `/bin/sh` on macOS is
+    /// bash in POSIX mode, which re-establishes `HOME` from the passwd
+    /// entry, so the macOS branch ran against the developer's real home
+    /// and — in the create-or-resolve script — `mkdir -p`'d into it.
+    /// Pointing `HOME` somewhere the candidate cannot exist keeps the
+    /// guard's meaning ("this is not macOS") on every platform, and
+    /// makes the test write nothing outside its temp directory.
     #[test]
-    fn the_resolver_reports_absence_when_every_base_var_is_unset() {
+    fn the_resolver_reports_absence_when_only_a_scratch_home_is_set() {
         let Some(sh) = sh() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        // `HOME` is pointed at a scratch directory rather than removed:
+        // see the note above. The candidate then collapses to a path
+        // under that directory, which cannot exist, so the macOS branch
+        // is skipped for the same reason it is skipped when `HOME` is
+        // unset — without the risk of a shell that reasserts `HOME`
+        // from passwd picking the developer's real home.
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
         let out = Command::new(sh)
             .arg("-c")
             .arg(RESOLVE_AND_INDEX_SH)
             .env_remove("SAPPHIRE_AGENT_SKILLS_DIR")
             .env_remove("APPDATA")
-            .env_remove("HOME")
+            .env("HOME", &home)
             .env_remove("XDG_DATA_HOME")
             .output()
             .unwrap();
@@ -830,12 +849,18 @@ mod tests {
         let Some(sh) = sh() else { return };
         let tmp = tempfile::tempdir().unwrap();
         let xdg = tmp.path().join("xdg");
+        // `HOME` points at a scratch directory, not the developer's real
+        // home: `$HOME/Library/Application Support` must not resolve,
+        // and a shell that reasserts `HOME` from the passwd entry must
+        // not be able to send the `mkdir -p` there.
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
         let out = Command::new(sh)
             .arg("-c")
             .arg(RESOLVE_OR_CREATE_SH)
             .env_remove("SAPPHIRE_AGENT_SKILLS_DIR")
             .env_remove("APPDATA")
-            .env_remove("HOME")
+            .env("HOME", &home)
             .env("XDG_DATA_HOME", &xdg)
             .output()
             .unwrap();
@@ -848,6 +873,13 @@ mod tests {
             "stdout was:\n{stdout}"
         );
         assert!(expected.is_dir(), "resolver should have created it");
+        // Containment: the whole point of the scratch `HOME` is that
+        // nothing lands outside the tempdir, even if a shell reasserts
+        // `HOME` from passwd. Pin it rather than assume it.
+        assert!(
+            !home.join("Library").exists(),
+            "resolver wrote outside the tempdir, under {home:?}"
+        );
     }
 
     /// Blocking 1's own regression: candidate 2's *base variable*
@@ -869,7 +901,9 @@ mod tests {
     /// `env_remove`/`env`, which would make a strict path comparison
     /// against an `env`-supplied `HOME` flaky on a Windows/Git-Bash
     /// host — `resolve_or_create_falls_back_to_xdg_when_home_is_unset`
-    /// above avoids the same trap the same way.
+    /// above avoids the same trap the same way. Both scripts here are
+    /// given a scratch `HOME` for that reason, so neither can reach the
+    /// developer's real home.
     #[test]
     fn both_resolvers_agree_when_a_base_var_is_set_but_its_path_is_absent() {
         let Some(sh) = sh() else { return };
@@ -879,13 +913,19 @@ mod tests {
         std::fs::create_dir_all(&real).unwrap();
         // Set, but nothing was ever created under it.
         let appdata_base = tmp.path().join("appdata-never-created");
+        // Same reason as above: `HOME` is a scratch directory, so a shell
+        // that reasserts it from passwd cannot make the macOS candidate
+        // resolve to a real directory, and nothing is written outside
+        // this tempdir.
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
 
         let index_out = Command::new(sh)
             .arg("-c")
             .arg(RESOLVE_AND_INDEX_SH)
             .env_remove("SAPPHIRE_AGENT_SKILLS_DIR")
             .env("APPDATA", &appdata_base)
-            .env_remove("HOME")
+            .env("HOME", &home)
             .env("XDG_DATA_HOME", &xdg)
             .output()
             .unwrap();
@@ -897,7 +937,7 @@ mod tests {
             .arg(RESOLVE_OR_CREATE_SH)
             .env_remove("SAPPHIRE_AGENT_SKILLS_DIR")
             .env("APPDATA", &appdata_base)
-            .env_remove("HOME")
+            .env("HOME", &home)
             .env("XDG_DATA_HOME", &xdg)
             .output()
             .unwrap();
