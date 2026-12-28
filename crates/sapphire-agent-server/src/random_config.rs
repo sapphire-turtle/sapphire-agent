@@ -297,6 +297,63 @@ mod tests {
         assert!(draw(&mut rng, &pool, MAX_COUNT + 1).is_err());
     }
 
+    /// The bound no other test reaches: a pool larger than `MAX_CHOICES` is
+    /// refused, and the refusal names both numbers. Without this the branch
+    /// in `check_pool` is dead as far as the tests are concerned, and a
+    /// future change to the bound would land silently.
+    #[test]
+    fn a_pool_over_max_choices_is_refused() {
+        let pool = RandomPool {
+            unique: false,
+            choices: (0..=MAX_CHOICES).map(|i| format!("n{i}")).collect(),
+        };
+        // The bound itself, so the test still bites when the constant moves.
+        assert_eq!(pool.choices.len(), MAX_CHOICES + 1);
+        let err = check_pool(&pool).unwrap_err();
+        assert!(
+            err.contains(&format!(
+                "{} choices: at most {MAX_CHOICES}",
+                MAX_CHOICES + 1
+            )),
+            "{err}"
+        );
+
+        // The count in the message is the pool's own, not the bound's: an
+        // over-large pool that is also mislabelled must still report the
+        // count, or the message stops being a diagnosis.
+        let over = RandomPool {
+            unique: false,
+            choices: std::iter::once("".to_string())
+                .chain((0..MAX_CHOICES).map(|i| format!("n{i}")))
+                .collect(),
+        };
+        let err = check_pool(&over).unwrap_err();
+        assert!(
+            err.contains(&format!("{} choices:", over.choices.len())),
+            "{err}"
+        );
+
+        // One under the bound is accepted, so the refusal is the bound and
+        // not something else about the pool.
+        let at_bound = RandomPool {
+            unique: false,
+            choices: (0..MAX_CHOICES).map(|i| format!("n{i}")).collect(),
+        };
+        check_pool(&at_bound).unwrap();
+
+        // A preset file is held to the same bound, not just a call's own
+        // choices: `parse_definition` runs `check_pool` before it returns.
+        let raw = format!(
+            "---\nchoices: [{}]\n---\n",
+            (0..=MAX_CHOICES)
+                .map(|i| format!("n{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let err = parse_definition("huge", &raw).unwrap_err();
+        assert!(err.contains(&format!("at most {MAX_CHOICES}")), "{err}");
+    }
+
     #[test]
     fn the_loader_skips_bad_files_and_sorts() {
         let d = tempfile::tempdir().unwrap();
