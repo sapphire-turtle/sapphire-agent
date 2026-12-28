@@ -103,6 +103,9 @@ same-file = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock"] } # only where a dependency takes it: `cron` schedules (heartbeat_config.rs), A2A timestamps (serve/a2a.rs)
 jiff = { version = "1", features = ["serde"] }
 
+# `random_pick`: coin flips, dice, tarot draws.
+rand = "0.9"
+
 # Time-ordered unique IDs for session files
 uuid = { version = "1", features = ["v7", "serde"] }
 

@@ -40,6 +40,7 @@ mod memory_compaction;
 mod periodic_log;
 mod placement;
 mod provider;
+mod random_config;
 mod serve;
 mod session;
 mod session_log;
@@ -785,6 +786,14 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
             )
             .await;
             tools::config_tools::register_timer_config(
+                &tool_set,
+                &workspace_dir,
+                config.clone(),
+                Arc::clone(&ws_state),
+            )
+            .await;
+            // ── Random pick (coin, dice, tarot, …) ───────────────────────
+            tools::random_tools::register_random_tools(
                 &tool_set,
                 &workspace_dir,
                 config.clone(),

@@ -61,6 +61,18 @@ const TEMPLATES: &[(&str, &str)] = &[
         "timer/pomodoro.md",
         include_str!("../templates/workspace/timer-pomodoro.md"),
     ),
+    (
+        "random/coin.md",
+        include_str!("../templates/workspace/random-coin.md"),
+    ),
+    (
+        "random/dice.md",
+        include_str!("../templates/workspace/random-dice.md"),
+    ),
+    (
+        "random/tarot.md",
+        include_str!("../templates/workspace/random-tarot.md"),
+    ),
 ];
 
 /// Directories created empty. The periodic-log writers fill them at their own
@@ -204,6 +216,9 @@ mod tests {
         "heartbeat/example-morning.md",
         "autonomous/example-autonomous.md",
         "timer/pomodoro.md",
+        "random/coin.md",
+        "random/dice.md",
+        "random/tarot.md",
     ];
 
     /// The shipped preset is one the timer can start.
@@ -217,6 +232,31 @@ mod tests {
         let preset = crate::timer_config::parse_definition("pomodoro", body).unwrap();
         assert_eq!(preset.cycles, 4);
         assert_eq!(preset.steps.len(), 2);
+    }
+
+    /// The shipped random presets are ones `random_pick` can draw from,
+    /// tarot as 22 cards in two orientations, dealt without repeats.
+    #[test]
+    fn the_random_presets_parse() {
+        let parse = |name: &str| {
+            let rel = format!("random/{name}.md");
+            let body = TEMPLATES
+                .iter()
+                .find(|(r, _)| *r == rel)
+                .map(|(_, body)| *body)
+                .unwrap_or_else(|| panic!("{rel} is shipped"));
+            crate::random_config::parse_definition(name, body).unwrap()
+        };
+        let coin = parse("coin");
+        assert_eq!(coin.pool.choices.len(), 2);
+        assert!(!coin.pool.unique);
+        let dice = parse("dice");
+        assert_eq!(dice.pool.choices, vec!["1", "2", "3", "4", "5", "6"]);
+        assert!(!dice.pool.unique);
+        let tarot = parse("tarot");
+        assert_eq!(tarot.pool.choices.len(), 22);
+        assert_eq!(tarot.pool.variants, vec!["Upright", "Reversed"]);
+        assert!(tarot.pool.unique);
     }
 
     #[test]

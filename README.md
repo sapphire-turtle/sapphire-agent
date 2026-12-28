@@ -651,6 +651,31 @@ edits presets with `timer_config` (`list` / `read` / `write`), which, unlike
 `[timer] server` and `[[timer.preset]]` from configs written for sapphire-timer
 are ignored with a warning at start-up; move such presets to `timer/*.md`.
 
+#### Random picks
+
+`random_pick` draws `count` times — from a preset, or from `choices` given in
+the call (with optional `unique` and `variants`). Presets are
+`random/<name>.md`; `init` ships `coin`, `dice` and `tarot`:
+
+```markdown
+---
+unique: true                    # optional, default false: each choice at most once per call
+variants: [Upright, Reversed]   # optional: every pick also gets one of these
+choices:
+  - 0 The Fool
+  - I The Magician
+  # …
+---
+
+The 22 Major Arcana, each dealt at most once and drawn upright or reversed.
+```
+
+The presets and their bodies are listed in `random_pick`'s own description, so
+the model needs no call to learn them. A preset has at most 1,000 choices of at
+most 120 bytes, at most 16 variants and a body of at most 1,000 bytes; a call
+draws at most 100. `random_config` (`list` / `read` / `write`) edits them from
+any room, like `timer_config`, and refreshes that description at once.
+
 Nothing about `decide` changes. A `read` server's tools take the same path
 `workspace_search` already takes, and an `edit` server's take `file_write`'s.
 
