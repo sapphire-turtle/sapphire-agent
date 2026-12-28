@@ -116,10 +116,10 @@ uuid = { version = "1", features = ["v7", "serde"] }
 # served workspace's API keys. `p2p` syncs over the app's own endpoint;
 # `embed` embeds the workspace for `workspace_search`'s semantic mode (candle,
 # not `ort`: see CLAUDE.md).
-sapphire-framework = { version = "0.30.0", default-features = false, features = ["workspace", "keys", "frontmatter", "server", "p2p", "embed", "ipc"] }
+sapphire-framework = { version = "0.31.0", default-features = false, features = ["workspace", "keys", "frontmatter", "server", "p2p", "embed", "ipc"] }
 # The app server's API version, which `sapphire-agent acp` names in its
 # IPC handshake. The facade does not re-export it either.
-sapphire-framework-server-api = "9.0.0"
+sapphire-framework-server-api = "10.0.0"
 
 # Human-readable ids: session ids, and the workspace's device ids (and so the
 # ids of API keys imported from its external devices). Must match the version
@@ -174,7 +174,7 @@ serenity = { version = "0.12", default-features = false, features = [
 # `deser`; `serde` also provides the Bot API types' serde representation used
 # by offline channel fixtures. rustls matches the other channel HTTP clients
 # without pulling in native-tls.
-telers = { version = "=1.0.0-beta.12", default-features = false, features = [
+telers = { version = "=1.0.0-beta.13", default-features = false, features = [
     "rustls-tls",
     "serde",
 ] }
@@ -237,7 +237,7 @@ tempfile = "3"
 # placement's role tests (#479): the loopback transport and `sync::testing`.
 # Version-matched to what sapphire-framework 0.30 resolves, so the graph keeps
 # one copy of the net crate.
-sapphire-framework-net = { version = "0.30", features = ["test-util"] }
+sapphire-framework-net = { version = "0.31", features = ["test-util"] }
 tokio-tungstenite = "0.30.0"
 tracing-subscriber.workspace = true
 
