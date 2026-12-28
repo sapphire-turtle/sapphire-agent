@@ -374,7 +374,7 @@ impl ConverseHub {
     }
 
     #[cfg(test)]
-    fn tracker_state(&self, device: &str) -> Option<DeviceState> {
+    pub(crate) fn tracker_state(&self, device: &str) -> Option<DeviceState> {
         let devices = self.devices.lock().unwrap();
         devices.get(device)?.tracker.as_ref().map(|t| t.state())
     }
@@ -1052,6 +1052,39 @@ mod tests {
         h.no_turn();
         assert_eq!(names(&mut rx), Vec::<&str>::new());
         assert_eq!(h.hub.tracker_state(DEV), Some(DeviceState::Idle));
+    }
+
+    /// What `voice/subscribe` does when a subscription replaces a live
+    /// one: register the new channel, then `device_gone`.
+    #[tokio::test]
+    async fn a_replaced_subscription_starts_clean() {
+        let mut h = harness();
+        let _old = h.subscribe(true);
+        h.hear("サフィーナ、長い話をして").await;
+        h.next_turn().await;
+        h.hear("二つ目").await;
+        assert_eq!(h.hub.queued(DEV), 1);
+
+        let mut rx = h.subscribe(false);
+        h.hub.device_gone(DEV).await;
+        assert_eq!(h.hub.queued(DEV), 0);
+        assert_eq!(h.hub.tracker_state(DEV), None);
+
+        // The running turn finishes into the history, and nothing of the
+        // old conversation reaches the new stream.
+        h.release();
+        wait_until(|| h.finished() == 1).await;
+        h.no_turn();
+        assert_eq!(names(&mut rx), Vec::<&str>::new());
+        assert!(!h.hub.interrupt(DEV).await);
+
+        // A plain satellite now: a push brings no conversation events.
+        let push = h.push("タイマーです");
+        h.next_turn().await;
+        h.release();
+        assert!(push.await.unwrap().is_ok());
+        assert_eq!(names(&mut rx), vec!["thinking", "done"]);
+        assert_eq!(h.hub.tracker_state(DEV), None);
     }
 
     #[tokio::test]

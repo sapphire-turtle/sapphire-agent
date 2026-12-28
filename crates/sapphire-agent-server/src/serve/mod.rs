@@ -1290,7 +1290,7 @@ async fn handle_voice_subscribe(
     // reconnect, so the freshest value wins — that's the satellite's
     // current binding.
     let (push_tx, push_rx) = mpsc::channel::<crate::voice::VoicePushItem>(32);
-    {
+    let replaced = {
         let mut subs = state.voice_subscribers.lock().await;
         subs.insert(
             device_id.clone(),
@@ -1300,7 +1300,14 @@ async fn handle_voice_subscribe(
                 converse,
                 avatar,
             },
-        );
+        )
+        .is_some()
+    };
+    if replaced {
+        // The old subscription's cleanup will find this one open and
+        // leave it alone, so the old conversation and queue end here: a
+        // reconnect starts idle, whatever it now declares.
+        state.converse_hub.device_gone(&device_id).await;
     }
     info!(
         "voice/subscribe: registered (device={device_id}, room_profile={room_profile}, converse={converse})"
@@ -6129,6 +6136,49 @@ mod tests {
         let sub = subs.get(device_id).expect("registered");
         assert!(!sub.converse);
         assert!(sub.avatar.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_resubscribe_resets_the_device_in_the_converse_hub() {
+        let state = ServeState::build_for_test_with_config(
+            false,
+            StubProvider::new(Vec::new()),
+            crate::config::ToolRounds::default(),
+            DEFAULT_TEST_ACP_KEEPALIVE_SECS,
+            |config| config.ambient.converse.wake_names = vec!["サフィーナ".into()],
+        );
+        let device_id = state
+            .device_auth
+            .resolve("sa-acp-token")
+            .await
+            .expect("fixture token should resolve")
+            .device
+            .id
+            .to_string();
+        let subscribe = |converse: bool| {
+            handle_voice_subscribe(
+                Arc::clone(&state),
+                Value::Null,
+                Some(json!({"device_id": device_id, "converse": converse})),
+                "developer".to_string(),
+                device_id.clone(),
+            )
+        };
+        // Held so the stream stays open.
+        let _first = subscribe(true).await;
+        let hub = Arc::clone(&state.converse_hub);
+        hub.bind(Arc::downgrade(&state));
+        hub.converse(&device_id, true).await;
+        assert_eq!(
+            hub.tracker_state(&device_id),
+            Some(crate::ambient::router::DeviceState::Conversing)
+        );
+
+        let _second = subscribe(false).await;
+        assert_eq!(hub.tracker_state(&device_id), None);
+        // A plain satellite now: no tracker comes back.
+        hub.converse(&device_id, true).await;
+        assert_eq!(hub.tracker_state(&device_id), None);
     }
 
     #[tokio::test]
