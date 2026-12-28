@@ -19,6 +19,7 @@ pub mod acp_permissions;
 pub mod acp_tunnel;
 pub mod avatar_ipc;
 pub mod chat_ipc;
+mod converse_hub;
 mod device_turn;
 
 use crate::acp_session::AcpSessionStore;
@@ -135,6 +136,11 @@ pub struct ServeState {
     /// by `voice/subscribe`, removed by the per-subscription writer task
     /// when its SSE channel closes (i.e. satellite disconnects).
     pub(crate) voice_subscribers: Arc<VoiceSubscribers>,
+    /// Every device turn goes through here: one turn at a time per
+    /// device, and the conversation tracker of each device that declared
+    /// `converse`. Exists whether or not conversation is enabled, since
+    /// pushes to plain satellites queue through it too.
+    pub(crate) converse_hub: Arc<converse_hub::ConverseHub>,
     /// Bearer token -> device -> room profile. Shared with ambient ingest so
     /// there is exactly one answer to "who is this token" in the process.
     pub(crate) device_auth: Arc<crate::device_auth::DeviceAuth>,
@@ -216,6 +222,7 @@ impl ServeState {
         subagent_cache: Option<Arc<SubagentCache>>,
         background: Arc<crate::background::BackgroundTasks>,
     ) -> Self {
+        let converse_hub = converse_hub::ConverseHub::new(config.ambient.converse.clone());
         Self {
             config,
             registry,
@@ -237,6 +244,7 @@ impl ServeState {
             session_room_metadata: tokio::sync::Mutex::new(HashMap::new()),
             voice,
             voice_subscribers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            converse_hub,
             image_cache,
             device_auth,
             open_acp_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -1307,17 +1315,29 @@ async fn handle_voice_subscribe(
         // closed). Remove the subscriber entry — but only if it still
         // points at our (now-dropped) sender, since a subsequent
         // reconnect may have already replaced it.
-        let mut subs = cleanup_state.voice_subscribers.lock().await;
-        if subs
-            .get(&cleanup_device)
-            .map(|sub| sub.tx.is_closed())
-            .unwrap_or(false)
-            && let Some(sub) = subs.remove(&cleanup_device)
-        {
+        let removed = {
+            let mut subs = cleanup_state.voice_subscribers.lock().await;
+            if subs
+                .get(&cleanup_device)
+                .map(|sub| sub.tx.is_closed())
+                .unwrap_or(false)
+            {
+                subs.remove(&cleanup_device)
+            } else {
+                None
+            }
+        };
+        if let Some(sub) = removed {
             info!(
                 "voice/subscribe: unregistered (device={cleanup_device}, room_profile={})",
                 sub.room_profile
             );
+            // Its queue and conversation went with it; a reconnect
+            // starts idle.
+            cleanup_state
+                .converse_hub
+                .device_gone(&cleanup_device)
+                .await;
         }
     });
 
@@ -1747,8 +1767,9 @@ pub enum VoicePushError {
 
 /// Server-initiated voice push: run the LLM turn against the voice
 /// session bound to `device_id` and stream the TTS audio to the
-/// satellite subscribed via `voice/subscribe`. See
-/// [`device_turn::run_device_turn`], which does the work.
+/// satellite subscribed via `voice/subscribe`. The turn queues behind
+/// whatever the device is already doing (see [`converse_hub`]);
+/// [`device_turn::run_device_turn`] does the work.
 ///
 /// `task_name` becomes the heartbeat task identifier echoed in the
 /// `PushStart` event so the satellite can label notifications.
@@ -1758,8 +1779,10 @@ pub(crate) async fn push_voice_text_to_subscriber(
     task_name: Option<String>,
     user_text: String,
 ) -> Result<(), VoicePushError> {
-    device_turn::run_device_turn(
-        state,
+    let hub = Arc::clone(&state.converse_hub);
+    hub.bind(Arc::downgrade(&state));
+    drop(state);
+    hub.push(
         device_id,
         device_turn::TurnInput::Push {
             task_name,
@@ -4245,6 +4268,7 @@ rooms    = []
                 .expect("test subagent_cache fixture should open"),
         );
 
+        let converse_hub = converse_hub::ConverseHub::new(config.ambient.converse.clone());
         Arc::new(Self {
             config,
             registry: Arc::new(registry),
@@ -4281,6 +4305,7 @@ rooms    = []
             voice: None,
             image_cache: None,
             voice_subscribers: Default::default(),
+            converse_hub,
             device_auth,
             open_acp_sessions: Default::default(),
             acp_session_store,
