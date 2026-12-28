@@ -180,12 +180,30 @@ pub fn load_random_dir(dir: &Path) -> Vec<RandomPreset> {
 
 /// The preset named `name` (ignoring case), read from disk now, so an
 /// edit takes effect on the next pick.
+///
+/// Two files whose stems differ only by case are both loaded and both
+/// listed in the tool's description, while a draw silently resolves to
+/// whichever sorts first. That is warned about here, at the moment the
+/// ambiguity is resolved, so the log says which name won.
 pub fn find_preset(dir: &Path, name: &str) -> Result<RandomPreset> {
     let presets = load_random_dir(dir);
     let known: Vec<String> = presets.iter().map(|p| p.name.clone()).collect();
-    presets
+    let matches: Vec<&RandomPreset> = presets
+        .iter()
+        .filter(|p| p.name.eq_ignore_ascii_case(name))
+        .collect();
+    if matches.len() > 1 {
+        let stems: Vec<&str> = matches.iter().map(|p| p.name.as_str()).collect();
+        warn!(
+            "random preset '{name}' matches {} files that differ only by case: {stems:?}; drawing from '{}'",
+            stems.len(),
+            stems[0]
+        );
+    }
+    matches
         .into_iter()
-        .find(|p| p.name.eq_ignore_ascii_case(name))
+        .next()
+        .cloned()
         .ok_or_else(|| anyhow!("unknown random preset '{name}'. Known presets: {known:?}"))
 }
 
@@ -311,6 +329,37 @@ mod tests {
         assert_eq!(names, vec!["coin", "hand"]);
     }
 
+    /// `coin.md` and `Coin.md` are two presets to the loader and one to a
+    /// draw. The draw keeps resolving to the first by sort order; the warning
+    /// is what makes that visible instead of silent.
+    #[test]
+    fn two_presets_differing_only_by_case_are_warned_about() {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), "coin.md", "---\nchoices: [Heads, Tails]\n---\n");
+        write(d.path(), "Coin.md", "---\nchoices: [Yes, No]\n---\n");
+        let names: Vec<String> = load_random_dir(d.path())
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(names, vec!["Coin", "coin"]);
+
+        let warnings = capture_warnings(|| {
+            find_preset(d.path(), "COIN").unwrap();
+        });
+        // The count is what the test is for: exactly one warning for the
+        // collision, naming both files, and not one per file.
+        let matching: Vec<&String> = warnings
+            .iter()
+            .filter(|l| l.contains("differ only by case"))
+            .collect();
+        assert_eq!(matching.len(), 1, "{warnings:?}");
+        let line = matching[0];
+        assert!(line.contains("Coin") && line.contains("coin"), "{line:?}");
+        // The winner is the first by sort order, which is what the old
+        // `.find()` resolved to as well.
+        assert_eq!(find_preset(d.path(), "COIN").unwrap().name, "Coin");
+    }
+
     #[test]
     fn find_preset_ignores_case_and_lists_known_names_when_missing() {
         let d = tempfile::tempdir().unwrap();
@@ -319,5 +368,42 @@ mod tests {
         let err = find_preset(d.path(), "runes").unwrap_err().to_string();
         assert!(err.contains("unknown random preset 'runes'"), "{err}");
         assert!(err.contains("hand"), "{err}");
+    }
+
+    /// Run `f` with a WARN-level subscriber writing into a buffer, and hand
+    /// back the lines it saw.
+    fn capture_warnings(f: impl FnOnce()) -> Vec<String> {
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        struct LogSink(
+            std::io::Cursor<Vec<u8>>,
+            std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        );
+        impl std::io::Write for LogSink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.write(buf)?;
+                let s = String::from_utf8_lossy(&self.0.get_ref()[..]).into_owned();
+                self.1.lock().unwrap().push(s);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.0.flush()
+            }
+        }
+        let writer_sink = std::sync::Arc::clone(&sink);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || {
+                LogSink(
+                    std::io::Cursor::new(Vec::new()),
+                    std::sync::Arc::clone(&writer_sink),
+                )
+            })
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        f();
+        let logs = std::mem::take(&mut *sink.lock().unwrap());
+        std::mem::drop(_guard);
+        logs
     }
 }
