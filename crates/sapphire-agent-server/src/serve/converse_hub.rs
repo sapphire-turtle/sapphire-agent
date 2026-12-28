@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use chrono::{DateTime, Utc};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
-use tracing::warn;
+use tracing::{error, warn};
 
 use super::ServeState;
 use super::VoicePushError;
@@ -73,6 +73,7 @@ enum Pending {
 struct Running {
     id: u64,
     was_push: bool,
+    /// Aborts the turn itself; its supervisor still reports it done.
     abort: AbortHandle,
     /// The device went away while this turn ran: it finishes into the
     /// history, but its outcome no longer touches the device's state.
@@ -131,29 +132,36 @@ impl Device {
     }
 }
 
-/// What the tracker needs from a finished turn.
+/// What the hub needs from a finished turn.
 struct TurnSummary {
     reply_samples: usize,
     first_chunk_at: Option<DateTime<Utc>>,
     end_requested: bool,
+    /// The turn panicked, so it never sent its own `push_done`.
+    panicked: bool,
 }
 
 impl TurnSummary {
-    fn of(result: &TurnResult) -> Self {
+    fn of(result: &TurnResult, panicked: bool) -> Self {
         match result {
             Ok(o) => Self {
                 reply_samples: o.reply_samples,
                 first_chunk_at: o.first_chunk_at,
                 end_requested: o.end_requested,
+                panicked,
             },
             Err(_) => Self {
                 reply_samples: 0,
                 first_chunk_at: None,
                 end_requested: false,
+                panicked,
             },
         }
     }
 }
+
+/// The error a panicked turn resolves its push with.
+const PANICKED: &str = "device turn panicked";
 
 pub(crate) struct ConverseHub {
     cfg: ConverseConfig,
@@ -232,8 +240,8 @@ impl ConverseHub {
             dev.queue.push_back(Pending::Push { input, reply });
         }
         self.kick(&device_id);
-        // The sender is dropped without a value only when the turn was
-        // aborted.
+        // The turn's supervisor always answers, an aborted or panicked
+        // turn included; a dropped sender means the runtime is going away.
         rx.await
             .unwrap_or_else(|_| Err(VoicePushError::Other("interrupted".into())))
     }
@@ -274,9 +282,10 @@ impl ConverseHub {
             let Some(running) = dev.running.take() else {
                 return false;
             };
-            // Nothing is lost from the history: `run_llm_turn` stores the
-            // reply before TTS starts, and an abort during `thinking` means
-            // nothing was said yet.
+            // `run_llm_turn` stores the reply before TTS starts, so an
+            // abort while speaking leaves the *whole* reply text in the
+            // history, not only the part the device played — a stage-1
+            // limitation. An abort during `thinking` stores nothing.
             running.abort.abort();
             let mut out = Vec::new();
             if !running.orphaned {
@@ -468,13 +477,34 @@ impl ConverseHub {
             let runner = Arc::clone(runner);
             let hub = self.me.clone();
             let device = device_id.to_string();
-            let handle = tokio::spawn(async move {
-                let result = runner.run(device.clone(), input).await;
-                if let Err(VoicePushError::Other(e)) = &result {
-                    warn!("device turn failed (device={device}): {e}");
-                }
+            // The turn runs in its own task, so a panic or an abort ends
+            // only it: the supervisor always reports it done, and the
+            // device's queue moves on.
+            let turn = tokio::spawn({
+                let device = device.clone();
+                async move { runner.run(device, input).await }
+            });
+            let abort = turn.abort_handle();
+            tokio::spawn(async move {
+                let (result, panicked) = match turn.await {
+                    Ok(result) => {
+                        if let Err(VoicePushError::Other(e)) = &result {
+                            warn!("device turn failed (device={device}): {e}");
+                        }
+                        (result, false)
+                    }
+                    // `interrupt` aborted it and did the bookkeeping.
+                    Err(e) if e.is_cancelled() => {
+                        (Err(VoicePushError::Other("interrupted".into())), false)
+                    }
+                    Err(e) => {
+                        error!("device turn panicked (device={device}): {e}");
+                        (Err(VoicePushError::Other(PANICKED.into())), true)
+                    }
+                };
                 if let Some(hub) = hub.upgrade() {
-                    hub.finish(&device, id, TurnSummary::of(&result)).await;
+                    hub.finish(&device, id, TurnSummary::of(&result, panicked))
+                        .await;
                 }
                 if let Some(reply) = reply {
                     let _ = reply.send(result);
@@ -483,7 +513,7 @@ impl ConverseHub {
             dev.running = Some(Running {
                 id,
                 was_push,
-                abort: handle.abort_handle(),
+                abort,
                 orphaned: false,
             });
         } else if dev.is_empty() {
@@ -504,6 +534,11 @@ impl ConverseHub {
             }
             let running = dev.running.take().expect("checked above");
             let mut out = Vec::new();
+            if !running.orphaned && summary.panicked {
+                // Keep `thinking` … `push_done` paired.
+                out.push(VoicePushItem::Error(PANICKED.into()));
+                out.push(VoicePushItem::Done);
+            }
             if !running.orphaned
                 && let Some(tracker) = dev.tracker.as_mut()
             {
@@ -575,6 +610,8 @@ mod tests {
         results: std::sync::Mutex<VecDeque<Result<DeviceTurnOutcome, VoicePushError>>>,
         /// Every utterance turn's segments, in turn order.
         heard: std::sync::Mutex<Vec<Vec<Heard>>>,
+        /// The next turn panics once released, before its `push_done`.
+        panic_next: std::sync::atomic::AtomicBool,
     }
 
     fn quiet() -> DeviceTurnOutcome {
@@ -607,6 +644,9 @@ mod tests {
                 TurnInput::Push { user_text, .. } => Started::Push(user_text),
             });
             self.release.acquire().await.unwrap().forget();
+            if self.panic_next.swap(false, Ordering::SeqCst) {
+                panic!("stub turn panicked");
+            }
             self.finished.fetch_add(1, Ordering::SeqCst);
             let _ = tx.send(VoicePushItem::Done).await;
             self.results
@@ -638,6 +678,7 @@ mod tests {
             finished: AtomicUsize::new(0),
             results: Default::default(),
             heard: Default::default(),
+            panic_next: Default::default(),
         });
         let hub = ConverseHub::with_runner(cfg, stub.clone());
         H {
@@ -1051,6 +1092,28 @@ mod tests {
         // Cut off, not heard out: no conversation opens.
         assert_eq!(names(&mut rx), vec!["thinking", "done"]);
         assert_eq!(h.hub.tracker_state(DEV), Some(DeviceState::Idle));
+    }
+
+    #[tokio::test]
+    async fn a_panicking_turn_does_not_wedge_the_device() {
+        let mut h = harness();
+        let mut rx = h.subscribe(true);
+        h.stub.panic_next.store(true, Ordering::SeqCst);
+        let push = h.push("タイマーです");
+        h.next_turn().await;
+        h.release();
+        assert!(matches!(
+            push.await.unwrap(),
+            Err(VoicePushError::Other(m)) if m == "device turn panicked"
+        ));
+        // The device still gets its `push_done`, and no conversation.
+        assert_eq!(names(&mut rx), vec!["thinking", "error", "done"]);
+        assert_eq!(h.hub.tracker_state(DEV), Some(DeviceState::Idle));
+        // The queue still runs.
+        let push = h.push("二回目");
+        assert_eq!(h.next_turn().await, Started::Push("二回目".into()));
+        h.release();
+        assert!(push.await.unwrap().is_ok());
     }
 
     #[tokio::test]
