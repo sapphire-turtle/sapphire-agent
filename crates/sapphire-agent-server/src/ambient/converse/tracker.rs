@@ -95,7 +95,7 @@ impl ConversationTracker {
         }
     }
 
-    fn idle_utterance(&mut self, now: DateTime<Utc>, mut u: Utterance) -> Vec<TrackerEvent> {
+    fn idle_utterance(&mut self, now: DateTime<Utc>, u: Utterance) -> Vec<TrackerEvent> {
         let Some(wake) = match_wake(&u.text, &self.cfg.wake_names) else {
             return Vec::new();
         };
@@ -108,7 +108,8 @@ impl ConversationTracker {
         if wake.rest.trim().is_empty() {
             events.push(TrackerEvent::Wake);
         } else {
-            u.text = wake.rest;
+            // The whole utterance, name and all: the agent judges from it
+            // whether it was addressed at all.
             events.push(TrackerEvent::Enqueue(u));
         }
         events
@@ -246,7 +247,7 @@ mod tests {
     }
 
     #[test]
-    fn name_and_request_wakes_and_enqueues_the_rest() {
+    fn name_and_request_wakes_and_enqueues_the_whole_utterance() {
         let mut t = ConversationTracker::new(cfg());
         let ev = t.on_utterance(t0(), live("ねえサフィーナ、明日の予定は？"));
         assert_eq!(ev.len(), 2);
@@ -254,7 +255,9 @@ mod tests {
         let TrackerEvent::Enqueue(u) = &ev[1] else {
             panic!("{ev:?}")
         };
-        assert_eq!(u.text, "明日の予定は？");
+        // The agent needs the whole sentence to judge whether it was
+        // addressed at all.
+        assert_eq!(u.text, "ねえサフィーナ、明日の予定は？");
         assert_eq!(
             u.speaker,
             SpeakerLabel::Registered {

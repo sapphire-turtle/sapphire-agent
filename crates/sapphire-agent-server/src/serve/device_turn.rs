@@ -18,15 +18,31 @@ use crate::tools::avatar_tools::{AvatarSink, AvatarTurn};
 use crate::tools::device_tools::DeviceTurn;
 use crate::voice::VoicePushItem;
 
+/// One stretch of speech and who said it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Heard {
+    pub text: String,
+    pub speaker: SpeakerLabel,
+}
+
+/// How the conversation a first utterance opens was started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConversationStart {
+    /// A wake name was heard: the agent is told so and may decline.
+    Name,
+    /// The person started it on the device (a touch, a button).
+    Device,
+}
+
 /// What a device turn answers.
 pub(crate) enum TurnInput {
-    /// Speech the device heard while conversing.
+    /// Speech the device heard while conversing: one utterance, or
+    /// several that queued behind a running turn, in arrival order.
     Utterance {
-        text: String,
-        speaker: SpeakerLabel,
-        /// The first utterance after a wake: the agent is told it was
-        /// woken by name and may decline.
-        conversation_start: bool,
+        segments: Vec<Heard>,
+        /// `Some` on the first utterance of a conversation, saying how it
+        /// was opened.
+        start: Option<ConversationStart>,
     },
     /// A server-initiated line (timer, heartbeat).
     Push {
@@ -56,6 +72,11 @@ const WOKEN_NOTE: &str = "[you were woken by name on a desk device that hears ev
                           nearby; if this was not meant for you, reply with nothing or call \
                           end_conversation]";
 
+/// The note that leads the first utterance of a conversation the person
+/// started on the device itself.
+const DEVICE_NOTE: &str = "[the person started this conversation on the desk device itself \
+                           (a touch or a button), so it is meant for you]";
+
 /// How a speaker reads in the `[speaker: …]` line.
 fn speaker_label(speaker: &SpeakerLabel) -> String {
     match speaker {
@@ -63,6 +84,28 @@ fn speaker_label(speaker: &SpeakerLabel) -> String {
         SpeakerLabel::Unregistered { id } => format!("unregistered voice {id}"),
         SpeakerLabel::Unattributed => "unattributed".to_string(),
     }
+}
+
+/// The user message of an utterance turn.
+fn utterance_body(segments: &[Heard], start: Option<ConversationStart>) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    match start {
+        Some(ConversationStart::Name) => lines.push(WOKEN_NOTE.to_string()),
+        Some(ConversationStart::Device) => lines.push(DEVICE_NOTE.to_string()),
+        None => {}
+    }
+    // A `[speaker: …]` line wherever the speaker changes; consecutive
+    // segments of one speaker share it.
+    let mut current: Option<String> = None;
+    for heard in segments {
+        let label = speaker_label(&heard.speaker);
+        if current.as_ref() != Some(&label) {
+            lines.push(format!("[speaker: {label}]"));
+            current = Some(label);
+        }
+        lines.push(heard.text.clone());
+    }
+    lines.join("\n")
 }
 
 /// Sends the avatar's expressions to the device; the device declares
@@ -201,17 +244,8 @@ pub(crate) async fn run_device_turn(
             };
             (msg, None)
         }
-        TurnInput::Utterance {
-            text,
-            speaker,
-            conversation_start,
-        } => {
-            let mut body = String::new();
-            if conversation_start {
-                body.push_str(WOKEN_NOTE);
-                body.push('\n');
-            }
-            body.push_str(&format!("[speaker: {}]\n{text}", speaker_label(&speaker)));
+        TurnInput::Utterance { segments, start } => {
+            let body = utterance_body(&segments, start);
             let msg = ChatMessage {
                 role: Role::User,
                 parts: vec![ContentPart::Text(body)],
@@ -477,12 +511,14 @@ pub(super) mod tests {
 
     fn utterance(text: &str, conversation_start: bool) -> TurnInput {
         TurnInput::Utterance {
-            text: text.into(),
-            speaker: SpeakerLabel::Registered {
-                name: "me".into(),
-                score: 0.9,
-            },
-            conversation_start,
+            segments: vec![Heard {
+                text: text.into(),
+                speaker: SpeakerLabel::Registered {
+                    name: "me".into(),
+                    score: 0.9,
+                },
+            }],
+            start: conversation_start.then_some(ConversationStart::Name),
         }
     }
 
@@ -628,6 +664,54 @@ pub(super) mod tests {
             "[voice input]\n[you were woken by name on a desk device that hears everything \
              nearby; if this was not meant for you, reply with nothing or call \
              end_conversation]\n[speaker: me (0.90)]\nhey"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_device_started_conversation_carries_the_device_note() {
+        let (state, log) = voice_state(vec![reply("yes?")]);
+        let _rx = subscribe(&state, true, None).await;
+        let input = TurnInput::Utterance {
+            segments: vec![Heard {
+                text: "hey".into(),
+                speaker: SpeakerLabel::Unattributed,
+            }],
+            start: Some(ConversationStart::Device),
+        };
+        run_device_turn(Arc::clone(&state), DEVICE.into(), input)
+            .await
+            .unwrap_or_else(|_| panic!("turn failed"));
+        let text = last_user_text(&log);
+        assert!(!text.contains(WOKEN_NOTE), "{text}");
+        assert_eq!(
+            text,
+            format!("[voice input]\n{DEVICE_NOTE}\n[speaker: unattributed]\nhey")
+        );
+    }
+
+    #[test]
+    fn a_merged_utterance_labels_each_change_of_speaker() {
+        let seg = |text: &str, name: &str| Heard {
+            text: text.into(),
+            speaker: SpeakerLabel::Registered {
+                name: name.into(),
+                score: 0.9,
+            },
+        };
+        let body = utterance_body(
+            &[
+                seg("a", "alice"),
+                seg("b", "bob"),
+                seg("c", "bob"),
+                seg("d", "alice"),
+            ],
+            None,
+        );
+        assert_eq!(
+            body,
+            "[speaker: alice (0.90)]\na\n\
+             [speaker: bob (0.90)]\nb\nc\n\
+             [speaker: alice (0.90)]\nd"
         );
     }
 

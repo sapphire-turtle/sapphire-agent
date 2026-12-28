@@ -20,8 +20,8 @@ use tracing::warn;
 
 use super::ServeState;
 use super::VoicePushError;
-use super::device_turn::{DeviceTurnOutcome, TurnInput, run_device_turn};
-use crate::ambient::converse::tracker::{ConversationTracker, SpeakerLabel, TrackerEvent};
+use super::device_turn::{ConversationStart, DeviceTurnOutcome, Heard, TurnInput, run_device_turn};
+use crate::ambient::converse::tracker::{ConversationTracker, TrackerEvent};
 #[cfg(test)]
 use crate::ambient::router::DeviceState;
 use crate::ambient::worker::LiveUtterance;
@@ -61,9 +61,8 @@ impl DeviceTurnRunner for ServeRunner {
 /// A turn waiting for its device.
 enum Pending {
     Utterance {
-        text: String,
-        speaker: SpeakerLabel,
-        conversation_start: bool,
+        heard: Heard,
+        start: Option<ConversationStart>,
     },
     Push {
         input: TurnInput,
@@ -85,8 +84,9 @@ struct Device {
     tracker: Option<ConversationTracker>,
     queue: VecDeque<Pending>,
     running: Option<Running>,
-    /// The next enqueued utterance is the first of a conversation.
-    next_starts_conversation: bool,
+    /// The next enqueued utterance is the first of a conversation,
+    /// opened this way.
+    next_start: Option<ConversationStart>,
 }
 
 impl Device {
@@ -96,18 +96,23 @@ impl Device {
 
     /// Turn tracker events into device events and queued utterances.
     ///
-    /// `after_turn` marks events that follow a finished turn: a
-    /// conversation those open was opened by a push, not by a wake or the
-    /// device, so its first utterance carries no woken note.
-    fn apply(&mut self, events: Vec<TrackerEvent>, after_turn: bool, out: &mut Vec<VoicePushItem>) {
+    /// `opened_by` is how a conversation these events open was started;
+    /// `None` after a finished turn, where it was opened by a push and
+    /// its first utterance carries no note.
+    fn apply(
+        &mut self,
+        events: Vec<TrackerEvent>,
+        opened_by: Option<ConversationStart>,
+        out: &mut Vec<VoicePushItem>,
+    ) {
         for ev in events {
             match ev {
                 TrackerEvent::ConversationStarted => {
-                    self.next_starts_conversation = !after_turn;
+                    self.next_start = opened_by;
                     out.push(VoicePushItem::ConversationStarted);
                 }
                 TrackerEvent::ConversationEnded => {
-                    self.next_starts_conversation = false;
+                    self.next_start = None;
                     // Speech queued for a conversation that is over goes
                     // nowhere; pushes still run.
                     self.queue.retain(|p| matches!(p, Pending::Push { .. }));
@@ -115,9 +120,11 @@ impl Device {
                 }
                 TrackerEvent::Wake => out.push(VoicePushItem::Wake),
                 TrackerEvent::Enqueue(u) => self.queue.push_back(Pending::Utterance {
-                    text: u.text,
-                    speaker: u.speaker,
-                    conversation_start: std::mem::take(&mut self.next_starts_conversation),
+                    heard: Heard {
+                        text: u.text,
+                        speaker: u.speaker,
+                    },
+                    start: self.next_start.take(),
                 }),
             }
         }
@@ -249,7 +256,7 @@ impl ConverseHub {
                 tracker.on_device_stop()
             };
             let mut out = Vec::new();
-            dev.apply(events, false, &mut out);
+            dev.apply(events, Some(ConversationStart::Device), &mut out);
             out
         };
         self.deliver(device_id, out).await;
@@ -277,7 +284,7 @@ impl ConverseHub {
                 out.push(VoicePushItem::Done);
                 if let Some(tracker) = dev.tracker.as_mut() {
                     let events = tracker.on_turn_done(Utc::now(), running.was_push);
-                    dev.apply(events, true, &mut out);
+                    dev.apply(events, None, &mut out);
                 }
             }
             out
@@ -297,7 +304,7 @@ impl ConverseHub {
                 return;
             };
             dev.tracker = None;
-            dev.next_starts_conversation = false;
+            dev.next_start = None;
             let replies = dev
                 .queue
                 .drain(..)
@@ -332,7 +339,7 @@ impl ConverseHub {
             };
             let events = tracker.on_utterance(now, lu.utterance);
             let mut out = Vec::new();
-            dev.apply(events, false, &mut out);
+            dev.apply(events, Some(ConversationStart::Name), &mut out);
             out
         };
         self.deliver(&lu.device, out).await;
@@ -351,7 +358,7 @@ impl ConverseHub {
                         return None;
                     }
                     let mut out = Vec::new();
-                    dev.apply(events, false, &mut out);
+                    dev.apply(events, None, &mut out);
                     Some((id.clone(), out))
                 })
                 .collect()
@@ -435,29 +442,20 @@ impl ConverseHub {
         {
             let (input, reply, was_push) = match first {
                 Pending::Push { input, reply } => (input, Some(reply), true),
-                Pending::Utterance {
-                    mut text,
-                    speaker,
-                    mut conversation_start,
-                } => {
+                Pending::Utterance { heard, mut start } => {
+                    let mut segments = vec![heard];
                     while let Some(Pending::Utterance { .. }) = dev.queue.front() {
                         let Some(Pending::Utterance {
-                            text: more,
-                            conversation_start: start,
-                            ..
+                            heard,
+                            start: more_start,
                         }) = dev.queue.pop_front()
                         else {
                             unreachable!("the front was an utterance");
                         };
-                        text.push('\n');
-                        text.push_str(&more);
-                        conversation_start |= start;
+                        segments.push(heard);
+                        start = start.or(more_start);
                     }
-                    let input = TurnInput::Utterance {
-                        text,
-                        speaker,
-                        conversation_start,
-                    };
+                    let input = TurnInput::Utterance { segments, start };
                     (input, None, false)
                 }
             };
@@ -516,7 +514,7 @@ impl ConverseHub {
                 if summary.end_requested {
                     events.extend(tracker.on_end_tool());
                 }
-                dev.apply(events, true, &mut out);
+                dev.apply(events, None, &mut out);
             }
             out
         };
@@ -528,7 +526,7 @@ impl ConverseHub {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ambient::converse::tracker::Utterance;
+    use crate::ambient::converse::tracker::{SpeakerLabel, Utterance};
     use crate::ambient::router::DeviceState;
     use chrono::TimeZone;
     use std::sync::atomic::AtomicUsize;
@@ -545,16 +543,20 @@ mod tests {
     #[derive(Debug, Clone, PartialEq)]
     enum Started {
         Utterance {
+            /// The segments' texts, joined by newlines.
             text: String,
-            conversation_start: bool,
+            start: Option<ConversationStart>,
         },
         Push(String),
     }
 
-    fn said(text: &str, conversation_start: bool) -> Started {
+    const NAME: Option<ConversationStart> = Some(ConversationStart::Name);
+    const BY_DEVICE: Option<ConversationStart> = Some(ConversationStart::Device);
+
+    fn said(text: &str, start: Option<ConversationStart>) -> Started {
         Started::Utterance {
             text: text.into(),
-            conversation_start,
+            start,
         }
     }
 
@@ -566,6 +568,8 @@ mod tests {
         started: mpsc::UnboundedSender<Started>,
         finished: AtomicUsize,
         results: std::sync::Mutex<VecDeque<Result<DeviceTurnOutcome, VoicePushError>>>,
+        /// Every utterance turn's segments, in turn order.
+        heard: std::sync::Mutex<Vec<Vec<Heard>>>,
     }
 
     fn quiet() -> DeviceTurnOutcome {
@@ -589,14 +593,12 @@ mod tests {
             };
             let _ = tx.send(VoicePushItem::Thinking).await;
             let _ = self.started.send(match input {
-                TurnInput::Utterance {
-                    text,
-                    conversation_start,
-                    ..
-                } => Started::Utterance {
-                    text,
-                    conversation_start,
-                },
+                TurnInput::Utterance { segments, start } => {
+                    let texts: Vec<&str> = segments.iter().map(|h| h.text.as_str()).collect();
+                    let text = texts.join("\n");
+                    self.heard.lock().unwrap().push(segments);
+                    Started::Utterance { text, start }
+                }
                 TurnInput::Push { user_text, .. } => Started::Push(user_text),
             });
             self.release.acquire().await.unwrap().forget();
@@ -630,6 +632,7 @@ mod tests {
             started: started_tx,
             finished: AtomicUsize::new(0),
             results: Default::default(),
+            heard: Default::default(),
         });
         let hub = ConverseHub::with_runner(cfg, stub.clone());
         H {
@@ -661,6 +664,10 @@ mod tests {
     }
 
     fn live(device: &str, text: &str) -> LiveUtterance {
+        live_from(device, text, SpeakerLabel::Unattributed)
+    }
+
+    fn live_from(device: &str, text: &str, speaker: SpeakerLabel) -> LiveUtterance {
         LiveUtterance {
             device: device.into(),
             utterance: Utterance {
@@ -668,8 +675,15 @@ mod tests {
                 started_at: t0(),
                 live: true,
                 text: text.into(),
-                speaker: SpeakerLabel::Unattributed,
+                speaker,
             },
+        }
+    }
+
+    fn voice(name: &str) -> SpeakerLabel {
+        SpeakerLabel::Registered {
+            name: name.into(),
+            score: 0.9,
         }
     }
 
@@ -690,6 +704,10 @@ mod tests {
 
         async fn hear(&self, text: &str) {
             self.hub.live_at(t0(), live(DEV, text)).await;
+        }
+
+        async fn hear_from(&self, text: &str, speaker: SpeakerLabel) {
+            self.hub.live_at(t0(), live_from(DEV, text, speaker)).await;
         }
 
         async fn next_turn(&mut self) -> Started {
@@ -769,16 +787,39 @@ mod tests {
         let mut h = harness();
         let _rx = h.subscribe(true);
         h.hear("サフィーナ、最初").await;
-        assert_eq!(h.next_turn().await, said("最初", true));
-        h.hear("a").await;
-        h.hear("b").await;
+        assert_eq!(h.next_turn().await, said("サフィーナ、最初", NAME));
+        h.hear_from("a", voice("alice")).await;
+        h.hear_from("b", voice("bob")).await;
+        h.hear_from("c", voice("bob")).await;
         h.no_turn();
         h.release();
-        assert_eq!(h.next_turn().await, said("a\nb", false));
+        assert_eq!(h.next_turn().await, said("a\nb\nc", None));
+        // Each segment keeps its own speaker.
+        let heard = h.stub.heard.lock().unwrap().last().cloned().unwrap();
+        let speakers: Vec<_> = heard.into_iter().map(|h| h.speaker).collect();
+        assert_eq!(speakers, [voice("alice"), voice("bob"), voice("bob")]);
         // Turn 1 ran to its end rather than being cancelled.
         assert_eq!(h.finished(), 1);
         h.release();
         wait_until(|| h.finished() == 2).await;
+    }
+
+    /// The agent judges whether it was addressed from the whole sentence,
+    /// not only what followed the name.
+    #[tokio::test]
+    async fn a_name_wake_hands_the_agent_the_whole_sentence() {
+        let mut h = harness();
+        let _rx = h.subscribe(true);
+        h.hear("昨日サフィーナが言ってた").await;
+        assert_eq!(
+            h.next_turn().await,
+            said("昨日サフィーナが言ってた", NAME)
+        );
+        h.release();
+        // Later speech is passed on as heard.
+        h.hear("それでね").await;
+        assert_eq!(h.next_turn().await, said("それでね", None));
+        h.release();
     }
 
     #[tokio::test]
@@ -786,7 +827,7 @@ mod tests {
         let mut h = harness();
         let _rx = h.subscribe(true);
         h.hear("サフィーナ、天気は？").await;
-        assert_eq!(h.next_turn().await, said("天気は？", true));
+        assert_eq!(h.next_turn().await, said("サフィーナ、天気は？", NAME));
         let push = h.push("タイマーです");
         wait_until(|| h.hub.queued(DEV) == 1).await;
         h.no_turn();
@@ -796,7 +837,7 @@ mod tests {
         h.no_turn();
         h.release();
         assert!(push.await.unwrap().is_ok());
-        assert_eq!(h.next_turn().await, said("ありがとう", false));
+        assert_eq!(h.next_turn().await, said("ありがとう", None));
         h.release();
     }
 
@@ -819,10 +860,10 @@ mod tests {
         let _rx = h.subscribe(true);
         h.hear("サフィーナ").await;
         h.hear("明日の予定は？").await;
-        assert_eq!(h.next_turn().await, said("明日の予定は？", true));
+        assert_eq!(h.next_turn().await, said("明日の予定は？", NAME));
         h.release();
         h.hear("天気は？").await;
-        assert_eq!(h.next_turn().await, said("天気は？", false));
+        assert_eq!(h.next_turn().await, said("天気は？", None));
         h.release();
     }
 
@@ -866,7 +907,7 @@ mod tests {
         h.next_turn().await;
         h.hear("二つ目").await;
         h.release();
-        assert_eq!(h.next_turn().await, said("二つ目", false));
+        assert_eq!(h.next_turn().await, said("二つ目", None));
         h.release();
         wait_until(|| h.finished() == 2).await;
         assert_eq!(h.hub.tracker_state(DEV), Some(DeviceState::Conversing));
@@ -885,7 +926,7 @@ mod tests {
             vec!["thinking", "done", "conversation_started"]
         );
         h.hear("ありがとう").await;
-        assert_eq!(h.next_turn().await, said("ありがとう", false));
+        assert_eq!(h.next_turn().await, said("ありがとう", None));
         h.release();
     }
 
@@ -946,7 +987,7 @@ mod tests {
         h.next_turn().await;
         h.hear("やっぱりいいや").await;
         assert!(h.hub.interrupt(DEV).await);
-        assert_eq!(h.next_turn().await, said("やっぱりいいや", false));
+        assert_eq!(h.next_turn().await, said("やっぱりいいや", None));
         h.release();
         // `thinking` … `push_done` stay paired across the abort.
         assert_eq!(
@@ -1019,7 +1060,7 @@ mod tests {
         let mut rx = h.subscribe(true);
         h.hub.converse(DEV, true).await;
         h.hear("天気は？").await;
-        assert_eq!(h.next_turn().await, said("天気は？", true));
+        assert_eq!(h.next_turn().await, said("天気は？", BY_DEVICE));
         h.release();
         assert_eq!(
             take(&mut rx, 3).await,
