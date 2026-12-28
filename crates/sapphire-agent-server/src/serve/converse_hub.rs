@@ -95,15 +95,22 @@ impl Device {
     }
 
     /// Turn tracker events into device events and queued utterances.
-    fn apply(&mut self, events: Vec<TrackerEvent>, out: &mut Vec<VoicePushItem>) {
+    ///
+    /// `after_turn` marks events that follow a finished turn: a
+    /// conversation those open was opened by a push, not by a wake or the
+    /// device, so its first utterance carries no woken note.
+    fn apply(&mut self, events: Vec<TrackerEvent>, after_turn: bool, out: &mut Vec<VoicePushItem>) {
         for ev in events {
             match ev {
                 TrackerEvent::ConversationStarted => {
-                    self.next_starts_conversation = true;
+                    self.next_starts_conversation = !after_turn;
                     out.push(VoicePushItem::ConversationStarted);
                 }
                 TrackerEvent::ConversationEnded => {
                     self.next_starts_conversation = false;
+                    // Speech queued for a conversation that is over goes
+                    // nowhere; pushes still run.
+                    self.queue.retain(|p| matches!(p, Pending::Push { .. }));
                     out.push(VoicePushItem::ConversationEnded);
                 }
                 TrackerEvent::Wake => out.push(VoicePushItem::Wake),
@@ -242,7 +249,7 @@ impl ConverseHub {
                 tracker.on_device_stop()
             };
             let mut out = Vec::new();
-            dev.apply(events, &mut out);
+            dev.apply(events, false, &mut out);
             out
         };
         self.deliver(device_id, out).await;
@@ -260,6 +267,9 @@ impl ConverseHub {
             let Some(running) = dev.running.take() else {
                 return false;
             };
+            // Nothing is lost from the history: `run_llm_turn` stores the
+            // reply before TTS starts, and an abort during `thinking` means
+            // nothing was said yet.
             running.abort.abort();
             let mut out = Vec::new();
             if !running.orphaned {
@@ -267,7 +277,7 @@ impl ConverseHub {
                 out.push(VoicePushItem::Done);
                 if let Some(tracker) = dev.tracker.as_mut() {
                     let events = tracker.on_turn_done(Utc::now(), running.was_push);
-                    dev.apply(events, &mut out);
+                    dev.apply(events, true, &mut out);
                 }
             }
             out
@@ -322,7 +332,7 @@ impl ConverseHub {
             };
             let events = tracker.on_utterance(now, lu.utterance);
             let mut out = Vec::new();
-            dev.apply(events, &mut out);
+            dev.apply(events, false, &mut out);
             out
         };
         self.deliver(&lu.device, out).await;
@@ -341,7 +351,7 @@ impl ConverseHub {
                         return None;
                     }
                     let mut out = Vec::new();
-                    dev.apply(events, &mut out);
+                    dev.apply(events, false, &mut out);
                     Some((id.clone(), out))
                 })
                 .collect()
@@ -349,6 +359,18 @@ impl ConverseHub {
         for (device, out) in ended {
             self.deliver(&device, out).await;
         }
+    }
+
+    /// How many turns have been started, for tests asserting none was.
+    #[cfg(test)]
+    fn turns_started(&self) -> u64 {
+        self.next_turn.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn queued(&self, device: &str) -> usize {
+        let devices = self.devices.lock().unwrap();
+        devices.get(device).map_or(0, |d| d.queue.len())
     }
 
     #[cfg(test)]
@@ -494,7 +516,7 @@ impl ConverseHub {
                 if summary.end_requested {
                     events.extend(tracker.on_end_tool());
                 }
-                dev.apply(events, &mut out);
+                dev.apply(events, true, &mut out);
             }
             out
         };
@@ -596,6 +618,8 @@ mod tests {
         hub: Arc<ConverseHub>,
         stub: Arc<Stub>,
         started: mpsc::UnboundedReceiver<Started>,
+        /// Turns the test has seen start.
+        seen: u64,
     }
 
     fn harness_with(cfg: ConverseConfig) -> H {
@@ -608,7 +632,12 @@ mod tests {
             results: Default::default(),
         });
         let hub = ConverseHub::with_runner(cfg, stub.clone());
-        H { hub, stub, started }
+        H {
+            hub,
+            stub,
+            started,
+            seen: 0,
+        }
     }
 
     fn harness() -> H {
@@ -618,9 +647,17 @@ mod tests {
         })
     }
 
-    /// Let spawned turns and deliveries run.
-    async fn settle() {
-        tokio::time::sleep(StdDuration::from_millis(30)).await;
+    const WAIT: StdDuration = StdDuration::from_secs(2);
+
+    /// Poll `cond` until it holds, failing after [`WAIT`].
+    async fn wait_until(mut cond: impl FnMut() -> bool) {
+        tokio::time::timeout(WAIT, async {
+            while !cond() {
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("condition should hold within 2 s");
     }
 
     fn live(device: &str, text: &str) -> LiveUtterance {
@@ -656,15 +693,22 @@ mod tests {
         }
 
         async fn next_turn(&mut self) -> Started {
-            tokio::time::timeout(StdDuration::from_secs(2), self.started.recv())
+            self.seen += 1;
+            tokio::time::timeout(WAIT, self.started.recv())
                 .await
                 .expect("a turn should start")
                 .expect("the stub is alive")
         }
 
-        async fn no_turn(&mut self) {
-            settle().await;
-            assert_eq!(self.started.try_recv().ok(), None);
+        /// No turn beyond those seen has started. Turns start
+        /// synchronously inside the hub call that queues them, so this
+        /// needs no wait.
+        fn no_turn(&self) {
+            assert_eq!(self.hub.turns_started(), self.seen);
+        }
+
+        fn finished(&self) -> usize {
+            self.stub.finished.load(Ordering::SeqCst)
         }
 
         fn release(&self) {
@@ -685,21 +729,37 @@ mod tests {
         }
     }
 
+    fn name(item: VoicePushItem) -> &'static str {
+        match item {
+            VoicePushItem::Start { .. } => "start",
+            VoicePushItem::AssistantText(_) => "text",
+            VoicePushItem::AudioChunk(_) => "audio",
+            VoicePushItem::Done => "done",
+            VoicePushItem::Error(_) => "error",
+            VoicePushItem::ConversationStarted => "conversation_started",
+            VoicePushItem::ConversationEnded => "conversation_ended",
+            VoicePushItem::Wake => "wake",
+            VoicePushItem::Thinking => "thinking",
+            VoicePushItem::Expression { .. } => "expression",
+        }
+    }
+
+    /// Everything the device has been sent so far.
     fn names(rx: &mut mpsc::Receiver<VoicePushItem>) -> Vec<&'static str> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(name)
+            .collect()
+    }
+
+    /// The next `n` events, each waited for up to [`WAIT`].
+    async fn take(rx: &mut mpsc::Receiver<VoicePushItem>, n: usize) -> Vec<&'static str> {
         let mut out = Vec::new();
-        while let Ok(item) = rx.try_recv() {
-            out.push(match item {
-                VoicePushItem::Start { .. } => "start",
-                VoicePushItem::AssistantText(_) => "text",
-                VoicePushItem::AudioChunk(_) => "audio",
-                VoicePushItem::Done => "done",
-                VoicePushItem::Error(_) => "error",
-                VoicePushItem::ConversationStarted => "conversation_started",
-                VoicePushItem::ConversationEnded => "conversation_ended",
-                VoicePushItem::Wake => "wake",
-                VoicePushItem::Thinking => "thinking",
-                VoicePushItem::Expression { .. } => "expression",
-            });
+        for _ in 0..n {
+            let item = tokio::time::timeout(WAIT, rx.recv())
+                .await
+                .expect("an event should arrive")
+                .expect("the channel is open");
+            out.push(name(item));
         }
         out
     }
@@ -712,14 +772,13 @@ mod tests {
         assert_eq!(h.next_turn().await, said("最初", true));
         h.hear("a").await;
         h.hear("b").await;
-        h.no_turn().await;
+        h.no_turn();
         h.release();
         assert_eq!(h.next_turn().await, said("a\nb", false));
         // Turn 1 ran to its end rather than being cancelled.
-        assert_eq!(h.stub.finished.load(Ordering::SeqCst), 1);
+        assert_eq!(h.finished(), 1);
         h.release();
-        settle().await;
-        assert_eq!(h.stub.finished.load(Ordering::SeqCst), 2);
+        wait_until(|| h.finished() == 2).await;
     }
 
     #[tokio::test]
@@ -729,11 +788,12 @@ mod tests {
         h.hear("サフィーナ、天気は？").await;
         assert_eq!(h.next_turn().await, said("天気は？", true));
         let push = h.push("タイマーです");
-        h.no_turn().await;
+        wait_until(|| h.hub.queued(DEV) == 1).await;
+        h.no_turn();
         h.release();
         assert_eq!(h.next_turn().await, Started::Push("タイマーです".into()));
         h.hear("ありがとう").await;
-        h.no_turn().await;
+        h.no_turn();
         h.release();
         assert!(push.await.unwrap().is_ok());
         assert_eq!(h.next_turn().await, said("ありがとう", false));
@@ -742,16 +802,15 @@ mod tests {
 
     #[tokio::test]
     async fn tracker_events_reach_the_device() {
-        let mut h = harness();
+        let h = harness();
         let mut rx = h.subscribe(true);
         h.hear("サフィーナ").await;
         h.hear("おしまい").await;
-        settle().await;
         assert_eq!(
             names(&mut rx),
             vec!["conversation_started", "wake", "conversation_ended"]
         );
-        h.no_turn().await;
+        h.no_turn();
     }
 
     #[tokio::test]
@@ -782,9 +841,8 @@ mod tests {
         h.hear("サフィーナ、テレビの音だよ").await;
         h.next_turn().await;
         h.release();
-        settle().await;
         assert_eq!(
-            names(&mut rx),
+            take(&mut rx, 4).await,
             vec![
                 "conversation_started",
                 "thinking",
@@ -810,8 +868,73 @@ mod tests {
         h.release();
         assert_eq!(h.next_turn().await, said("二つ目", false));
         h.release();
-        settle().await;
+        wait_until(|| h.finished() == 2).await;
         assert_eq!(h.hub.tracker_state(DEV), Some(DeviceState::Conversing));
+    }
+
+    #[tokio::test]
+    async fn a_conversation_opened_by_a_push_carries_no_woken_note() {
+        let mut h = harness();
+        let mut rx = h.subscribe(true);
+        let push = h.push("タイマーです");
+        h.next_turn().await;
+        h.release();
+        assert!(push.await.unwrap().is_ok());
+        assert_eq!(
+            names(&mut rx),
+            vec!["thinking", "done", "conversation_started"]
+        );
+        h.hear("ありがとう").await;
+        assert_eq!(h.next_turn().await, said("ありがとう", false));
+        h.release();
+    }
+
+    #[tokio::test]
+    async fn queued_speech_is_dropped_when_the_conversation_ends() {
+        let mut h = harness();
+        let _rx = h.subscribe(true);
+        h.hear("サフィーナ、一つ目").await;
+        h.next_turn().await;
+        h.hear("二つ目").await;
+        let push = h.push("タイマーです");
+        wait_until(|| h.hub.queued(DEV) == 2).await;
+        h.hub.converse(DEV, false).await;
+        assert_eq!(h.hub.queued(DEV), 1);
+        h.release();
+        // The push still runs; the speech for the ended conversation never does.
+        assert_eq!(h.next_turn().await, Started::Push("タイマーです".into()));
+        h.release();
+        assert!(push.await.unwrap().is_ok());
+        h.no_turn();
+    }
+
+    #[tokio::test]
+    async fn queued_speech_is_dropped_when_the_agent_ends_the_conversation() {
+        let mut h = harness();
+        let mut rx = h.subscribe(true);
+        h.stub
+            .results
+            .lock()
+            .unwrap()
+            .push_back(Ok(DeviceTurnOutcome {
+                end_requested: true,
+                ..quiet()
+            }));
+        h.hear("サフィーナ、テレビの音だよ").await;
+        h.next_turn().await;
+        h.hear("まだテレビ").await;
+        h.release();
+        assert_eq!(
+            take(&mut rx, 4).await,
+            vec![
+                "conversation_started",
+                "thinking",
+                "done",
+                "conversation_ended"
+            ]
+        );
+        h.no_turn();
+        assert_eq!(h.hub.queued(DEV), 0);
     }
 
     #[tokio::test]
@@ -825,13 +948,19 @@ mod tests {
         assert!(h.hub.interrupt(DEV).await);
         assert_eq!(h.next_turn().await, said("やっぱりいいや", false));
         h.release();
-        settle().await;
+        // `thinking` … `push_done` stay paired across the abort.
+        assert_eq!(
+            take(&mut rx, 5).await,
+            vec![
+                "conversation_started",
+                "thinking",
+                "done",
+                "thinking",
+                "done"
+            ]
+        );
         // The aborted turn never reached its own `push_done`.
-        assert_eq!(h.stub.finished.load(Ordering::SeqCst), 1);
-        let events = names(&mut rx);
-        let thinking = events.iter().filter(|e| **e == "thinking").count();
-        let done = events.iter().filter(|e| **e == "done").count();
-        assert_eq!((thinking, done), (2, 2), "{events:?}");
+        assert_eq!(h.finished(), 1);
     }
 
     #[tokio::test]
@@ -852,12 +981,11 @@ mod tests {
         let mut h = harness();
         let mut rx = h.subscribe(false);
         h.hear("サフィーナ、聞こえる？").await;
-        h.no_turn().await;
+        h.no_turn();
         let push = h.push("タイマーです");
         assert_eq!(h.next_turn().await, Started::Push("タイマーです".into()));
         h.release();
         assert!(push.await.unwrap().is_ok());
-        settle().await;
         assert_eq!(names(&mut rx), vec!["thinking", "done"]);
         assert_eq!(h.hub.tracker_state(DEV), None);
     }
@@ -881,7 +1009,6 @@ mod tests {
         h.next_turn().await;
         h.release();
         assert!(push.await.unwrap().is_ok());
-        settle().await;
         assert_eq!(names(&mut rx), vec!["thinking", "done"]);
         assert_eq!(h.hub.tracker_state(DEV), None);
     }
@@ -894,18 +1021,12 @@ mod tests {
         h.hear("天気は？").await;
         assert_eq!(h.next_turn().await, said("天気は？", true));
         h.release();
-        settle().await;
-        h.hub.converse(DEV, false).await;
-        settle().await;
         assert_eq!(
-            names(&mut rx),
-            vec![
-                "conversation_started",
-                "thinking",
-                "done",
-                "conversation_ended"
-            ]
+            take(&mut rx, 3).await,
+            vec!["conversation_started", "thinking", "done"]
         );
+        h.hub.converse(DEV, false).await;
+        assert_eq!(names(&mut rx), vec!["conversation_ended"]);
     }
 
     #[tokio::test]
@@ -915,7 +1036,7 @@ mod tests {
         h.hear("サフィーナ、長い話をして").await;
         h.next_turn().await;
         let push = h.push("タイマーです");
-        settle().await;
+        wait_until(|| h.hub.queued(DEV) == 1).await;
         h.unsubscribe();
         h.hub.device_gone(DEV).await;
         assert!(matches!(push.await.unwrap(), Err(VoicePushError::Offline)));
@@ -923,20 +1044,19 @@ mod tests {
 
         let mut rx = h.subscribe(true);
         h.release();
-        settle().await;
         // The turn ran to its end, so its history is whole.
-        assert_eq!(h.stub.finished.load(Ordering::SeqCst), 1);
+        wait_until(|| h.finished() == 1).await;
         // Nothing of the old conversation reaches the new subscription,
         // and the device starts idle: speech without the name is ignored.
         h.hear("天気は？").await;
-        h.no_turn().await;
+        h.no_turn();
         assert_eq!(names(&mut rx), Vec::<&str>::new());
         assert_eq!(h.hub.tracker_state(DEV), Some(DeviceState::Idle));
     }
 
     #[tokio::test]
     async fn live_utterances_for_unknown_or_unsubscribed_devices_are_ignored() {
-        let mut h = harness();
+        let h = harness();
         let mut rx = h.subscribe(true);
         let (live_tx, live_rx) = mpsc::channel(8);
         h.hub.spawn(Weak::new(), live_rx);
@@ -945,9 +1065,9 @@ mod tests {
             .await
             .unwrap();
         live_tx.send(live(DEV, "サフィーナ")).await.unwrap();
-        settle().await;
-        assert_eq!(names(&mut rx), vec!["conversation_started", "wake"]);
-        h.no_turn().await;
+        // The loop is sequential: the ghost was handled before these.
+        assert_eq!(take(&mut rx, 2).await, vec!["conversation_started", "wake"]);
+        h.no_turn();
         assert_eq!(h.hub.tracker_state("ghost"), None);
     }
 
@@ -957,10 +1077,8 @@ mod tests {
         let mut rx = h.subscribe(true);
         h.hear("サフィーナ").await;
         h.hub.tick_at(t0() + chrono::Duration::seconds(19)).await;
-        settle().await;
         assert_eq!(names(&mut rx), vec!["conversation_started", "wake"]);
         h.hub.tick_at(t0() + chrono::Duration::seconds(20)).await;
-        settle().await;
         assert_eq!(names(&mut rx), vec!["conversation_ended"]);
     }
 }
