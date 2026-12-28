@@ -12,6 +12,7 @@ pub mod client_tools;
 pub mod config_tools;
 pub mod page_tools;
 pub mod policy;
+pub mod random_tools;
 pub mod session_tools;
 pub mod skill_tools;
 pub mod subagent;
@@ -579,6 +580,8 @@ mod tests {
         "timer_cancel",
         "timer_status",
         "timer_config",
+        "random_pick",
+        "random_config",
     ];
 
     #[test]
@@ -716,7 +719,14 @@ mod tests {
         // The timer tools, registered by `lib.rs` beside the default set.
         let timer_manager = crate::timer::TimerManager::new(Arc::new(NullDispatch));
         timer_tools::register_timer_tools(&tools, timer_manager, &ws.workspace.root).await;
-        config_tools::register_timer_config(&tools, &ws.workspace.root, cfg, Arc::clone(&ws)).await;
+        config_tools::register_timer_config(
+            &tools,
+            &ws.workspace.root,
+            cfg.clone(),
+            Arc::clone(&ws),
+        )
+        .await;
+        random_tools::register_random_tools(&tools, &ws.workspace.root, cfg, Arc::clone(&ws)).await;
         let names: Vec<String> = tools.entries().await.into_iter().map(|(n, _)| n).collect();
         for expected in PRIVATE_READ_TOOLS.iter().chain(["skill_uninstall"].iter()) {
             assert!(
@@ -808,7 +818,14 @@ mod tests {
         let timer_manager = crate::timer::TimerManager::new(Arc::new(NullDispatch));
         timer_tools::register_timer_tools(&tools, Arc::clone(&timer_manager), &ws.workspace.root)
             .await;
-        config_tools::register_timer_config(&tools, &ws.workspace.root, cfg, Arc::clone(&ws)).await;
+        config_tools::register_timer_config(
+            &tools,
+            &ws.workspace.root,
+            cfg.clone(),
+            Arc::clone(&ws),
+        )
+        .await;
+        random_tools::register_random_tools(&tools, &ws.workspace.root, cfg, Arc::clone(&ws)).await;
         let entries = tools.entries().await;
         let want: Vec<(&str, ToolKind, Option<ToolGroup>)> = vec![
             ("file_append", ToolKind::Edit, Some(ToolGroup::Fs)),
@@ -832,6 +849,8 @@ mod tests {
             ("timer_cancel", ToolKind::Delete, None),
             ("timer_status", ToolKind::Search, None),
             ("timer_config", ToolKind::Edit, None),
+            ("random_pick", ToolKind::Read, None),
+            ("random_config", ToolKind::Edit, None),
         ];
         for (name, kind, group) in want {
             let (_, entry) = entries.iter().find(|(n, _)| n == name).expect(name);

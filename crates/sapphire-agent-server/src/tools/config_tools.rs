@@ -5,11 +5,13 @@
 //! describe work the agent does on its own. One `ConfigTool`, registered
 //! once per directory with only the directory differing, is what lets a
 //! chat room read and write them. `<workspace>/timer/*.md`, the timer
-//! presets, are the fourth.
+//! presets, are the fourth, and `<workspace>/random/*.md`, the
+//! `random_pick` presets, the fifth.
 //!
 //! The `admin` group governs both registration and per-turn access through
 //! the shared permission decision — except for timer presets, which any
-//! room that can start a timer may edit (see [`ConfigDir::admin_gated`]). The write side also refuses content the
+//! room that can start a timer may edit, and random presets, likewise
+//! (see [`ConfigDir::admin_gated`]). The write side also refuses content the
 //! loaders would drop, so an unusable definition cannot silently be installed.
 
 use crate::autonomous::{CONTINUE_PROMPT, marker};
@@ -42,15 +44,17 @@ pub enum ConfigDir {
     Autonomous,
     Agents,
     Timer,
+    Random,
 }
 
 impl ConfigDir {
     /// Every directory, in the order the tool names sort. Task 7 walks
     /// this to register one tool per entry.
-    pub const ALL: [ConfigDir; 4] = [
+    pub const ALL: [ConfigDir; 5] = [
         ConfigDir::Agents,
         ConfigDir::Autonomous,
         ConfigDir::Heartbeat,
+        ConfigDir::Random,
         ConfigDir::Timer,
     ];
 
@@ -61,6 +65,7 @@ impl ConfigDir {
             ConfigDir::Autonomous => "autonomous",
             ConfigDir::Agents => "agents",
             ConfigDir::Timer => "timer",
+            ConfigDir::Random => "random",
         }
     }
 
@@ -71,6 +76,7 @@ impl ConfigDir {
             ConfigDir::Autonomous => "autonomous_config",
             ConfigDir::Agents => "agent_config",
             ConfigDir::Timer => "timer_config",
+            ConfigDir::Random => "random_config",
         }
     }
 
@@ -80,9 +86,10 @@ impl ConfigDir {
     /// is a decision the parent model makes per delegation rather than an
     /// on/off switch on the file. Offering `set_enabled` there would mean
     /// inventing a flag nothing reads.
-    /// A timer preset has none either: it runs when `timer_preset` starts it.
+    /// A timer preset has none either: it runs when `timer_preset` starts it;
+    /// nor a random preset, which is drawn from when `random_pick` names it.
     pub fn supports_enabled(&self) -> bool {
-        !matches!(self, Self::Agents | Self::Timer)
+        !matches!(self, Self::Agents | Self::Timer | Self::Random)
     }
 
     /// Whether the `admin` group governs this directory's tool.
@@ -93,9 +100,10 @@ impl ConfigDir {
     /// harmless to change; it goes wherever the timer goes, which is
     /// every room. Its files are still guarded from the `fs` write tools
     /// (`definition_owner`), so `timer_config`'s validation is the one way
-    /// in.
+    /// in. A random preset is a list of labels to draw from, and as
+    /// harmless.
     pub fn admin_gated(&self) -> bool {
-        !matches!(self, Self::Timer)
+        !matches!(self, Self::Timer | Self::Random)
     }
 }
 
@@ -360,6 +368,18 @@ impl ConfigTool {
                  flag, so `set_enabled` is not one of this tool's actions. An edit applies \
                  from the next start; a running timer keeps the preset it started with.",
             );
+        } else if dir == ConfigDir::Random {
+            description.push_str(
+                " A preset is what `random_pick` draws from: frontmatter `choices` (a list \
+                 of labels, at most 1,000, each at most 120 bytes), `unique` (optional, \
+                 default false; true deals each choice at most once per call, like cards). \
+                 The body, at most 1,000 bytes, \
+                 describes the preset and is shown in `random_pick`'s description, which a \
+                 `write` refreshes at once. Every preset is listed in \
+                 `random_pick`'s own description, at most 32 of them and the rest as a \
+                 count. A preset has no `enabled:` flag, so `set_enabled` is not one of \
+                 this tool's actions.",
+            );
         } else {
             description.push_str(
                 " These tools are available only in sessions whose permission profile lists \
@@ -456,6 +476,10 @@ impl ConfigTool {
             "timer_config accepts `list`, `read`, `write`. A timer preset runs when \
              `timer_preset` starts it, so it has no on/off state for `set_enabled` to flip."
                 .to_string()
+        } else if self.dir == ConfigDir::Random {
+            "random_config accepts `list`, `read`, `write`. A random preset is drawn from \
+             when `random_pick` names it, so it has no on/off state for `set_enabled` to flip."
+                .to_string()
         } else {
             format!(
                 "{} accepts `list`, `read`, `write`. A subagent definition runs when it \
@@ -536,6 +560,9 @@ fn parse_for_listing(dir: ConfigDir, name: &str, raw: &str) -> Result<(), String
         }
         ConfigDir::Timer => {
             crate::timer_config::parse_definition(name, raw)?;
+        }
+        ConfigDir::Random => {
+            crate::random_config::parse_definition(name, raw)?;
         }
         ConfigDir::Agents => {
             crate::agents::parse_definition(name, raw)?;
@@ -645,6 +672,11 @@ impl ConfigTool {
                     .map_err(|e| anyhow!("refusing to write {name}.md: {e}"))?;
                 Ok(())
             }
+            ConfigDir::Random => {
+                crate::random_config::parse_definition(name, content)
+                    .map_err(|e| anyhow!("refusing to write {name}.md: {e}"))?;
+                Ok(())
+            }
             ConfigDir::Agents => {
                 let def = crate::agents::parse_definition(name, content)
                     .map_err(|e| anyhow!("refusing to write {name}.md: {e}"))?;
@@ -667,9 +699,10 @@ impl ConfigTool {
         }
     }
 
-    /// Make a freshly written agent definition usable without a restart.
+    /// Make a freshly written definition usable without a restart.
     ///
-    /// Only `Agents` has state to refresh. Both back-references are
+    /// `Random` refreshes `random_pick`'s description, which lists the
+    /// presets; otherwise only `Agents` has state to refresh. Both back-references are
     /// `Weak` and either may be gone (the tool built for a test, or a
     /// deployment that did not wire them up); when that happens the file
     /// is still written and the change simply takes effect at the next
@@ -680,6 +713,12 @@ impl ConfigTool {
     /// Refreshing only the first would make a definition callable but
     /// invisible.
     async fn after_write(&self) {
+        if self.dir == ConfigDir::Random {
+            // `random_pick` lists the presets in its description.
+            crate::tools::random_tools::refresh_random_pick_spec(&self.tool_set, &self.dir_path())
+                .await;
+            return;
+        }
         if self.dir != ConfigDir::Agents {
             return;
         }
@@ -1151,7 +1190,7 @@ pub(crate) fn test_workspace() -> (tempfile::TempDir, PathBuf, Arc<WorkspaceStat
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     std::fs::create_dir_all(root.join(".sapphire-agent")).unwrap();
-    for sub in ["heartbeat", "autonomous", "agents", "timer"] {
+    for sub in ["heartbeat", "autonomous", "agents", "timer", "random"] {
         std::fs::create_dir_all(root.join(sub)).unwrap();
     }
     let ws = Workspace::from_root(&TEST_CTX, &root).unwrap();
@@ -1943,6 +1982,7 @@ mod tests {
                 "agent_config",
                 "autonomous_config",
                 "heartbeat_config",
+                "random_config",
                 "timer_config"
             ]
         );

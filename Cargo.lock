@@ -10314,6 +10314,7 @@ dependencies = [
  "jiff 1.1.1",
  "libc",
  "matrix-sdk",
+ "rand 0.9.4",
  "reqwest 0.12.28",
  "rmcp",
  "rustls 0.23.49",
