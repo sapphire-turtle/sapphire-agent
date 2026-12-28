@@ -8,6 +8,7 @@
 
 pub mod audio;
 pub mod cache;
+pub mod converse;
 pub mod ingest;
 pub mod models;
 pub mod router;
