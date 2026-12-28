@@ -283,7 +283,9 @@ impl ConverseHub {
                 // The aborted turn never sends its own `push_done`.
                 out.push(VoicePushItem::Done);
                 if let Some(tracker) = dev.tracker.as_mut() {
-                    let events = tracker.on_turn_done(Utc::now(), running.was_push);
+                    // An interrupted push was cut off, not heard out: it
+                    // opens no conversation.
+                    let events = tracker.on_turn_done(Utc::now(), false);
                     dev.apply(events, None, &mut out);
                 }
             }
@@ -510,7 +512,10 @@ impl ConverseHub {
                 {
                     tracker.on_reply_audio(at, summary.reply_samples);
                 }
-                let mut events = tracker.on_turn_done(Utc::now(), running.was_push);
+                // Only a push the device actually heard opens a
+                // conversation; one that failed or said nothing does not.
+                let spoken_push = running.was_push && summary.reply_samples > 0;
+                let mut events = tracker.on_turn_done(Utc::now(), spoken_push);
                 if summary.end_requested {
                     events.extend(tracker.on_end_tool());
                 }
@@ -913,10 +918,38 @@ mod tests {
         assert_eq!(h.hub.tracker_state(DEV), Some(DeviceState::Conversing));
     }
 
+    /// A turn that spoke: one second of reply audio.
+    fn spoke() -> DeviceTurnOutcome {
+        DeviceTurnOutcome {
+            reply_samples: 16_000,
+            first_chunk_at: Some(Utc::now()),
+            end_requested: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_push_that_failed_or_said_nothing_opens_no_conversation() {
+        for result in [Err(VoicePushError::Other("tts".into())), Ok(quiet())] {
+            let mut h = harness();
+            let mut rx = h.subscribe(true);
+            h.stub.results.lock().unwrap().push_back(result);
+            let push = h.push("タイマーです");
+            h.next_turn().await;
+            h.release();
+            let _ = push.await.unwrap();
+            assert_eq!(names(&mut rx), vec!["thinking", "done"]);
+            assert_eq!(h.hub.tracker_state(DEV), Some(DeviceState::Idle));
+            // Speech without the name still goes nowhere.
+            h.hear("ありがとう").await;
+            h.no_turn();
+        }
+    }
+
     #[tokio::test]
     async fn a_conversation_opened_by_a_push_carries_no_woken_note() {
         let mut h = harness();
         let mut rx = h.subscribe(true);
+        h.stub.results.lock().unwrap().push_back(Ok(spoke()));
         let push = h.push("タイマーです");
         h.next_turn().await;
         h.release();
@@ -1007,7 +1040,7 @@ mod tests {
     #[tokio::test]
     async fn interrupting_a_push_resolves_its_caller() {
         let mut h = harness();
-        let _rx = h.subscribe(true);
+        let mut rx = h.subscribe(true);
         let push = h.push("タイマーです");
         h.next_turn().await;
         assert!(h.hub.interrupt(DEV).await);
@@ -1015,6 +1048,9 @@ mod tests {
             push.await.unwrap(),
             Err(VoicePushError::Other(m)) if m == "interrupted"
         ));
+        // Cut off, not heard out: no conversation opens.
+        assert_eq!(names(&mut rx), vec!["thinking", "done"]);
+        assert_eq!(h.hub.tracker_state(DEV), Some(DeviceState::Idle));
     }
 
     #[tokio::test]
