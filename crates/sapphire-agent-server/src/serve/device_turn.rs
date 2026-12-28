@@ -320,7 +320,7 @@ pub(crate) async fn run_device_turn(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::provider::{ChatResponse, ContentPart, Role, ToolCall};
     use crate::serve::{ChatLog, ServeState, StubProvider, VoiceSubscriber};
@@ -330,7 +330,7 @@ mod tests {
 
     const DEVICE: &str = "desk-1";
 
-    fn reply(text: &str) -> ChatResponse {
+    pub(in crate::serve) fn reply(text: &str) -> ChatResponse {
         ChatResponse {
             prompt_usage: None,
             text: Some(text.to_string()),
@@ -365,6 +365,14 @@ mod tests {
     /// (60 ms of tone per reply, three 20 ms chunks) and whose tool set
     /// carries the avatar and device tools.
     fn voice_state(responses: Vec<ChatResponse>) -> (Arc<ServeState>, ChatLog) {
+        voice_state_with(responses, |_| {})
+    }
+
+    /// [`voice_state`] with a further tweak to the config.
+    pub(in crate::serve) fn voice_state_with(
+        responses: Vec<ChatResponse>,
+        tweak: impl FnOnce(&mut crate::config::Config),
+    ) -> (Arc<ServeState>, ChatLog) {
         let provider = StubProvider::new(responses);
         let log = provider.call_log();
         let mut state = ServeState::build_for_test_with_config(
@@ -400,6 +408,7 @@ mod tests {
                     .get_mut("developer")
                     .unwrap()
                     .voice_pipeline = Some("mock".into());
+                tweak(config);
             },
         );
         let s = Arc::get_mut(&mut state).expect("a fresh state has one owner");

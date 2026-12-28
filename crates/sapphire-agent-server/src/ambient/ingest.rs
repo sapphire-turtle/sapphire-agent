@@ -138,7 +138,7 @@ pub fn routes(state: Arc<AmbientState>) -> Router {
         .with_state(state)
 }
 
-/// Resolve the bearer to a device name, or the error response to return.
+/// Resolve the bearer to a device id, or the error response to return.
 ///
 /// Every refusal `DeviceAuth::resolve` can give (unknown token, retired
 /// key, key from before profiles that no room profile lists) collapses to
@@ -159,7 +159,9 @@ async fn authenticate(state: &AmbientState, headers: &HeaderMap) -> Result<Strin
     }
     let token = crate::serve::extract_bearer(headers).ok_or(StatusCode::UNAUTHORIZED)?;
     match state.devices.resolve(&token).await {
-        Ok(r) => Ok(r.device.name),
+        // The key id, the same string `voice/subscribe` uses for the device:
+        // the conversation hub joins live transcripts to subscriptions on it.
+        Ok(r) => Ok(r.device.id.to_string()),
         Err(crate::device_auth::AuthError::Forbidden) => Err(StatusCode::FORBIDDEN),
         Err(crate::device_auth::AuthError::Refused) => {
             debug!("ambient: rejected bearer (unknown, retired, or bound to no room profile)");
@@ -353,6 +355,15 @@ mod tests {
         crate::device_auth::testing::device_auth(&[("sa-dev-good", "pendant")], &room_profiles)
     }
 
+    async fn token_device_id(auth: &crate::device_auth::DeviceAuth) -> String {
+        auth.resolve("sa-dev-good")
+            .await
+            .unwrap()
+            .device
+            .id
+            .to_string()
+    }
+
     fn harness_with(depth: usize, enabled: bool) -> (Router, mpsc::Receiver<Segment>) {
         let (app, rx, _live_rx) = harness_queues(depth, enabled);
         (app, rx)
@@ -363,6 +374,21 @@ mod tests {
         depth: usize,
         enabled: bool,
     ) -> (Router, mpsc::Receiver<Segment>, mpsc::Receiver<Segment>) {
+        let (app, rx, live_rx, _auth) = harness_auth(depth, enabled);
+        (app, rx, live_rx)
+    }
+
+    /// [`harness_queues`] plus the `DeviceAuth` it runs on, to ask what
+    /// device id a token resolves to.
+    fn harness_auth(
+        depth: usize,
+        enabled: bool,
+    ) -> (
+        Router,
+        mpsc::Receiver<Segment>,
+        mpsc::Receiver<Segment>,
+        Arc<crate::device_auth::DeviceAuth>,
+    ) {
         let device_auth = device_auth_fixture();
         let (tx, rx) = mpsc::channel(depth);
         let (live_tx, live_rx) = mpsc::channel(depth);
@@ -370,8 +396,13 @@ mod tests {
             enabled,
             ..Default::default()
         };
-        let state = Arc::new(AmbientState::new(cfg, device_auth, tx, live_tx));
-        (routes(state), rx, live_rx)
+        let state = Arc::new(AmbientState::new(
+            cfg,
+            Arc::clone(&device_auth),
+            tx,
+            live_tx,
+        ));
+        (routes(state), rx, live_rx, device_auth)
     }
 
     async fn post_segment(app: &Router, id: &str, live: bool) -> StatusCode {
@@ -429,7 +460,7 @@ mod tests {
 
     #[tokio::test]
     async fn accepts_a_well_formed_segment_and_enqueues_it() {
-        let (app, _rx, mut rx) = harness_queues(16, true);
+        let (app, _rx, mut rx, auth) = harness_auth(16, true);
         let res = app
             .oneshot(
                 Request::post(ingest_uri("seg-1", true))
@@ -444,7 +475,8 @@ mod tests {
         let seg = rx.try_recv().expect("segment enqueued");
         assert_eq!(seg.segment, "seg-1");
         assert_eq!(
-            seg.device, "pendant",
+            seg.device,
+            token_device_id(&auth).await,
             "identity comes from the key, not the URL"
         );
         assert!(seg.live);
@@ -788,7 +820,7 @@ mod tests {
 
     #[tokio::test]
     async fn hello_reports_ingest_parameters_without_being_required() {
-        let (app, _rx) = harness();
+        let (app, _rx, _live_rx, auth) = harness_auth(16, true);
         let res = app
             .oneshot(
                 Request::post("/audio/hello")
@@ -803,7 +835,7 @@ mod tests {
             .await
             .unwrap();
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(v["device"], "pendant");
+        assert_eq!(v["device"], token_device_id(&auth).await);
         assert_eq!(v["sample_rate"], 16000);
         assert_eq!(v["accepts"][0], "audio/L16");
         assert_eq!(v["downlink"], false, "reserved for S4, not implemented");

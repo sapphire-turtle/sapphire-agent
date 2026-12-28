@@ -625,6 +625,10 @@ async fn rpc_post(
             )
             .await
         }
+        "voice/converse" => {
+            handle_voice_converse(state, req_id, req.params, authenticated_device_id).await
+        }
+        "voice/interrupt" => handle_voice_interrupt(state, req_id, authenticated_device_id).await,
         _ => {
             let body = error_response(req_id, -32601, "Method not found");
             body.into_response()
@@ -1352,6 +1356,93 @@ async fn handle_voice_subscribe(
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)))
         .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// voice/converse, voice/interrupt — the device's own say over a conversation
+// ---------------------------------------------------------------------------
+
+/// Why `device_id` may not drive a conversation, as the JSON-RPC error to
+/// answer with: conversation is off for the whole server, or the device
+/// holds no `converse: true` subscription.
+async fn converse_refusal(
+    state: &ServeState,
+    req_id: &Value,
+    device_id: &str,
+) -> Option<axum::response::Response> {
+    if !(state.config.ambient.enabled && state.config.ambient.converse.enabled()) {
+        return Some(
+            error_response(req_id.clone(), -32602, "conversation is not enabled").into_response(),
+        );
+    }
+    let converses = state
+        .voice_subscribers
+        .lock()
+        .await
+        .get(device_id)
+        .is_some_and(|sub| sub.converse);
+    if !converses {
+        return Some(
+            error_response(
+                req_id.clone(),
+                -32602,
+                "device has no converse subscription",
+            )
+            .into_response(),
+        );
+    }
+    None
+}
+
+fn rpc_result(id: Value, result: Value) -> axum::response::Response {
+    axum::Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
+}
+
+/// `voice/converse {action: "start" | "stop"}`: the device opens or closes
+/// a conversation itself (a button, a gesture) instead of by voice.
+async fn handle_voice_converse(
+    state: Arc<ServeState>,
+    req_id: Value,
+    params: Option<Value>,
+    authenticated_device_id: String,
+) -> axum::response::Response {
+    if let Some(refusal) = converse_refusal(&state, &req_id, &authenticated_device_id).await {
+        return refusal;
+    }
+    let start = match params.as_ref().and_then(|p| p["action"].as_str()) {
+        Some("start") => true,
+        Some("stop") => false,
+        _ => {
+            return error_response(
+                req_id,
+                -32602,
+                "params.action must be \"start\" or \"stop\"",
+            )
+            .into_response();
+        }
+    };
+    // Idempotent; `lib.rs` binds it too, but the hub is useless unbound.
+    state.converse_hub.bind(Arc::downgrade(&state));
+    state
+        .converse_hub
+        .converse(&authenticated_device_id, start)
+        .await;
+    rpc_result(req_id, json!({}))
+}
+
+/// `voice/interrupt`: stop the turn the device is speaking, leaving
+/// anything queued behind it. `interrupted` says whether one was running.
+async fn handle_voice_interrupt(
+    state: Arc<ServeState>,
+    req_id: Value,
+    authenticated_device_id: String,
+) -> axum::response::Response {
+    if let Some(refusal) = converse_refusal(&state, &req_id, &authenticated_device_id).await {
+        return refusal;
+    }
+    state.converse_hub.bind(Arc::downgrade(&state));
+    let interrupted = state.converse_hub.interrupt(&authenticated_device_id).await;
+    rpc_result(req_id, json!({ "interrupted": interrupted }))
 }
 
 /// Forward [`VoicePushItem`]s from the per-subscriber mpsc channel into
@@ -6179,6 +6270,295 @@ mod tests {
         // A plain satellite now: no tracker comes back.
         hub.converse(&device_id, true).await;
         assert_eq!(hub.tracker_state(&device_id), None);
+    }
+
+    /// `[ambient]` on with one wake name, over the mock voice pipeline.
+    fn converse_state(responses: Vec<crate::provider::ChatResponse>) -> Arc<ServeState> {
+        device_turn::tests::voice_state_with(responses, |config| {
+            config.ambient.enabled = true;
+            config.ambient.converse.wake_names = vec!["さふぃーな".into()];
+        })
+        .0
+    }
+
+    async fn fixture_device_id(state: &ServeState) -> String {
+        state
+            .device_auth
+            .resolve("sa-acp-token")
+            .await
+            .expect("fixture token should resolve")
+            .device
+            .id
+            .to_string()
+    }
+
+    /// Register a subscription for `device_id` and hand back what the
+    /// device would receive.
+    async fn register(
+        state: &ServeState,
+        device_id: &str,
+        converse: bool,
+    ) -> mpsc::Receiver<crate::voice::VoicePushItem> {
+        let (tx, rx) = mpsc::channel(256);
+        state.voice_subscribers.lock().await.insert(
+            device_id.to_string(),
+            VoiceSubscriber {
+                room_profile: "developer".into(),
+                tx,
+                converse,
+                avatar: None,
+            },
+        );
+        rx
+    }
+
+    async fn body_json(response: axum::response::Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn recv_soon(
+        rx: &mut mpsc::Receiver<crate::voice::VoicePushItem>,
+    ) -> Option<crate::voice::VoicePushItem> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the device got an event in time")
+    }
+
+    async fn call_converse(state: &Arc<ServeState>, device_id: &str, params: Value) -> Value {
+        body_json(
+            handle_voice_converse(
+                Arc::clone(state),
+                json!(1),
+                Some(params),
+                device_id.to_string(),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn call_interrupt(state: &Arc<ServeState>, device_id: &str) -> Value {
+        body_json(handle_voice_interrupt(Arc::clone(state), json!(1), device_id.to_string()).await)
+            .await
+    }
+
+    #[tokio::test]
+    async fn converse_start_sends_conversation_started_down_the_subscription() {
+        let state = converse_state(Vec::new());
+        let device_id = fixture_device_id(&state).await;
+        let mut rx = register(&state, &device_id, true).await;
+
+        let v = call_converse(&state, &device_id, json!({"action": "start"})).await;
+        assert_eq!(v["result"], json!({}), "{v}");
+        assert!(matches!(
+            recv_soon(&mut rx).await,
+            Some(crate::voice::VoicePushItem::ConversationStarted)
+        ));
+
+        let v = call_converse(&state, &device_id, json!({"action": "stop"})).await;
+        assert_eq!(v["result"], json!({}), "{v}");
+        assert!(matches!(
+            recv_soon(&mut rx).await,
+            Some(crate::voice::VoicePushItem::ConversationEnded)
+        ));
+
+        let v = call_converse(&state, &device_id, json!({"action": "pause"})).await;
+        assert_eq!(v["error"]["code"], -32602, "{v}");
+    }
+
+    #[tokio::test]
+    async fn converse_without_subscription_is_refused() {
+        let state = converse_state(Vec::new());
+        let device_id = fixture_device_id(&state).await;
+        let expect = "device has no converse subscription";
+
+        // No subscription at all.
+        let v = call_converse(&state, &device_id, json!({"action": "start"})).await;
+        assert_eq!(v["error"]["code"], -32602, "{v}");
+        assert_eq!(v["error"]["message"], expect, "{v}");
+        let v = call_interrupt(&state, &device_id).await;
+        assert_eq!(v["error"]["message"], expect, "{v}");
+
+        // A plain satellite is no better.
+        let _rx = register(&state, &device_id, false).await;
+        let v = call_converse(&state, &device_id, json!({"action": "start"})).await;
+        assert_eq!(v["error"]["message"], expect, "{v}");
+        let v = call_interrupt(&state, &device_id).await;
+        assert_eq!(v["error"]["message"], expect, "{v}");
+    }
+
+    #[tokio::test]
+    async fn interrupt_with_nothing_running_returns_false() {
+        let state = converse_state(Vec::new());
+        let device_id = fixture_device_id(&state).await;
+        let _rx = register(&state, &device_id, true).await;
+        let v = call_interrupt(&state, &device_id).await;
+        assert_eq!(v["result"], json!({"interrupted": false}), "{v}");
+    }
+
+    #[tokio::test]
+    async fn converse_is_refused_when_not_enabled() {
+        // Wake names but `[ambient]` off, then `[ambient]` on but no names.
+        for (ambient, names) in [(false, true), (true, false)] {
+            let state = device_turn::tests::voice_state_with(Vec::new(), |config| {
+                config.ambient.enabled = ambient;
+                if names {
+                    config.ambient.converse.wake_names = vec!["さふぃーな".into()];
+                }
+            })
+            .0;
+            let device_id = fixture_device_id(&state).await;
+            let _rx = register(&state, &device_id, true).await;
+            let v = call_converse(&state, &device_id, json!({"action": "start"})).await;
+            assert_eq!(v["error"]["code"], -32602, "{v}");
+            assert_eq!(v["error"]["message"], "conversation is not enabled", "{v}");
+            let v = call_interrupt(&state, &device_id).await;
+            assert_eq!(v["error"]["code"], -32602, "{v}");
+            assert_eq!(v["error"]["message"], "conversation is not enabled", "{v}");
+        }
+    }
+
+    fn ingest_request(segment: &str) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::post(format!(
+            "/audio/ingest?segment={segment}&started_at=1787000000000&rate=16000&live=1"
+        ))
+        .header("authorization", "Bearer sa-acp-token")
+        .header("content-type", "audio/L16")
+        // Two seconds, so the speaker embedder runs too.
+        .body(axum::body::Body::from(vec![0u8; 64_000]))
+        .unwrap()
+    }
+
+    fn ingest_routes(
+        state: &ServeState,
+    ) -> (
+        axum::Router,
+        mpsc::Receiver<crate::ambient::ingest::Segment>,
+        mpsc::Sender<crate::ambient::ingest::Segment>,
+        mpsc::Receiver<crate::ambient::ingest::Segment>,
+    ) {
+        use crate::ambient::ingest;
+        let (tx, replay_rx) = mpsc::channel(16);
+        let (live_tx, live_rx) = mpsc::channel(16);
+        let routes = ingest::routes(Arc::new(ingest::AmbientState::new(
+            state.config.ambient.clone(),
+            Arc::clone(&state.device_auth),
+            tx,
+            live_tx.clone(),
+        )));
+        (routes, replay_rx, live_tx, live_rx)
+    }
+
+    /// Ingest names a device by one route and `voice/subscribe` by another;
+    /// the hub joins them, so they must agree for the same token.
+    #[tokio::test]
+    async fn ingest_and_subscribe_resolve_the_same_device_name() {
+        use tower::ServiceExt as _;
+        let state = converse_state(Vec::new());
+        let (routes, _replay, _live_tx, mut live_rx) = ingest_routes(&state);
+        let status = routes
+            .oneshot(ingest_request("seg-1"))
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, StatusCode::OK);
+        let seg = live_rx.recv().await.expect("a live segment was admitted");
+        assert_eq!(seg.device, fixture_device_id(&state).await);
+    }
+
+    /// Wake by name through the whole server side: ingest → worker → hub →
+    /// agent turn → the device's subscription.
+    #[tokio::test]
+    async fn a_wake_name_in_a_live_segment_runs_a_turn_on_the_subscription() {
+        use crate::ambient::{audio, cache, speaker, transcript, worker};
+        use crate::voice::VoicePushItem as I;
+        use tower::ServiceExt as _;
+
+        let state = converse_state(vec![device_turn::tests::reply("晴れです")]);
+        let device_id = fixture_device_id(&state).await;
+        let mut sub = register(&state, &device_id, true).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (routes, replay_rx, _live_tx, live_rx) = ingest_routes(&state);
+        let (converse_tx, converse_rx) = mpsc::channel(16);
+        let w = worker::Worker {
+            gate: Box::new(audio::PassthroughGate::new()),
+            embedder: Box::new(audio::FixedEmbedder::new(vec![1.0, 0.0])),
+            stt: Arc::new(crate::voice::MockStt::new(
+                "mock".into(),
+                "さふぃーな、天気は？".into(),
+            )),
+            registry: speaker::registry::SpeakerRegistry::open(
+                root.join("voices"),
+                root.join("emb"),
+                "test-model".into(),
+                0.55,
+            )
+            .unwrap(),
+            candidates: Arc::new(std::sync::Mutex::new(
+                speaker::candidates::CandidateStore::open(
+                    root.join("candidates"),
+                    "test-model".into(),
+                )
+                .unwrap(),
+            )),
+            cache: cache::AudioCache::open(root.join("audio")).unwrap(),
+            transcripts: transcript::TranscriptStore::open(root.join("transcripts"), 4).unwrap(),
+            voices_dir: root.join("voices"),
+            min_embed_ms: 1500,
+            promote_after_seconds: 60,
+            promote_after_days: 2,
+            day_boundary_hour: 4,
+            language: None,
+            converse_tx: Some(converse_tx),
+        };
+        tokio::spawn(worker::run(w, live_rx, replay_rx));
+        state
+            .converse_hub
+            .spawn(Arc::downgrade(&state), converse_rx);
+
+        let status = routes
+            .oneshot(ingest_request("seg-wake"))
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, StatusCode::OK);
+
+        let mut kinds = Vec::new();
+        loop {
+            let item = tokio::time::timeout(std::time::Duration::from_secs(10), sub.recv())
+                .await
+                .expect("the turn finished in time")
+                .expect("the subscription stayed open");
+            let done = matches!(item, I::Done);
+            kinds.push(match item {
+                I::ConversationStarted => "conversation_started",
+                I::Thinking => "thinking",
+                I::AssistantText(_) => "assistant_text",
+                I::AudioChunk(_) => "audio_chunk",
+                I::Done => "push_done",
+                other => panic!("unexpected {other:?}"),
+            });
+            if done {
+                break;
+            }
+        }
+        kinds.dedup();
+        assert_eq!(
+            kinds,
+            [
+                "conversation_started",
+                "thinking",
+                "assistant_text",
+                "audio_chunk",
+                "push_done"
+            ]
+        );
+        drop(tmp);
     }
 
     #[tokio::test]

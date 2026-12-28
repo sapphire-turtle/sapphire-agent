@@ -24,7 +24,8 @@ use crate::session::local_date_for_timestamp;
 pub struct TranscriptRecord {
     /// The device-supplied idempotency key.
     pub segment: String,
-    /// `[device.<name>]` key the bearer token resolved to.
+    /// Id of the API key the bearer token resolved to (the device id
+    /// `voice/subscribe` uses).
     pub device: String,
     /// When the audio was **recorded**, not when it arrived.
     pub started_at: DateTime<Utc>,
