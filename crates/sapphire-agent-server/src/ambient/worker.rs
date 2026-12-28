@@ -2,8 +2,8 @@
 //!
 //! Re-gate, transcribe, attribute, store. **Nothing here starts an LLM
 //! turn** — that is the whole distinction between `ambient` and `voice`,
-//! and the [`Disposition::RecordAndConverse`] arm is deliberately left
-//! unreachable until S4.
+//! live transcripts are only *forwarded* (see [`LiveUtterance`]); the
+//! conversation tracker downstream decides what, if anything, they wake.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -15,13 +15,20 @@ use tracing::{info, warn};
 
 use super::audio::{SpeakerEmbedder, SpeechGate};
 use super::cache::AudioCache;
+use super::converse::tracker::{SpeakerLabel, Utterance};
 use super::ingest::Segment;
-use super::router::{DeviceState, Disposition, route};
 use super::speaker::candidates::CandidateStore;
-use super::speaker::registry::SpeakerRegistry;
+use super::speaker::registry::{SpeakerNames, SpeakerRegistry};
 use super::transcript::{TranscriptRecord, TranscriptStore};
 use crate::session::local_date_for_timestamp;
 use crate::voice::SttProvider;
+
+/// A live transcript on its way to the conversation tracker.
+#[derive(Debug, Clone)]
+pub struct LiveUtterance {
+    pub device: String,
+    pub utterance: Utterance,
+}
 
 pub struct Worker {
     pub gate: Box<dyn SpeechGate>,
@@ -40,21 +47,14 @@ pub struct Worker {
     pub promote_after_days: u32,
     pub day_boundary_hour: u8,
     pub language: Option<String>,
+    /// Where live transcripts are forwarded; `None` forwards nothing.
+    pub converse_tx: Option<mpsc::Sender<LiveUtterance>>,
 }
 
 impl Worker {
     /// Process one segment. Returns the stored record, or `None` when the
     /// segment held no speech.
     pub async fn process(&mut self, seg: Segment) -> Result<Option<TranscriptRecord>> {
-        // Every device is pinned to Idle until S4 gives the state machine
-        // something to change it with.
-        match route(&seg, DeviceState::Idle) {
-            Disposition::RecordOnly => {}
-            Disposition::RecordAndConverse => {
-                warn!("ambient: conversation disposition is not implemented; recording only");
-            }
-        }
-
         let Some(gated) = self.gate.gate(&seg.pcm) else {
             info!("ambient: segment {} held no speech; dropped", seg.segment);
             return Ok(None);
@@ -86,8 +86,8 @@ impl Worker {
         };
 
         let record = TranscriptRecord {
-            segment: seg.segment,
-            device: seg.device,
+            segment: seg.segment.clone(),
+            device: seg.device.clone(),
             started_at: seg.started_at,
             speech_ms: gated.speech_ms,
             speaker,
@@ -96,7 +96,46 @@ impl Worker {
             audio: audio_sha,
         };
         self.transcripts.append(&record)?;
+        if seg.live {
+            self.forward(&record);
+        }
         Ok(Some(record))
+    }
+
+    /// Hand a live transcript to the conversation tracker. Never blocks:
+    /// a full channel drops the forward, not the transcription.
+    fn forward(&self, record: &TranscriptRecord) {
+        let Some(tx) = &self.converse_tx else {
+            return;
+        };
+        let speaker = match record.speaker.as_deref() {
+            None => SpeakerLabel::Unattributed,
+            Some(id) => {
+                // Scanned per call so a renamed directory is picked up.
+                let names = SpeakerNames::scan(&self.voices_dir);
+                if names.is_registered(id) {
+                    SpeakerLabel::Registered {
+                        name: names.display_name(id),
+                        score: record.speaker_score.unwrap_or(0.0),
+                    }
+                } else {
+                    SpeakerLabel::Unregistered { id: id.to_string() }
+                }
+            }
+        };
+        let live = LiveUtterance {
+            device: record.device.clone(),
+            utterance: Utterance {
+                segment: record.segment.clone(),
+                started_at: record.started_at,
+                live: true,
+                text: record.text.clone(),
+                speaker,
+            },
+        };
+        if let Err(e) = tx.try_send(live) {
+            warn!("ambient: converse channel unavailable; live transcript not forwarded: {e}");
+        }
     }
 
     /// Match, or enrol on a miss so the same voice matches next time.
@@ -177,11 +216,29 @@ impl Worker {
     }
 }
 
-/// Drain the admission queue forever. One segment at a time on purpose:
-/// enrolment mutates shared speaker state, and a day of spooled audio
-/// arriving at once is a throughput problem, not a latency one.
-pub async fn run(mut worker: Worker, mut rx: mpsc::Receiver<Segment>) {
-    while let Some(seg) = rx.recv().await {
+/// Drain the admission queues forever, live segments first. One segment
+/// at a time on purpose: enrolment mutates shared speaker state, and a day
+/// of spooled audio arriving at once is a throughput problem, not a
+/// latency one. `biased` makes a waiting live segment jump ahead of any
+/// replay backlog; a replay already being processed is not interrupted.
+pub async fn run(
+    mut worker: Worker,
+    mut live_rx: mpsc::Receiver<Segment>,
+    mut replay_rx: mpsc::Receiver<Segment>,
+) {
+    let (mut live_open, mut replay_open) = (true, true);
+    while live_open || replay_open {
+        let seg = tokio::select! {
+            biased;
+            s = live_rx.recv(), if live_open => match s {
+                Some(s) => s,
+                None => { live_open = false; continue; }
+            },
+            s = replay_rx.recv(), if replay_open => match s {
+                Some(s) => s,
+                None => { replay_open = false; continue; }
+            },
+        };
         let id = seg.segment.clone();
         if let Err(e) = worker.process(seg).await {
             // One bad segment must never stop the pipeline; the audio stays
@@ -189,7 +246,7 @@ pub async fn run(mut worker: Worker, mut rx: mpsc::Receiver<Segment>) {
             warn!("ambient: segment {id} failed: {e}");
         }
     }
-    info!("ambient: admission queue closed; worker stopping");
+    info!("ambient: admission queues closed; worker stopping");
 }
 
 fn pcm_to_bytes(pcm: &[i16]) -> Vec<u8> {
@@ -263,6 +320,7 @@ mod tests {
             promote_after_days: 2,
             day_boundary_hour: 4,
             language: None,
+            converse_tx: None,
         };
         Harness { _tmp: tmp, worker }
     }
@@ -476,5 +534,149 @@ mod tests {
                 .to_string(),
             name
         );
+    }
+
+    /// Harness plus a converse sink; "me" gets a `voices/me/` directory so
+    /// it counts as registered.
+    fn with_sink(h: &mut Harness) -> mpsc::Receiver<LiveUtterance> {
+        std::fs::create_dir_all(h.worker.voices_dir.join("me")).unwrap();
+        let (tx, rx) = mpsc::channel(16);
+        h.worker.converse_tx = Some(tx);
+        rx
+    }
+
+    #[tokio::test]
+    async fn a_live_transcript_is_forwarded_with_its_speaker() {
+        let mut h = harness(
+            Box::new(PassthroughGate::new()),
+            Box::new(FixedEmbedder::new(vec![1.0, 0.0])),
+            &[("me", vec![1.0, 0.0])],
+        );
+        let mut rx = with_sink(&mut h);
+        h.worker.process(seg(32_000, true)).await.unwrap().unwrap();
+        let live = rx.try_recv().expect("forwarded");
+        assert_eq!(live.device, "pendant");
+        assert!(live.utterance.live);
+        assert_eq!(live.utterance.text, "transcribed text");
+        assert_eq!(live.utterance.segment, "seg-32000-true");
+        match live.utterance.speaker {
+            SpeakerLabel::Registered { name, score } => {
+                assert_eq!(name, "me");
+                assert!(score > 0.99);
+            }
+            other => panic!("expected Registered, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_short_live_segment_is_forwarded_unattributed() {
+        let mut h = harness(
+            Box::new(PassthroughGate::new()),
+            Box::new(FixedEmbedder::new(vec![1.0, 0.0])),
+            &[("me", vec![1.0, 0.0])],
+        );
+        let mut rx = with_sink(&mut h);
+        h.worker.process(seg(16_000, true)).await.unwrap().unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap().utterance.speaker,
+            SpeakerLabel::Unattributed
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_voice_is_forwarded_as_unregistered() {
+        let mut h = harness(
+            Box::new(PassthroughGate::new()),
+            Box::new(FixedEmbedder::new(vec![0.0, 1.0])),
+            &[("me", vec![1.0, 0.0])],
+        );
+        let mut rx = with_sink(&mut h);
+        let first = h.worker.process(seg(32_000, true)).await.unwrap().unwrap();
+        let id = first.speaker.unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap().utterance.speaker,
+            SpeakerLabel::Unregistered { id: id.clone() }
+        );
+        // A candidate matched again carries a score but is still not a
+        // registered speaker.
+        let mut next = seg(32_000, true);
+        next.segment = "seg-second".into();
+        h.worker.process(next).await.unwrap().unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap().utterance.speaker,
+            SpeakerLabel::Unregistered { id }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replayed_transcript_is_not_forwarded() {
+        let mut h = harness(
+            Box::new(PassthroughGate::new()),
+            Box::new(FixedEmbedder::new(vec![1.0, 0.0])),
+            &[("me", vec![1.0, 0.0])],
+        );
+        let mut rx = with_sink(&mut h);
+        h.worker.process(seg(32_000, false)).await.unwrap().unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_segment_the_gate_drops_is_not_forwarded() {
+        let mut h = harness(
+            Box::new(SilentGate),
+            Box::new(FixedEmbedder::new(vec![1.0, 0.0])),
+            &[],
+        );
+        let mut rx = with_sink(&mut h);
+        assert!(h.worker.process(seg(32_000, true)).await.unwrap().is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn no_converse_sink_means_nothing_is_forwarded() {
+        let mut h = harness(
+            Box::new(PassthroughGate::new()),
+            Box::new(FixedEmbedder::new(vec![1.0, 0.0])),
+            &[],
+        );
+        assert!(h.worker.converse_tx.is_none());
+        let rec = h.worker.process(seg(32_000, true)).await.unwrap();
+        assert!(rec.is_some(), "still transcribed and stored");
+    }
+
+    #[tokio::test]
+    async fn live_segments_are_processed_before_queued_replays() {
+        let h = harness(
+            Box::new(PassthroughGate::new()),
+            Box::new(FixedEmbedder::new(vec![1.0, 0.0])),
+            &[],
+        );
+        let dir = h._tmp.path().join("transcripts");
+        let (replay_tx, replay_rx) = mpsc::channel(8);
+        let (live_tx, live_rx) = mpsc::channel(8);
+        for i in 0..3 {
+            let mut s = seg(16_000, false);
+            s.segment = format!("replay-{i}");
+            replay_tx.send(s).await.unwrap();
+        }
+        let mut s = seg(16_000, true);
+        s.segment = "the-live-one".into();
+        live_tx.send(s).await.unwrap();
+        drop((replay_tx, live_tx));
+
+        run(h.worker, live_rx, replay_rx).await;
+
+        let mut order = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            for line in std::fs::read_to_string(entry.unwrap().path())
+                .unwrap()
+                .lines()
+            {
+                let rec: TranscriptRecord = serde_json::from_str(line).unwrap();
+                order.push(rec.segment);
+            }
+        }
+        assert_eq!(order.len(), 4);
+        assert_eq!(order[0], "the-live-one");
     }
 }

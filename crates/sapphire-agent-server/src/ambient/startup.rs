@@ -29,7 +29,7 @@ use super::models;
 use super::speaker::candidates::CandidateStore;
 use super::speaker::registry::SpeakerRegistry;
 use super::transcript::TranscriptStore;
-use super::worker::Worker;
+use super::worker::{LiveUtterance, Worker};
 
 /// Everything the ambient subsystem needs to run, before it is spawned.
 pub struct AmbientRuntime {
@@ -37,8 +37,17 @@ pub struct AmbientRuntime {
     pub tools: Vec<Box<dyn Tool>>,
     worker: Worker,
     rx: mpsc::Receiver<Segment>,
+    live_rx: mpsc::Receiver<Segment>,
     cache: Arc<AudioCache>,
     retention_days: u32,
+}
+
+impl AmbientRuntime {
+    /// Where the worker forwards every live transcript (with its speaker).
+    /// Call before [`spawn`]; without a sink nothing is forwarded.
+    pub fn set_converse_sink(&mut self, tx: mpsc::Sender<LiveUtterance>) {
+        self.worker.converse_tx = Some(tx);
+    }
 }
 
 /// Build everything, or `None` when `[ambient].enabled` is false.
@@ -144,8 +153,16 @@ pub fn build(
     let candidates = Arc::new(Mutex::new(candidate_store));
 
     // 7. Admission channel, ingest state, worker.
+    // Two queues so live audio never waits behind a replayed backlog;
+    // `max_queue` bounds each.
     let (tx, rx) = mpsc::channel(config.ambient.max_queue);
-    let ambient_state = Arc::new(AmbientState::new(config.ambient.clone(), device_auth, tx));
+    let (live_tx, live_rx) = mpsc::channel(config.ambient.max_queue);
+    let ambient_state = Arc::new(AmbientState::new(
+        config.ambient.clone(),
+        device_auth,
+        tx,
+        live_tx,
+    ));
     let routes = ingest::routes(ambient_state);
 
     let worker = Worker {
@@ -162,6 +179,7 @@ pub fn build(
         promote_after_days: config.ambient.promote_after_days,
         day_boundary_hour: config.day_boundary_hour,
         language: None,
+        converse_tx: None,
     };
 
     // 8. Tools, sharing the worker's own `Arc<Mutex<CandidateStore>>`.
@@ -177,6 +195,7 @@ pub fn build(
         tools,
         worker,
         rx,
+        live_rx,
         cache,
         retention_days: config.ambient.audio_retention_days,
     }))
@@ -190,11 +209,12 @@ pub fn spawn(runtime: AmbientRuntime) -> (axum::Router, Vec<Box<dyn Tool>>) {
         tools,
         worker,
         rx,
+        live_rx,
         cache,
         retention_days,
     } = runtime;
 
-    tokio::spawn(super::worker::run(worker, rx));
+    tokio::spawn(super::worker::run(worker, live_rx, rx));
 
     let max_age = Duration::from_secs(retention_days as u64 * 86_400);
     tokio::spawn(async move {
