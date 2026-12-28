@@ -6,6 +6,7 @@
 //! stop, or silence for `idle_timeout_secs`.
 
 use chrono::{DateTime, Duration, Utc};
+use tracing::debug;
 
 use super::matcher::{contains_end_phrase, match_wake};
 use crate::ambient::router::{DeviceState, Disposition, route_live};
@@ -87,6 +88,11 @@ impl ConversationTracker {
             && u.started_at >= from
             && u.started_at <= to
         {
+            debug!(
+                "converse: dropping live segment {} as echo of the reply \
+                 (started {}, echo window {from} – {to})",
+                u.segment, u.started_at
+            );
             return Vec::new();
         }
         match self.state {

@@ -871,10 +871,7 @@ mod tests {
         let mut h = harness();
         let _rx = h.subscribe(true);
         h.hear("昨日サフィーナが言ってた").await;
-        assert_eq!(
-            h.next_turn().await,
-            said("昨日サフィーナが言ってた", NAME)
-        );
+        assert_eq!(h.next_turn().await, said("昨日サフィーナが言ってた", NAME));
         h.release();
         // Later speech is passed on as heard.
         h.hear("それでね").await;
