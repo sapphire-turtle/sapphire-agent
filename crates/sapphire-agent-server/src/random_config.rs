@@ -332,8 +332,15 @@ mod tests {
     /// `coin.md` and `Coin.md` are two presets to the loader and one to a
     /// draw. The draw keeps resolving to the first by sort order; the warning
     /// is what makes that visible instead of silent.
+    ///
+    /// Skipped on macOS and Windows, where the two names are the same file:
+    /// the second `write` would overwrite the first and the loader would see
+    /// one preset, so the collision cannot exist there to warn about.
     #[test]
     fn two_presets_differing_only_by_case_are_warned_about() {
+        if cfg!(any(target_os = "macos", windows)) {
+            return;
+        }
         let d = tempfile::tempdir().unwrap();
         write(d.path(), "coin.md", "---\nchoices: [Heads, Tails]\n---\n");
         write(d.path(), "Coin.md", "---\nchoices: [Yes, No]\n---\n");
@@ -343,7 +350,7 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["Coin", "coin"]);
 
-        let warnings = capture_warnings(|| {
+        let warnings = crate::test_support::capture_warnings(|| {
             find_preset(d.path(), "COIN").unwrap();
         });
         // The count is what the test is for: exactly one warning for the
@@ -368,42 +375,5 @@ mod tests {
         let err = find_preset(d.path(), "runes").unwrap_err().to_string();
         assert!(err.contains("unknown random preset 'runes'"), "{err}");
         assert!(err.contains("hand"), "{err}");
-    }
-
-    /// Run `f` with a WARN-level subscriber writing into a buffer, and hand
-    /// back the lines it saw.
-    fn capture_warnings(f: impl FnOnce()) -> Vec<String> {
-        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        struct LogSink(
-            std::io::Cursor<Vec<u8>>,
-            std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-        );
-        impl std::io::Write for LogSink {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.write(buf)?;
-                let s = String::from_utf8_lossy(&self.0.get_ref()[..]).into_owned();
-                self.1.lock().unwrap().push(s);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                self.0.flush()
-            }
-        }
-        let writer_sink = std::sync::Arc::clone(&sink);
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .with_writer(move || {
-                LogSink(
-                    std::io::Cursor::new(Vec::new()),
-                    std::sync::Arc::clone(&writer_sink),
-                )
-            })
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-        f();
-        let logs = std::mem::take(&mut *sink.lock().unwrap());
-        std::mem::drop(_guard);
-        logs
     }
 }
