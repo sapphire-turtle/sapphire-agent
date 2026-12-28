@@ -1806,7 +1806,6 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                 ("USER.md", vec!["USER.md"]),
                 ("TOOLS.md", vec!["TOOLS.md"]),
                 ("BOOTSTRAP.md", vec!["BOOTSTRAP.md"]),
-                ("MEMORY.md", vec!["MEMORY.md", "memory.md"]),
             ];
             for (label, candidates) in &workspace_files {
                 let found = candidates.iter().find_map(|f| {
@@ -1817,6 +1816,35 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                     Some(f) => println!("  {label:<28} found ({f})"),
                     None => println!("  {label:<28} -"),
                 }
+            }
+            // MEMORY.md lives under memory/<namespace>/, not at the workspace root.
+            // List every namespace that has one, rather than the pre-namespace
+            // top-level path that migrate_pre_namespace_layout moves away.
+            let memory_ns: Vec<String> = config
+                .all_memory_namespaces()
+                .into_iter()
+                .filter(|ns| {
+                    workspace_dir
+                        .join("memory")
+                        .join(ns)
+                        .join("MEMORY.md")
+                        .is_file()
+                })
+                .collect();
+            if memory_ns.is_empty() {
+                println!("  {:<28} -", "MEMORY.md");
+            } else {
+                println!("  {:<28} found ({})", "MEMORY.md", memory_ns.join(", "));
+            }
+            // A root-level MEMORY.md is not read any more, but it is not
+            // nothing either: migration refuses to move it when both
+            // layouts exist, and a user can drop one back. Say so rather
+            // than print "-" over a file that is sitting right there.
+            for stray in ["MEMORY.md", "memory.md"]
+                .into_iter()
+                .filter(|f| workspace_dir.join(f).is_file())
+            {
+                println!("  {:<28} found (workspace root, not read)", stray);
             }
             let mut profile_names: Vec<&String> = config.session_profiles.keys().collect();
             profile_names.sort();
