@@ -62,6 +62,16 @@ pub enum VoicePushItem {
     Done,
     /// Push failed.
     Error(String),
+    /// A conversation with the device began.
+    ConversationStarted,
+    /// The conversation with the device ended.
+    ConversationEnded,
+    /// The device was addressed by name.
+    Wake,
+    /// The agent is working on a turn; always paired with a later `Done`.
+    Thinking,
+    /// The avatar should show an expression.
+    Expression { name: String, intensity: f32 },
 }
 
 /// Holds every voice provider instantiated from config, keyed by the

@@ -50,7 +50,19 @@ use tracing::{debug, error, info, warn};
 // Shared server state
 // ---------------------------------------------------------------------------
 
-/// Map of `device_id` → (`room_profile`, push channel), populated by
+/// One `voice/subscribe` registration: the device's room profile, its
+/// push channel, and what it declared at subscribe time.
+#[derive(Clone)]
+pub struct VoiceSubscriber {
+    pub room_profile: String,
+    pub tx: mpsc::Sender<crate::voice::VoicePushItem>,
+    /// The device asked to hold conversations (wake by name, live input).
+    pub converse: bool,
+    /// The cues the device's avatar can play, when it declared any.
+    pub avatar: Option<sapphire_agent_core::AvatarCaps>,
+}
+
+/// Map of `device_id` → [`VoiceSubscriber`], populated by
 /// `voice/subscribe`. Heartbeat (and any future server-initiated voice
 /// notifier) looks up subscribers here to deliver TTS audio.
 ///
@@ -59,8 +71,7 @@ use tracing::{debug, error, info, warn};
 /// which room_profile it's bound to when it subscribes, and we keep
 /// that around as the reverse index so heartbeat tasks don't have to
 /// duplicate the value.
-pub type VoiceSubscribers =
-    tokio::sync::Mutex<HashMap<String, (String, mpsc::Sender<crate::voice::VoicePushItem>)>>;
+pub type VoiceSubscribers = tokio::sync::Mutex<HashMap<String, VoiceSubscriber>>;
 
 pub struct ServeState {
     pub(crate) config: Config,
@@ -1251,6 +1262,17 @@ async fn handle_voice_subscribe(
     }
     // `room_profile` comes from the bearer token resolved in
     // `rpc_post`; clients no longer pass it as a param.
+    let converse = params["converse"].as_bool().unwrap_or(false);
+    let avatar = match params.get("avatar").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => match serde_json::from_value::<sapphire_agent_core::AvatarCaps>(v.clone()) {
+            Ok(caps) => Some(caps),
+            Err(e) => {
+                let body = error_response(req_id, -32602, &format!("Invalid params.avatar: {e}"));
+                return body.into_response();
+            }
+        },
+    };
 
     // Replace any prior subscription for this device (typical case:
     // the same satellite reconnects after a brief network blip). The
@@ -1261,9 +1283,19 @@ async fn handle_voice_subscribe(
     let (push_tx, push_rx) = mpsc::channel::<crate::voice::VoicePushItem>(32);
     {
         let mut subs = state.voice_subscribers.lock().await;
-        subs.insert(device_id.clone(), (room_profile.clone(), push_tx));
+        subs.insert(
+            device_id.clone(),
+            VoiceSubscriber {
+                room_profile: room_profile.clone(),
+                tx: push_tx,
+                converse,
+                avatar,
+            },
+        );
     }
-    info!("voice/subscribe: registered (device={device_id}, room_profile={room_profile})");
+    info!(
+        "voice/subscribe: registered (device={device_id}, room_profile={room_profile}, converse={converse})"
+    );
 
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(32);
     let cleanup_state = Arc::clone(&state);
@@ -1277,11 +1309,14 @@ async fn handle_voice_subscribe(
         let mut subs = cleanup_state.voice_subscribers.lock().await;
         if subs
             .get(&cleanup_device)
-            .map(|(_, tx)| tx.is_closed())
+            .map(|sub| sub.tx.is_closed())
             .unwrap_or(false)
-            && let Some((rp, _)) = subs.remove(&cleanup_device)
+            && let Some(sub) = subs.remove(&cleanup_device)
         {
-            info!("voice/subscribe: unregistered (device={cleanup_device}, room_profile={rp})");
+            info!(
+                "voice/subscribe: unregistered (device={cleanup_device}, room_profile={})",
+                sub.room_profile
+            );
         }
     });
 
@@ -1326,6 +1361,24 @@ async fn translate_voice_pushes(
             crate::voice::VoicePushItem::Error(message) => notification_event(
                 "notifications/voice_push",
                 json!({"kind": "error", "message": message}),
+            ),
+            crate::voice::VoicePushItem::ConversationStarted => notification_event(
+                "notifications/voice_push",
+                json!({"kind": "conversation_started"}),
+            ),
+            crate::voice::VoicePushItem::ConversationEnded => notification_event(
+                "notifications/voice_push",
+                json!({"kind": "conversation_ended"}),
+            ),
+            crate::voice::VoicePushItem::Wake => {
+                notification_event("notifications/voice_push", json!({"kind": "wake"}))
+            }
+            crate::voice::VoicePushItem::Thinking => {
+                notification_event("notifications/voice_push", json!({"kind": "thinking"}))
+            }
+            crate::voice::VoicePushItem::Expression { name, intensity } => notification_event(
+                "notifications/voice_push",
+                json!({"kind": "expression", "name": name, "intensity": intensity}),
             ),
         };
         if sse_tx.send(Ok(evt)).await.is_err() {
@@ -1715,7 +1768,7 @@ pub(crate) async fn push_voice_text_to_subscriber(
     let (room_profile, push_tx) = {
         let subs = state.voice_subscribers.lock().await;
         match subs.get(&device_id) {
-            Some((rp, tx)) => (rp.clone(), tx.clone()),
+            Some(sub) => (sub.room_profile.clone(), sub.tx.clone()),
             None => return Err(VoicePushError::Offline),
         }
     };
@@ -6094,6 +6147,122 @@ mod tests {
                 .lock()
                 .await
                 .contains_key("not-the-authenticated-device")
+        );
+    }
+
+    async fn subscribe_with(params: Value) -> (Arc<ServeState>, Value) {
+        let state = ServeState::for_test(true);
+        let device_id = state
+            .device_auth
+            .resolve("sa-acp-token")
+            .await
+            .expect("fixture token should resolve")
+            .device
+            .id
+            .to_string();
+        let mut params = params;
+        params["device_id"] = json!(device_id);
+        let response = handle_voice_subscribe(
+            Arc::clone(&state),
+            Value::Null,
+            Some(params),
+            "developer".to_string(),
+            device_id.clone(),
+        )
+        .await;
+        // An accepted subscribe answers with an endless SSE stream, so only
+        // an error body is read back; success is checked in the registry.
+        let is_json = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("application/json"));
+        let body = if is_json {
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        } else {
+            json!({"device_id": device_id})
+        };
+        (state, body)
+    }
+
+    #[tokio::test]
+    async fn subscribe_records_converse_and_avatar() {
+        let (state, body) = subscribe_with(json!({
+            "converse": true,
+            "avatar": {"expressions": ["neutral", "happy"]},
+        }))
+        .await;
+        let device_id = body["device_id"].as_str().unwrap();
+        let subs = state.voice_subscribers.lock().await;
+        let sub = subs.get(device_id).expect("registered");
+        assert!(sub.converse);
+        assert_eq!(sub.room_profile, "developer");
+        assert_eq!(
+            sub.avatar.as_ref().unwrap().expressions,
+            vec!["neutral".to_string(), "happy".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn subscribe_without_declarations_is_a_plain_satellite() {
+        let (state, body) = subscribe_with(json!({})).await;
+        let device_id = body["device_id"].as_str().unwrap();
+        let subs = state.voice_subscribers.lock().await;
+        let sub = subs.get(device_id).expect("registered");
+        assert!(!sub.converse);
+        assert!(sub.avatar.is_none());
+    }
+
+    #[tokio::test]
+    async fn subscribe_rejects_a_malformed_avatar() {
+        let (state, body) = subscribe_with(json!({"avatar": {"expressions": 3}})).await;
+        assert_eq!(body["error"]["code"], -32602, "{body}");
+        assert!(state.voice_subscribers.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn translate_emits_the_new_kinds() {
+        use crate::voice::VoicePushItem as I;
+        let (push_tx, push_rx) = mpsc::channel(8);
+        let (sse_tx, mut sse_rx) = mpsc::channel(8);
+        for item in [
+            I::ConversationStarted,
+            I::ConversationEnded,
+            I::Wake,
+            I::Thinking,
+            I::Expression {
+                name: "happy".into(),
+                intensity: 0.5,
+            },
+        ] {
+            push_tx.send(item).await.unwrap();
+        }
+        drop(push_tx);
+        translate_voice_pushes(push_rx, sse_tx).await;
+        let mut texts = Vec::new();
+        while let Some(Ok(evt)) = sse_rx.recv().await {
+            texts.push(format!("{evt:?}"));
+        }
+        assert_eq!(texts.len(), 5);
+        for (text, kind) in texts.iter().zip([
+            "conversation_started",
+            "conversation_ended",
+            "wake",
+            "thinking",
+            "expression",
+        ]) {
+            assert!(
+                text.contains(&format!("\\\"kind\\\":\\\"{kind}\\\"")),
+                "{kind}: {text}"
+            );
+        }
+        assert!(
+            texts[4].contains("happy") && texts[4].contains("0.5"),
+            "{}",
+            texts[4]
         );
     }
 
