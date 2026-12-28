@@ -190,11 +190,13 @@ impl Tool for RandomPickTool {
             out.push_str(&format!("{}. {l}\n", i + 1));
         }
         // Dice: when every pick is a plain number, the total saves the
-        // model doing arithmetic it might get wrong.
+        // model doing arithmetic it might get wrong. The sum is taken in
+        // i128: 100 picks of a 19-digit label would overflow an i64, and
+        // a panic in a tool call is not worth a total.
         if count > 1 {
-            let numbers: Option<Vec<i64>> = labels.iter().map(|l| l.trim().parse().ok()).collect();
+            let numbers: Option<Vec<i128>> = labels.iter().map(|l| l.trim().parse().ok()).collect();
             if let Some(numbers) = numbers {
-                out.push_str(&format!("Total: {}\n", numbers.iter().sum::<i64>()));
+                out.push_str(&format!("Total: {}\n", numbers.iter().sum::<i128>()));
             }
         }
         Ok(out.trim_end().to_string())
@@ -305,6 +307,20 @@ mod tests {
             .unwrap();
         assert!(out.contains("ramen") && out.contains("curry"), "{out}");
         assert!(!out.contains("Total"), "{out}");
+    }
+
+    /// A hundred 19-digit picks would overflow an `i64` total; the sum is
+    /// taken wide enough that it cannot.
+    #[tokio::test]
+    async fn a_huge_numeric_total_does_not_overflow() {
+        let (_d, tool) = tool_with(&[]);
+        let big = i64::MAX.to_string();
+        let out = tool
+            .execute(&json!({"choices": [big, big], "count": 2}))
+            .await
+            .unwrap();
+        let expected = (i64::MAX as i128) * 2;
+        assert!(out.ends_with(&format!("Total: {expected}")), "{out}");
     }
 
     /// A preset written with `random_config` is in the description the

@@ -792,7 +792,7 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                 Arc::clone(&ws_state),
             )
             .await;
-            // ── Random pick (coin, dice, tarot, …) ───────────────────────
+            // ── Random pick (coin, dice, cards, …) ───────────────────────
             tools::random_tools::register_random_tools(
                 &tool_set,
                 &workspace_dir,
