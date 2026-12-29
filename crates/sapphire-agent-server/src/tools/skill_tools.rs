@@ -1079,8 +1079,12 @@ impl SkillUpdateTool {
             LOCAL_TIMEOUT,
         )
         .await?;
-        let Some(remote) =
-            origin_or_none(remote_run, "checking origin", "on this host", GIT_TIMEOUT)?
+        let Some(remote) = origin_or_none(
+            remote_run,
+            &format!("checking {name}'s remote"),
+            "on this host",
+            LOCAL_TIMEOUT,
+        )?
         else {
             anyhow::bail!(
                 "'{name}' has no recorded origin remote, so there is nothing to pull \
@@ -1103,8 +1107,12 @@ impl SkillUpdateTool {
             LOCAL_TIMEOUT,
         )
         .await?;
-        let Some(remote) =
-            origin_or_none(remote_run, "checking origin", "on this host", GIT_TIMEOUT)?
+        let Some(remote) = origin_or_none(
+            remote_run,
+            &format!("checking {name}'s remote"),
+            "on this host",
+            LOCAL_TIMEOUT,
+        )?
         else {
             anyhow::bail!(
                 "'{name}' has no recorded origin remote, so there is nothing to pull \
