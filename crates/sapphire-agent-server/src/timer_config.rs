@@ -515,6 +515,7 @@ mod tests {
     #[derive(Default)]
     struct Capture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
+    #[cfg(not(any(target_os = "macos", windows)))]
     impl std::io::Write for Capture {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             let line = String::from_utf8_lossy(buf);
@@ -526,6 +527,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(any(target_os = "macos", windows)))]
     impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
         type Writer = Capture;
         fn make_writer(&'a self) -> Capture {
