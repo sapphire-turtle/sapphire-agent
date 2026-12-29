@@ -2460,15 +2460,27 @@ mod tests {
             format!("---\nname: {name}\ndescription: fixture\n---\nBody.\n"),
         )
         .unwrap();
+        // An identity is passed explicitly rather than read from the
+        // environment: a runner's `HOME` may not be writable, and a git
+        // that cannot record the commit fails `init` for a reason that
+        // has nothing to do with what this fixture is testing.
         let out = std::process::Command::new("git")
-            .args(["init", "-q"])
+            .args([
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "user.name=fixture",
+                "init",
+                "-q",
+            ])
             .current_dir(&dest)
             .output()
             .unwrap();
         assert!(
             out.status.success(),
-            "git init: {}",
-            String::from_utf8_lossy(&out.stderr)
+            "git init failed: {}{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
         );
         if !remote.is_empty() {
             let out = std::process::Command::new("git")
