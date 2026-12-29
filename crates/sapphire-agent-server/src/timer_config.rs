@@ -475,7 +475,11 @@ mod tests {
         write(d.path(), "pomodoro.md", POMODORO);
 
         let warnings = capture_warnings(|| {
-            find_preset(d.path(), "Pomodoro").unwrap();
+            // Assert the value too, not just the message: both files hold
+            // the same body, so a swapped winner would be invisible in the
+            // content and only this check would catch it.
+            let p = find_preset(d.path(), "Pomodoro").unwrap();
+            assert_eq!(p.name, "Pomodoro");
         });
 
         assert_eq!(warnings.len(), 1, "{warnings:?}");
