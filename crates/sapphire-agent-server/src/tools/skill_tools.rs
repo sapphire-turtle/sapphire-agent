@@ -480,6 +480,12 @@ struct FinishedRun {
 /// get-url` returns for a remote that does not exist (measured on git
 /// 2.56.1). Anything else — including the `128` a directory that is not
 /// a repository at all returns — is a real failure and stays one.
+///
+/// `2` is not exclusively "no such remote": a `.git/config` whose
+/// `[remote]` table has been doctored away makes the same call exit 2
+/// as well. That is reported the same way on purpose — the entry has no
+/// usable origin either way, and the remedy below is the same — but the
+/// git stderr line is kept in the bail so the reason is not lost.
 fn origin_or_none(
     run: ClientRun,
     context: &str,
@@ -504,6 +510,21 @@ fn origin_or_none(
         );
     }
     Ok(Some(run.output.output.trim().to_owned()))
+}
+
+/// The refusal for an entry whose stored `origin` is gone: what is
+/// missing, where it is, and the two calls that put it back. `skill_install`
+/// refuses an existing destination on both paths, so naming it alone would
+/// send the caller in a loop — `skill_uninstall` has to be named first.
+fn is_no_origin(e: &anyhow::Error) -> bool {
+    e.to_string().contains("no recorded origin")
+}
+
+fn no_origin_msg(dest: &str, name: &str) -> String {
+    format!(
+        "'{name}' has no recorded origin remote in {dest}, so there is nothing to pull \
+         from. Run skill_uninstall then skill_install to give it one."
+    )
 }
 
 /// Interpret a finished [`ClientRun`]: bail on a timeout or a failing
@@ -1040,23 +1061,6 @@ impl SkillUpdateTool {
         }
     }
 
-    /// Update one entry: re-check its stored `origin` remote before
-    /// pulling — `skill_install` only ever writes an `https` remote,
-    /// but `.git/config` is an ordinary file on the person's machine.
-    ///
-    /// This is a cheap, specific sanity check, not what actually makes
-    /// a doctored `.git/config` safe to pull from: `git pull` with no
-    /// repository argument does not necessarily consult
-    /// `remote.origin.url` at all (see `run_git`'s doc for
-    /// `branch.<current>.remote` and `url.<base>.insteadOf`), so a
-    /// config doctored through either of those would pass this check
-    /// and still reach `git pull` with a bad transport. What actually
-    /// closes that is `GIT_ALLOW_PROTOCOL=https`, set on every `git`
-    /// invocation by `run_git` itself. What this check adds on top: a
-    /// clear, specific refusal — naming the bad remote — for the common
-    /// case where `origin` is what got doctored, rather than leaving
-    /// that case to surface however `GIT_ALLOW_PROTOCOL` happens to
-    /// fail the subsequent `git pull`.
     /// One `git pull` on this host, with the stored remote checked
     /// first — [`Self::update_one`]'s server-side counterpart, same
     /// order and same three refusals.
@@ -1086,10 +1090,7 @@ impl SkillUpdateTool {
             LOCAL_TIMEOUT,
         )?
         else {
-            anyhow::bail!(
-                "'{name}' has no recorded origin remote, so there is nothing to pull \
-                 from. Re-install it with skill_install to give it one."
-            );
+            anyhow::bail!(no_origin_msg(&dir_str, name));
         };
         validate_source_url(&remote)?;
 
@@ -1097,6 +1098,23 @@ impl SkillUpdateTool {
         finish_host_run(pull_run, &format!("updating {name}"), GIT_TIMEOUT)
     }
 
+    /// Update one entry: re-check its stored `origin` remote before
+    /// pulling — `skill_install` only ever writes an `https` remote,
+    /// but `.git/config` is an ordinary file on the person's machine.
+    ///
+    /// This is a cheap, specific sanity check, not what actually makes
+    /// a doctored `.git/config` safe to pull from: `git pull` with no
+    /// repository argument does not necessarily consult
+    /// `remote.origin.url` at all (see `run_git`'s doc for
+    /// `branch.<current>.remote` and `url.<base>.insteadOf`), so a
+    /// config doctored through either of those would pass this check
+    /// and still reach `git pull` with a bad transport. What actually
+    /// closes that is `GIT_ALLOW_PROTOCOL=https`, set on every `git`
+    /// invocation by `run_git` itself. What this check adds on top: a
+    /// clear, specific refusal — naming the bad remote — for the common
+    /// case where `origin` is what got doctored, rather than leaving
+    /// that case to surface however `GIT_ALLOW_PROTOCOL` happens to
+    /// fail the subsequent `git pull`.
     async fn update_one(client: &Arc<dyn AcpClient>, dir: &str, name: &str) -> Result<String> {
         validate_entry_name(name)?;
         let dest = format!("{dir}/{name}");
@@ -1110,14 +1128,11 @@ impl SkillUpdateTool {
         let Some(remote) = origin_or_none(
             remote_run,
             &format!("checking {name}'s remote"),
-            "on this host",
+            "on the editor's machine",
             LOCAL_TIMEOUT,
         )?
         else {
-            anyhow::bail!(
-                "'{name}' has no recorded origin remote, so there is nothing to pull \
-                 from. Re-install it with skill_install to give it one."
-            );
+            anyhow::bail!(no_origin_msg(&dest, name));
         };
         validate_source_url(&remote)?;
 
@@ -1210,6 +1225,13 @@ impl Tool for SkillUpdateTool {
                             Ok(msg) => {
                                 any_ok = true;
                                 lines.push(format!("{name}: {msg}"));
+                            }
+                            // A missing origin is reported, not failed
+                            // (#519), so the aggregate must not relabel
+                            // it "failed" — the same promise the
+                            // single-name path keeps.
+                            Err(e) if is_no_origin(&e) => {
+                                lines.push(format!("{name}: {e}"));
                             }
                             Err(e) => lines.push(format!("{name}: failed — {e}")),
                         }
@@ -2090,6 +2112,40 @@ mod tests {
         assert!(err.to_string().contains("skill_update"), "got: {err}");
     }
 
+    /// The editor path's no-origin case, which the host-path test above
+    /// does not reach: `update_one` must report the same plain fact, on
+    /// the editor's machine, with the two-call remedy.
+    #[tokio::test]
+    async fn update_reports_an_entry_with_no_origin_on_the_editor_path() {
+        let client = Arc::new(FakeClient::default());
+        client.queue_terminal_stdout(RESOLVED_DIR_STDOUT);
+        // Exit 2 with git's own wording on stderr: a missing remote, and
+        // a doctored `[remote]` table, both look like this.
+        client.queue_terminal_result("error: No such remote 'origin'", Some(2));
+        let tool = SkillUpdateTool::new(Arc::new(SkillTool::new()));
+        let err = scope_acp_client(Arc::clone(&client) as Arc<dyn AcpClient>, async {
+            tool.execute(&json!({"name": "superpowers"})).await
+        })
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("no recorded origin"), "got: {msg}");
+        assert!(
+            !msg.contains("No such remote"),
+            "git's own wording leaked through: {msg}"
+        );
+        // The remedy is the two calls that actually work: skill_install
+        // alone refuses an existing destination.
+        assert!(
+            msg.contains("skill_uninstall then skill_install"),
+            "the remedy would send the caller in a loop: {msg}"
+        );
+        assert!(
+            msg.contains("/skills/superpowers"),
+            "the directory is missing: {msg}"
+        );
+    }
+
     #[tokio::test]
     async fn update_rejects_a_stored_remote_that_is_not_https() {
         // `skill_install` only ever writes an https remote, but
@@ -2780,8 +2836,10 @@ mod tests {
     }
 
     /// `skill_update` with no name, against a host directory holding a
-    /// hand-written (non-git) entry, reports it as failed rather than
-    /// panicking or silently skipping it.
+    /// hand-written (non-git) entry, reports that entry rather than
+    /// panicking or silently skipping it. It is reported plainly, not
+    /// as "failed": a missing origin is a fact about the install (#519),
+    /// and the aggregate must not relabel it.
     #[tokio::test]
     async fn with_no_editor_update_all_reports_a_hand_written_entry() {
         let dir = tempfile::tempdir().unwrap();
@@ -2799,7 +2857,14 @@ mod tests {
                 .map(|s| s.name.clone())
                 .collect::<Vec<_>>())
         );
-        assert!(out.contains("failed"), "got: {out}");
+        assert!(
+            out.contains("no recorded origin"),
+            "the no-origin fact is missing: {out}"
+        );
+        assert!(
+            !out.contains("failed"),
+            "a missing origin is reported, not failed: {out}"
+        );
     }
 
     /// An empty host directory is "nothing installed", not an error.
