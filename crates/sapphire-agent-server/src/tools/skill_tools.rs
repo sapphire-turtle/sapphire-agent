@@ -2574,7 +2574,12 @@ mod tests {
         let tool =
             SkillUpdateTool::new(Arc::new(SkillTool::with_host_dir(dir.path().to_path_buf())));
         let out = tool.execute(&json!({})).await.unwrap();
-        assert!(out.contains("plain"), "got: {out}");
+        assert!(
+            out.contains("plain"),
+            "got: {out}\nfixture dir: {:?}\nindex: {:?}",
+            dir.path(),
+            crate::skills::open_host_index(dir.path()).map(|i| i.skills.iter().map(|s| s.name.clone()).collect::<Vec<_>>())
+        );
         assert!(out.contains("failed"), "got: {out}");
     }
 
