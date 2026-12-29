@@ -210,12 +210,34 @@ pub fn load_timer_dir(dir: &Path) -> Vec<TimerPreset> {
 
 /// The preset named `name` (ignoring case), read from disk now, so an
 /// edit takes effect on the next start.
+///
+/// Two files whose stems differ only by case are two presets to the
+/// loader and one to a caller, so silently taking the first would let
+/// `Pomodoro.md` and `pomodoro.md` decide between themselves by sort
+/// order. That is reported instead: the matches are collected, and when
+/// there is more than one the warning names all of them and which won.
+/// The winner is the first in `load_timer_dir`'s name order, the same
+/// order the tool's own listing shows, so the warning describes a
+/// choice a reader can reproduce.
 pub fn find_preset(dir: &Path, name: &str) -> Result<TimerPreset> {
     let presets = load_timer_dir(dir);
     let known: Vec<String> = presets.iter().map(|p| p.name.clone()).collect();
-    presets
+    let matches: Vec<&TimerPreset> = presets
+        .iter()
+        .filter(|p| p.name.eq_ignore_ascii_case(name))
+        .collect();
+    if matches.len() > 1 {
+        let stems: Vec<&str> = matches.iter().map(|p| p.name.as_str()).collect();
+        warn!(
+            "timer preset '{name}' matches {} files that differ only by case: {stems:?}; starting '{}'",
+            stems.len(),
+            stems[0]
+        );
+    }
+    matches
         .into_iter()
-        .find(|p| p.name.eq_ignore_ascii_case(name))
+        .next()
+        .cloned()
         .ok_or_else(|| anyhow!("unknown timer preset '{name}'. Known presets: {known:?}"))
 }
 
@@ -437,5 +459,87 @@ mod tests {
         let err = find_preset(d.path(), "sprint").unwrap_err().to_string();
         assert!(err.contains("unknown timer preset 'sprint'"), "{err}");
         assert!(err.contains("pomodoro"), "{err}");
+    }
+
+    /// Two files whose stems differ only by case are two presets to the
+    /// loader. The draw must still resolve, and must say so.
+    ///
+    /// Skipped on macOS and Windows: APFS and NTFS keep both spellings
+    /// as one file, so the directory holds one preset and there is
+    /// nothing to disambiguate.
+    #[cfg(not(any(target_os = "macos", windows)))]
+    #[test]
+    fn find_preset_warns_when_two_files_differ_only_by_case() {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), "Pomodoro.md", POMODORO);
+        write(d.path(), "pomodoro.md", POMODORO);
+
+        let warnings = capture_warnings(|| {
+            find_preset(d.path(), "Pomodoro").unwrap();
+        });
+
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let w = &warnings[0];
+        // Both stems are named, and which one won is stated.
+        assert!(w.contains("differ only by case"), "{w}");
+        assert!(w.contains("Pomodoro") && w.contains("pomodoro"), "{w}");
+        assert!(w.contains("starting 'Pomodoro'"), "{w}");
+    }
+
+    /// The warning is for the collision, not for the lookup: one file
+    /// matching is silent, or every start would warn.
+    #[cfg(not(any(target_os = "macos", windows)))]
+    #[test]
+    fn find_preset_is_silent_when_only_one_file_matches() {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), "pomodoro.md", POMODORO);
+        let warnings = capture_warnings(|| {
+            find_preset(d.path(), "Pomodoro").unwrap();
+        });
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// Run `f` with a subscriber that records every warning, returning
+    /// their messages. `tracing-subscriber` is already a dev-dependency,
+    /// so this adds none; the guard is dropped when it returns, which
+    /// restores the previous global default for the next test.
+    #[derive(Default)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let line = String::from_utf8_lossy(buf);
+            self.0.lock().unwrap().push(line.trim_end().to_string());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Capture;
+        fn make_writer(&'a self) -> Capture {
+            Capture(std::sync::Arc::clone(&self.0))
+        }
+    }
+
+    fn capture_warnings(f: impl FnOnce()) -> Vec<String> {
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let writer = Capture(std::sync::Arc::clone(&buf));
+
+        let layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(writer);
+
+        let _guard = tracing_subscriber::registry().with(layer).set_default();
+
+        f();
+
+        std::mem::take(&mut *buf.lock().unwrap())
     }
 }
