@@ -628,16 +628,40 @@ async fn resolve_or_create_dir(client: &Arc<dyn AcpClient>) -> Result<String> {
 /// (`<dir>/<source>/skills/<name>/SKILL.md`). This is what
 /// `skill_update` with no `name` updates: every checkout, not every
 /// individual skill a checkout happens to contain.
+///
+/// The prefix match is on components, not on characters. `index.dir`
+/// comes from `Path::display()` on the host path and from the resolver
+/// script on the editor's, so its separator is `\` on Windows and `/`
+/// elsewhere, and a skill's own path is built the same way — a literal
+/// `"{dir}/"` compared character for character matches nothing at all on
+/// Windows, which makes every index look empty rather than merely
+/// wrong. Comparing components is separator-agnostic and cannot be
+/// fooled by a directory whose name merely starts with another's.
 fn top_level_entries(index: &SkillIndex) -> Vec<String> {
-    let prefix = format!("{}/", index.dir);
+    let base: Vec<&str> = index
+        .dir
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
     let mut names: Vec<String> = index
         .skills
         .iter()
         .filter_map(|s| {
-            s.path
-                .strip_prefix(&prefix)
-                .and_then(|rest| rest.split('/').next())
-                .map(str::to_string)
+            let parts: Vec<&str> = s
+                .path
+                .split(['/', '\\'])
+                .filter(|p| !p.is_empty())
+                .collect();
+            // The skill must sit strictly below the directory, and the
+            // component just past it is the entry's own name.
+            if parts.len() <= base.len() {
+                return None;
+            }
+            parts[..base.len()]
+                .iter()
+                .zip(base.iter())
+                .all(|(a, b)| a == b)
+                .then(|| parts[base.len()].to_string())
         })
         .collect();
     names.sort();
@@ -2583,6 +2607,65 @@ mod tests {
         ] {
             assert_eq!(tool.host_dir().unwrap(), dir.path());
         }
+    }
+
+    /// `top_level_entries` matches on path components, so a Windows-shaped
+    /// index — `\`-separated `dir` and skill paths, as `Path::display()`
+    /// produces — lists its entries instead of reporting an empty
+    /// directory. The bug this pins was invisible on CI's other three
+    /// platforms, where `/` is the separator and the literal prefix
+    /// happened to match.
+    #[test]
+    fn top_level_entries_reads_a_windows_shaped_index() {
+        let index = SkillIndex {
+            dir: r"C:\Users\runner\AppData\Local\Temp\skills".to_string(),
+            skills: vec![
+                SkillEntry {
+                    name: "alpha".into(),
+                    description: String::new(),
+                    path: r"C:\Users\runner\AppData\Local\Temp\skills\alpha\SKILL.md".to_string(),
+                },
+                SkillEntry {
+                    name: "beta".into(),
+                    description: String::new(),
+                    // A bundle: the entry's name is the checkout, not the
+                    // skill inside it.
+                    path: r"C:\Users\runner\AppData\Local\Temp\skills\beta\skills\beta\SKILL.md"
+                        .to_string(),
+                },
+            ],
+        };
+        assert_eq!(top_level_entries(&index), vec!["alpha", "beta"]);
+    }
+
+    /// The same, on the separator this platform actually uses, so the two
+    /// shapes are pinned together rather than one of them drifting.
+    #[test]
+    fn top_level_entries_reads_a_unix_shaped_index() {
+        let index = SkillIndex {
+            dir: "/home/runner/skills".to_string(),
+            skills: vec![SkillEntry {
+                name: "gamma".into(),
+                description: String::new(),
+                path: "/home/runner/skills/gamma/SKILL.md".to_string(),
+            }],
+        };
+        assert_eq!(top_level_entries(&index), vec!["gamma"]);
+    }
+
+    /// A directory that merely *starts with* another's name is not its
+    /// parent: `skills-extra` must not be read as `skills`.
+    #[test]
+    fn top_level_entries_does_not_match_a_partial_directory_name() {
+        let index = SkillIndex {
+            dir: "/home/runner/skills".to_string(),
+            skills: vec![SkillEntry {
+                name: "delta".into(),
+                description: String::new(),
+                path: "/home/runner/skills-extra/delta/SKILL.md".to_string(),
+            }],
+        };
+        assert!(top_level_entries(&index).is_empty());
     }
 
     /// `skill_update` with no name, against a host directory holding a
