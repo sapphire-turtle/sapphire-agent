@@ -2675,3 +2675,29 @@ mod tests {
         assert!(err.to_string().contains("https"), "got: {err}");
     }
 }
+
+#[cfg(test)]
+mod host_path_real_tests {
+    //! The real no-editor path, against this host's actual skills
+    //! directory — no seam. Verifies that `host_dir_or_create` and the
+    //! `SkillTool` read seam agree, which is the property the seam-based
+    //! tests cannot show on their own.
+    use super::*;
+
+    #[tokio::test]
+    async fn the_real_host_path_agrees_with_skill_reads() {
+        let tool = SkillTool::new();
+        let dir = host_dir_or_create(&tool).unwrap();
+        let read = tool.host_dir().unwrap();
+        assert_eq!(
+            dir, read,
+            "the write path and the read path must name the same directory"
+        );
+        // `skill` with no editor must succeed against it, not error out.
+        let out = SkillTool::new().execute(&json!({})).await.unwrap();
+        assert!(
+            out.contains("Available skills") || out.contains("skills"),
+            "got: {out}"
+        );
+    }
+}
