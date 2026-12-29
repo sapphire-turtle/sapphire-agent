@@ -2464,6 +2464,27 @@ mod tests {
         // environment: a runner's `HOME` may not be writable, and a git
         // that cannot record the commit fails `init` for a reason that
         // has nothing to do with what this fixture is testing.
+        // The fixture asserts its own visibility, so a platform where
+        // the entry does not show up fails here — naming the directory
+        // and what is in it — rather than three lines later as a
+        // confusing "No skill sources found" from the tool under test.
+        let listed = crate::skills::index_host_dir(dir)
+            .expect("the fixture directory must be indexable")
+            .skills
+            .iter()
+            .any(|s| s.name == name);
+        assert!(
+            listed,
+            "the fixture wrote {} but index_host_dir does not list it; \
+             directory contents: {:?}",
+            name,
+            std::fs::read_dir(dir)
+                .map(|rd| rd
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>())
+                .unwrap_or_else(|e| vec![format!("<unreadable: {e}>")])
+        );
         let out = std::process::Command::new("git")
             .args([
                 "-c",
@@ -2578,7 +2599,11 @@ mod tests {
             out.contains("plain"),
             "got: {out}\nfixture dir: {:?}\nindex: {:?}",
             dir.path(),
-            crate::skills::open_host_index(dir.path()).map(|i| i.skills.iter().map(|s| s.name.clone()).collect::<Vec<_>>())
+            crate::skills::open_host_index(dir.path()).map(|i| i
+                .skills
+                .iter()
+                .map(|s| s.name.clone())
+                .collect::<Vec<_>>())
         );
         assert!(out.contains("failed"), "got: {out}");
     }
