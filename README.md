@@ -1148,9 +1148,9 @@ is in two places, deliberately:
 
 - an arm in `visible_tool_predicate` (`src/serve/mod.rs`) — the same
   function `src/agent.rs` calls for the channels — offering all four with no
-  client, and with a client only the ones that client can serve: `skill` and
-  the other three all need its terminal, since all four run git there; an
-  editor without one is offered none of them;
+  client, and with a client only the ones that client can serve: all four
+  run on the editor's machine through its terminal, so an editor without
+  one is offered none of them;
 - a per-namespace switch composed at the `run_llm_turn` call site
   (`src/serve/mod.rs`), layered on top, so skills can be off for a
   namespace even on a fully client-capable ACP connection.

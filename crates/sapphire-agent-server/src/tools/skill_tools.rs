@@ -484,8 +484,10 @@ struct FinishedRun {
 /// `2` is not exclusively "no such remote": a `.git/config` whose
 /// `[remote]` table has been doctored away makes the same call exit 2
 /// as well. That is reported the same way on purpose — the entry has no
-/// usable origin either way, and the remedy below is the same — but the
-/// git stderr line is kept in the bail so the reason is not lost.
+/// usable origin either way and the remedy is the same — at the cost of
+/// not distinguishing the two in the message. git's own stderr line is
+/// not carried through, because it is the localised part this function
+/// deliberately does not read.
 fn origin_or_none(
     run: ClientRun,
     context: &str,
@@ -512,14 +514,18 @@ fn origin_or_none(
     Ok(Some(run.output.output.trim().to_owned()))
 }
 
-/// The refusal for an entry whose stored `origin` is gone: what is
-/// missing, where it is, and the two calls that put it back. `skill_install`
-/// refuses an existing destination on both paths, so naming it alone would
-/// send the caller in a loop — `skill_uninstall` has to be named first.
+/// Whether an error from an update is the no-origin fact rather than a
+/// failed call, so the update-all aggregate reports it as the former.
+/// Matches on our own wording, which [`no_origin_msg`] owns — reword
+/// that and this must move with it.
 fn is_no_origin(e: &anyhow::Error) -> bool {
     e.to_string().contains("no recorded origin")
 }
 
+/// The refusal for an entry whose stored `origin` is gone: what is
+/// missing, where it is, and the two calls that put it back. `skill_install`
+/// refuses an existing destination on both paths, so naming it alone would
+/// send the caller in a loop — `skill_uninstall` has to be named first.
 fn no_origin_msg(dest: &str, name: &str) -> String {
     format!(
         "'{name}' has no recorded origin remote in {dest}, so there is nothing to pull \
