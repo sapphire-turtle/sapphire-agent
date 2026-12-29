@@ -477,12 +477,17 @@ struct FinishedRun {
 ///
 /// The match is on the exit status, not on the message: git's wording
 /// is localised and not an interface, while `2` is what `remote
-/// get-url` returns for a remote that does not exist. A directory that
-/// is not a repository at all also exits `2`, which is the same fact
-/// for this purpose — there is no origin to pull from.
-fn origin_or_none(run: ClientRun, context: &str) -> Result<Option<String>> {
+/// get-url` returns for a remote that does not exist (measured on git
+/// 2.56.1). Anything else — including the `128` a directory that is not
+/// a repository at all returns — is a real failure and stays one.
+fn origin_or_none(
+    run: ClientRun,
+    context: &str,
+    machine: &str,
+    timeout: Duration,
+) -> Result<Option<String>> {
     if run.timed_out_handle.is_some() || run.status.is_none() {
-        anyhow::bail!("{context} timed out");
+        anyhow::bail!("timed out {context} {machine} after {}s", timeout.as_secs());
     }
     let status = run
         .status
@@ -492,13 +497,13 @@ fn origin_or_none(run: ClientRun, context: &str) -> Result<Option<String>> {
             return Ok(None);
         }
         anyhow::bail!(
-            "{context} failed: {}
+            "{context} failed {machine}: {}
 {}",
             format_exit_status(&status).trim(),
             run.output.output.trim()
         );
     }
-    Ok(Some(run.output.output))
+    Ok(Some(run.output.output.trim().to_owned()))
 }
 
 /// Interpret a finished [`ClientRun`]: bail on a timeout or a failing
@@ -1074,13 +1079,15 @@ impl SkillUpdateTool {
             LOCAL_TIMEOUT,
         )
         .await?;
-        let Some(remote) = origin_or_none(remote_run, &format!("checking {name}'s remote"))? else {
+        let Some(remote) =
+            origin_or_none(remote_run, "checking origin", "on this host", GIT_TIMEOUT)?
+        else {
             anyhow::bail!(
                 "'{name}' has no recorded origin remote, so there is nothing to pull \
                  from. Re-install it with skill_install to give it one."
             );
         };
-        validate_source_url(remote.trim())?;
+        validate_source_url(&remote)?;
 
         let pull_run = run_git_host(&["-C", &dir_str, "pull", "--ff-only"], GIT_TIMEOUT).await?;
         finish_host_run(pull_run, &format!("updating {name}"), GIT_TIMEOUT)
@@ -1096,13 +1103,15 @@ impl SkillUpdateTool {
             LOCAL_TIMEOUT,
         )
         .await?;
-        let Some(remote) = origin_or_none(remote_run, &format!("checking {name}'s remote"))? else {
+        let Some(remote) =
+            origin_or_none(remote_run, "checking origin", "on this host", GIT_TIMEOUT)?
+        else {
             anyhow::bail!(
                 "'{name}' has no recorded origin remote, so there is nothing to pull \
                  from. Re-install it with skill_install to give it one."
             );
         };
-        validate_source_url(remote.trim())?;
+        validate_source_url(&remote)?;
 
         let pull_run = run_git(client, &["-C", &dest, "pull", "--ff-only"], GIT_TIMEOUT).await?;
         let result = finish_run(pull_run, &format!("updating {name}"), GIT_TIMEOUT)?;
@@ -2906,21 +2915,6 @@ mod tests {
         );
     }
 
-    /// A doctored remote is still refused — the no-origin path must not
-    /// have swallowed the check that matters.
-    #[tokio::test]
-    async fn with_no_editor_update_still_refuses_a_non_https_remote() {
-        let dir = tempfile::tempdir().unwrap();
-        host_repo(dir.path(), "superpowers", "ext::sh -c evil");
-        let tool =
-            SkillUpdateTool::new(Arc::new(SkillTool::with_host_dir(dir.path().to_path_buf())));
-        let err = tool
-            .execute(&json!({"name": "superpowers"}))
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("https"), "got: {err}");
-    }
-
     /// A doctored remote is refused before any pull — the same
     /// `ext::`-executes-a-command concern as the editor path.
     #[tokio::test]
@@ -2934,6 +2928,77 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("https"), "got: {err}");
+    }
+
+    /// `origin_or_none` reads the run's status itself, so the branches
+    /// the host-path tests cannot reach — a run with no status at all,
+    /// and a failure whose exit code is not the missing-remote one —
+    /// are pinned here instead of by code reading alone.
+    fn run_with_status(exit_code: Option<u32>) -> ClientRun {
+        let status = ExitStatus {
+            exit_code,
+            signal: None,
+        };
+        ClientRun {
+            output: TerminalOutput {
+                output: "fatal: boom\n".to_owned(),
+                truncated: false,
+                exit_status: Some(status.clone()),
+            },
+            status: Some(status),
+            timed_out_handle: None,
+            release_warning: None,
+        }
+    }
+
+    #[test]
+    fn a_missing_remote_is_none_not_an_error() {
+        let got = origin_or_none(
+            run_with_status(Some(2)),
+            "checking x's remote",
+            "on this host",
+            GIT_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(got, None);
+    }
+
+    #[test]
+    fn a_remote_that_resolves_is_returned_trimmed() {
+        let mut run = run_with_status(Some(0));
+        run.output.output = "https://example.test/x.git\n".to_owned();
+        let got = origin_or_none(run, "checking x's remote", "on this host", GIT_TIMEOUT).unwrap();
+        assert_eq!(got.as_deref(), Some("https://example.test/x.git"));
+    }
+
+    #[test]
+    fn any_other_failure_still_fails_and_names_the_machine() {
+        for code in [1u32, 128] {
+            let err = origin_or_none(
+                run_with_status(Some(code)),
+                "checking x's remote",
+                "on this host",
+                GIT_TIMEOUT,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("failed on this host"), "got: {err}");
+            assert!(err.contains("fatal: boom"), "the reason was dropped: {err}");
+        }
+    }
+
+    #[test]
+    fn a_run_with_no_status_is_a_timeout_not_a_missing_remote() {
+        let mut run = run_with_status(Some(0));
+        run.status = None;
+        let err = origin_or_none(run, "checking x's remote", "on this host", GIT_TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timed out"), "got: {err}");
+        assert!(
+            err.contains(&format!("after {}s", GIT_TIMEOUT.as_secs())),
+            "the timeout was not named: {err}"
+        );
     }
 }
 
