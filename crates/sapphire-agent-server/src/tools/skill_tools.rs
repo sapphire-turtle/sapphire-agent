@@ -461,6 +461,46 @@ struct FinishedRun {
     warning: Option<String>,
 }
 
+/// The remote URL an installed source recorded, or `None` when it
+/// recorded none.
+///
+/// `git remote get-url origin` exits non-zero for a missing remote, so
+/// handing its [`ClientRun`] to [`finish_run`] / [`finish_host_run`]
+/// turns "this entry has no origin" into "the command failed" and
+/// buries the fact under git's own wording (`error: No such remote
+/// 'origin'`, on stderr, wrapped in the caller's context). That is the
+/// wrong shape for a case #263 already decided: an entry with no
+/// recorded origin is *reported*, not failed. So the run's status is
+/// read here instead, and only a genuinely unexpected failure — a
+/// timeout, or a non-zero exit that is not the missing-remote one —
+/// becomes an error.
+///
+/// The match is on the exit status, not on the message: git's wording
+/// is localised and not an interface, while `2` is what `remote
+/// get-url` returns for a remote that does not exist. A directory that
+/// is not a repository at all also exits `2`, which is the same fact
+/// for this purpose — there is no origin to pull from.
+fn origin_or_none(run: ClientRun, context: &str) -> Result<Option<String>> {
+    if run.timed_out_handle.is_some() || run.status.is_none() {
+        anyhow::bail!("{context} timed out");
+    }
+    let status = run
+        .status
+        .expect("every ClientRun this file builds sets `status` unless it timed out");
+    if SkillTool::command_failed(&status) {
+        if status.exit_code == Some(2) {
+            return Ok(None);
+        }
+        anyhow::bail!(
+            "{context} failed: {}
+{}",
+            format_exit_status(&status).trim(),
+            run.output.output.trim()
+        );
+    }
+    Ok(Some(run.output.output))
+}
+
 /// Interpret a finished [`ClientRun`]: bail on a timeout or a failing
 /// exit status, otherwise return the command's output and any release
 /// warning as a [`FinishedRun`]. `status` is `None` exactly when the
@@ -1034,11 +1074,12 @@ impl SkillUpdateTool {
             LOCAL_TIMEOUT,
         )
         .await?;
-        let remote = finish_host_run(
-            remote_run,
-            &format!("checking {name}'s remote"),
-            LOCAL_TIMEOUT,
-        )?;
+        let Some(remote) = origin_or_none(remote_run, &format!("checking {name}'s remote"))? else {
+            anyhow::bail!(
+                "'{name}' has no recorded origin remote, so there is nothing to pull \
+                 from. Re-install it with skill_install to give it one."
+            );
+        };
         validate_source_url(remote.trim())?;
 
         let pull_run = run_git_host(&["-C", &dir_str, "pull", "--ff-only"], GIT_TIMEOUT).await?;
@@ -1055,12 +1096,12 @@ impl SkillUpdateTool {
             LOCAL_TIMEOUT,
         )
         .await?;
-        let remote = finish_run(
-            remote_run,
-            &format!("checking {name}'s remote"),
-            LOCAL_TIMEOUT,
-        )?
-        .output;
+        let Some(remote) = origin_or_none(remote_run, &format!("checking {name}'s remote"))? else {
+            anyhow::bail!(
+                "'{name}' has no recorded origin remote, so there is nothing to pull \
+                 from. Re-install it with skill_install to give it one."
+            );
+        };
         validate_source_url(remote.trim())?;
 
         let pull_run = run_git(client, &["-C", &dest, "pull", "--ff-only"], GIT_TIMEOUT).await?;
@@ -2836,6 +2877,48 @@ mod tests {
         let out = tool.execute(&json!({"name": "superpowers"})).await.unwrap();
         assert!(out.contains("Uninstalled"), "got: {out}");
         assert!(!dest.exists(), "the checkout survived");
+    }
+
+    /// An entry with no recorded origin is reported plainly (#519),
+    /// not failed with git's own wording.
+    #[tokio::test]
+    async fn with_no_editor_update_reports_an_entry_with_no_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        // An empty remote leaves the fixture's `git init` without a
+        // `remote.origin.url`, which is exactly the install #263 and
+        // #451 describe.
+        host_repo(dir.path(), "superpowers", "");
+        let tool =
+            SkillUpdateTool::new(Arc::new(SkillTool::with_host_dir(dir.path().to_path_buf())));
+        let err = tool
+            .execute(&json!({"name": "superpowers"}))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("no recorded origin"), "got: {msg}");
+        assert!(
+            !msg.contains("No such remote"),
+            "git's own wording leaked through: {msg}"
+        );
+        assert!(
+            !msg.contains("failed on this host"),
+            "a missing origin is a fact about the install, not a failed call: {msg}"
+        );
+    }
+
+    /// A doctored remote is still refused — the no-origin path must not
+    /// have swallowed the check that matters.
+    #[tokio::test]
+    async fn with_no_editor_update_still_refuses_a_non_https_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        host_repo(dir.path(), "superpowers", "ext::sh -c evil");
+        let tool =
+            SkillUpdateTool::new(Arc::new(SkillTool::with_host_dir(dir.path().to_path_buf())));
+        let err = tool
+            .execute(&json!({"name": "superpowers"}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("https"), "got: {err}");
     }
 
     /// A doctored remote is refused before any pull — the same
