@@ -507,6 +507,11 @@ mod tests {
     /// their messages. `tracing-subscriber` is already a dev-dependency,
     /// so this adds none; the guard is dropped when it returns, which
     /// restores the previous global default for the next test.
+    ///
+    /// Gated with the tests that use it: on a filesystem that collapses
+    /// the two spellings to one file those tests are compiled out, and
+    /// an ungated helper would then be dead code.
+    #[cfg(not(any(target_os = "macos", windows)))]
     #[derive(Default)]
     struct Capture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
@@ -528,6 +533,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(any(target_os = "macos", windows)))]
     fn capture_warnings(f: impl FnOnce()) -> Vec<String> {
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::util::SubscriberInitExt;
