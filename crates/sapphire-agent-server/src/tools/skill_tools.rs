@@ -641,8 +641,18 @@ fn top_level_entries(index: &SkillIndex) -> Vec<String> {
     let base: Vec<&str> = index
         .dir
         .split(['/', '\\'])
+        // Empty components are dropped deliberately: that is what makes a
+        // trailing separator on `dir` and a repeated separator in a path
+        // compare equal to the same path written without them.
         .filter(|s| !s.is_empty())
         .collect();
+    // An empty `dir` has no components to match, so nothing is inside it.
+    // Without this the degenerate case would return the *first* component
+    // of every skill path — `parse_index` accepts a bare `SKILLS_DIR\t`
+    // line, so `dir` can arrive empty from the editor's resolver.
+    if base.is_empty() {
+        return Vec::new();
+    }
     let mut names: Vec<String> = index
         .skills
         .iter()
@@ -657,10 +667,17 @@ fn top_level_entries(index: &SkillIndex) -> Vec<String> {
             if parts.len() <= base.len() {
                 return None;
             }
+            // Compared ignoring ASCII case: on Windows the two sides come
+            // from different producers — `dir` from `Path::display()` or
+            // from `$APPDATA`, `path` from `read_dir` — and the filesystem
+            // there is case-insensitive, so a differently-cased root would
+            // otherwise read as an empty directory, which is the symptom
+            // this function was fixed for. ASCII only: a non-ASCII name is
+            // matched exactly rather than under a locale-dependent rule.
             parts[..base.len()]
                 .iter()
                 .zip(base.iter())
-                .all(|(a, b)| a == b)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
                 .then(|| parts[base.len()].to_string())
         })
         .collect();
@@ -2666,6 +2683,42 @@ mod tests {
             }],
         };
         assert!(top_level_entries(&index).is_empty());
+    }
+
+    /// The chain that actually broke CI, end to end: `index_host_dir`
+    /// builds the index off the real filesystem, and `top_level_entries`
+    /// reads that index back. Both layouts in one directory — a single
+    /// hand-written skill and a bundle — must come back as two entries,
+    /// because that is what `skill_update` with no name walks.
+    #[tokio::test]
+    async fn the_host_index_and_top_level_entries_agree_on_both_layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        host_repo(dir.path(), "single", "");
+        // A bundle: skills live one level deeper, under `skills/`.
+        let bundle = dir.path().join("bundle").join("skills").join("inner");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(
+            bundle.join("SKILL.md"),
+            "---\nname: inner\ndescription: fixture\n---\nBody.\n",
+        )
+        .unwrap();
+
+        let index = crate::skills::open_host_index(dir.path()).unwrap();
+        // The index really holds both shapes, or this test proves nothing.
+        assert_eq!(
+            index
+                .skills
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["inner", "single"],
+            "the fixture must produce one skill per layout"
+        );
+        assert_eq!(
+            top_level_entries(&index),
+            vec!["bundle", "single"],
+            "update-all must see the checkout, not the skill inside it"
+        );
     }
 
     /// `skill_update` with no name, against a host directory holding a
