@@ -1305,10 +1305,11 @@ fn build_uninstall_spec() -> ToolSpec {
         kind: ToolKind::Delete,
         group: None,
         name: "skill_uninstall".into(),
-        description: "Remove a skill source installed with skill_install from the editor's \
-            machine. Always refuses if the checkout has local (uncommitted) changes — \
-            there is no override. Tell the person to commit, stash, or remove it \
-            themselves on their own machine if that happens."
+        description: "Remove a skill source installed with skill_install, from the \
+            editor's machine when an editor is connected and from this host's own \
+            skills directory otherwise. Always refuses if the checkout has local \
+            (uncommitted) changes — there is no override. Tell the person to commit, \
+            stash, or remove it themselves if that happens."
             .into(),
         input_schema: json!({
             "type": "object",
