@@ -701,6 +701,7 @@ pub fn spawn_claim_keeper(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::capture_warnings_async;
 
     fn dev(name: &str) -> Device {
         Device {
@@ -1112,61 +1113,6 @@ mod tests {
     // unsynced host, the role of a synced host that is its own only device,
     // and the peers list such a host sees.
 
-    /// A [`std::io::Write`] that records what was written into `sink`.
-    struct LogSink(
-        std::io::Cursor<Vec<u8>>,
-        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    );
-
-    impl std::io::Write for LogSink {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.write(buf)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            self.0.flush()
-        }
-    }
-
-    impl Drop for LogSink {
-        fn drop(&mut self) {
-            self.1
-                .lock()
-                .unwrap()
-                .push(String::from_utf8_lossy(self.0.get_ref()).into_owned());
-        }
-    }
-
-    /// Run `f` with a subscriber that records every event's message, and hand
-    /// back the messages it saw. The dedup tests below are about *how often*
-    /// a line is logged, which only a subscriber can say.
-    async fn collect_warns<F>(f: F) -> Vec<String>
-    where
-        F: std::future::Future<Output = ()>,
-    {
-        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let make_writer = {
-            let sink = std::sync::Arc::clone(&sink);
-            move || {
-                LogSink(
-                    std::io::Cursor::new(Vec::new()),
-                    std::sync::Arc::clone(&sink),
-                )
-            }
-        };
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .with_writer(make_writer)
-            .finish();
-        // The guard has to outlive `f`: a writer is dropped when the event
-        // ends, and that drop is what moves the line into `sink`.
-        let _guard = tracing::subscriber::set_default(subscriber);
-        f.await;
-        let logs = std::mem::take(&mut *sink.lock().unwrap());
-        std::mem::drop(_guard);
-        logs
-    }
-
     /// How many captured warnings contain `needle`.
     fn warn_count(warnings: &[String], needle: &str) -> usize {
         warnings.iter().filter(|l| l.contains(needle)).count()
@@ -1401,7 +1347,7 @@ mod tests {
         std::fs::write(&devices, "not a directory\n").unwrap();
         let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
 
-        let logs = collect_warns(async {
+        let logs = capture_warnings_async(move || async move {
             for _ in 0..3 {
                 // The fallback keeps the host a member with an empty peer list,
                 // not a silent demotion — so the dedup cannot hide a lost role.
@@ -1410,8 +1356,7 @@ mod tests {
                     other => panic!("expected Member, got {other:?}"),
                 }
             }
-        })
-        .await;
+        });
         assert_eq!(
             warn_count(&logs, "cannot read the device ledger"),
             1,
@@ -1434,7 +1379,7 @@ mod tests {
         std::fs::write(&devices, "not a directory\n").unwrap();
         let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
 
-        let logs = collect_warns(async {
+        let logs = capture_warnings_async(move || async move {
             assert!(matches!(placement.role().await, Role::Member { .. }));
             // Restore the ledger, then break it a different way: a bad record
             // inside it, which fails on parsing rather than on the open. The
@@ -1445,8 +1390,7 @@ mod tests {
             std::fs::write(devices.join("not-a-grain-id.toml"), "name = \"x\"\n").unwrap();
             assert!(matches!(placement.role().await, Role::Member { .. }));
             assert!(matches!(placement.role().await, Role::Member { .. }));
-        })
-        .await;
+        });
         assert_eq!(
             warn_count(&logs, "cannot read the device ledger"),
             2,
@@ -1464,12 +1408,12 @@ mod tests {
         std::fs::write(&path, "not-a-grain-id\n").unwrap();
         let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
 
-        let logs = collect_warns(async {
+        let first = placement.clone();
+        let logs = capture_warnings_async(move || async move {
             for _ in 0..3 {
-                assert_eq!(placement.role().await, Role::Alone);
+                assert_eq!(first.role().await, Role::Alone);
             }
-        })
-        .await;
+        });
         // `role` runs on every tick, so the same corrupt file must not repeat
         // the line; the count is what the dedup buys.
         assert_eq!(
@@ -1482,10 +1426,10 @@ mod tests {
         // marker dir going away is what `sync_id` reports as missing, not the
         // unreadable file above.
         std::fs::remove_dir_all(w.root.join(format!(".{}", crate::APP_CTX.app_name))).unwrap();
-        let logs = collect_warns(async {
-            assert_eq!(placement.role().await, Role::Alone);
-        })
-        .await;
+        let probe = placement;
+        let logs = capture_warnings_async(move || async move {
+            assert_eq!(probe.role().await, Role::Alone);
+        });
         assert_eq!(
             warn_count(&logs, "cannot resolve the workspace sync id"),
             1,
