@@ -540,6 +540,37 @@ impl Tool for MemoryRemoveTool {
 // workspace_search
 // ---------------------------------------------------------------------------
 
+/// Resolve the optional `path` argument into the retrieve layer's
+/// workspace-root-absolute prefix. The retrieve layer matches documents by
+/// `path.starts_with(prefix)`, where the stored path is absolute, so a
+/// relative prefix like `memory/` would silently match nothing.
+///
+/// TODO(#219): decide whether the prefix should default to this turn's
+/// memory namespace (`current_memory_namespace()`) instead of "everything",
+/// so one namespace's memory never surfaces in another namespace's room.
+/// Left as an explicit argument for now: the namespace only partitions
+/// `memory/`, while the index also covers `sessions/` and the rest of the
+/// workspace, so an automatic prefix would hide those — a policy call.
+fn search_path_prefix(own: &WorkspaceState, input: &Value) -> Result<Option<std::path::PathBuf>> {
+    match input.get("path") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(rel)) => {
+            anyhow::ensure!(!rel.is_empty(), "'path' must not be empty");
+            anyhow::ensure!(!rel.contains('\0'), "'path' must not contain NUL: {rel:?}");
+            let rel = rel.trim_start_matches('/');
+            anyhow::ensure!(!rel.is_empty(), "'path' must not be '/'");
+            anyhow::ensure!(
+                !rel.split('/').any(|seg| seg == "." || seg == ".."),
+                "'path' must not contain '.' or '..' components: {rel:?}"
+            );
+            let root = lock(own).workspace.root.clone();
+            let joined = root.join(rel);
+            Ok(Some(joined))
+        }
+        Some(other) => anyhow::bail!("path must be a string, got {other}"),
+    }
+}
+
 /// Full-text and semantic search across workspace files.
 pub struct WorkspaceSearchTool {
     state: Arc<WorkspaceState>,
@@ -558,7 +589,9 @@ impl WorkspaceSearchTool {
                     Two modes are available: \
                     'fts' (full-text / BM25, always available) and \
                     'semantic' (vector similarity, requires an embedder to be configured — falls back to fts if unavailable). \
-                    Returns matching file titles and paths.".into(),
+                    Returns matching file paths with a short excerpt of the matched text. \
+                    Pass 'path' to restrict the search to a workspace-relative directory \
+                    (e.g. 'memory/' or 'sessions/').".into(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -576,6 +609,10 @@ impl WorkspaceSearchTool {
                             "type": "integer",
                             "description": "Maximum number of results (default 10).",
                             "default": 10
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "Optional workspace-relative directory to restrict the search to, e.g. 'memory/' or 'sessions/'."
                         }
                     },
                     "required": ["query"]
@@ -596,12 +633,16 @@ impl Tool for WorkspaceSearchTool {
         let limit = input["limit"].as_u64().unwrap_or(10) as usize;
         let mode = input["mode"].as_str().unwrap_or("fts");
 
+        let prefix = search_path_prefix(&self.state, input)?;
         let state = lock(&self.state);
 
         if mode == "semantic"
             && let Some(embedder) = state.embedder()
         {
-            let vq = VectorQuery::new(query, &*embedder).limit(limit);
+            let mut vq = VectorQuery::new(query, &*embedder).limit(limit);
+            if let Some(p) = &prefix {
+                vq = vq.path_prefix(p);
+            }
             let results = state
                 .retrieve_db()
                 .search_similar(&vq)
@@ -612,13 +653,16 @@ impl Tool for WorkspaceSearchTool {
             }
             let lines: Vec<String> = results
                 .iter()
-                .map(|r| format!("- {} [score: {:.4}]", r.path, r.score))
+                .map(|r| format!("- {} [score: {:.4}]\n  {}", r.path, r.score, r.snippet))
                 .collect();
             return Ok(format!("[semantic]\n{}", lines.join("\n")));
         }
 
         // FTS (default or fallback)
-        let fq = FtsQuery::new(query).limit(limit);
+        let mut fq = FtsQuery::new(query).limit(limit);
+        if let Some(p) = &prefix {
+            fq = fq.path_prefix(p);
+        }
         let results = state
             .retrieve_db()
             .search_fts(&fq)
@@ -633,7 +677,10 @@ impl Tool for WorkspaceSearchTool {
         } else {
             "[fts]\n"
         };
-        let lines: Vec<String> = results.iter().map(|r| format!("- {}", r.path)).collect();
+        let lines: Vec<String> = results
+            .iter()
+            .map(|r| format!("- {}\n  {}", r.path, r.snippet))
+            .collect();
         Ok(format!("{}{}", header, lines.join("\n")))
     }
 }
@@ -897,6 +944,102 @@ mod tests {
         assert!(out.contains("public fact"), "{out}");
         // A read-only namespace is not rewritten to bump the read counters.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "public fact");
+    }
+
+    #[tokio::test]
+    async fn workspace_search_returns_the_matched_text() {
+        let state = test_state();
+        let dir = root(&state).join("notes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.md"), "The zibroflax blooms in spring.\n").unwrap();
+        std::fs::write(dir.join("b.md"), "Nothing of interest here.\n").unwrap();
+        // Index directly rather than via `sync_retrieve`: the tempdir root is
+        // dotted (`.tmpXXXX`), and the indexer's walk prunes dotted directory
+        // components at any depth — including the root itself — so a bulk sync
+        // of a tempdir workspace indexes nothing.
+        let db = state.retrieve_db();
+        db.upsert_document(&sapphire_framework::workspace::Document {
+            id: 1,
+            body: "The zibroflax blooms in spring.".into(),
+            path: dir.join("a.md").to_string_lossy().into_owned(),
+            kind: Default::default(),
+        })
+        .unwrap();
+        db.rebuild_fts().unwrap();
+
+        let tool = WorkspaceSearchTool::new(Arc::clone(&state));
+        let out = tool.execute(&json!({"query": "zibroflax"})).await.unwrap();
+        // The excerpt is what makes a session hit usable: without it the
+        // result is just a path the agent would have to read back.
+        assert!(out.contains("notes/a.md"), "{out}");
+        assert!(out.contains("zibroflax blooms in spring"), "{out}");
+        assert!(!out.contains("notes/b.md"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn workspace_search_path_scopes_the_search() {
+        let state = test_state();
+        for (dir, body) in [
+            ("memory/default", "shared term: quaple"),
+            ("sessions/default", "shared term: quaple"),
+        ] {
+            let d = root(&state).join(dir);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("hit.md"), body).unwrap();
+        }
+        // Indexed directly, not via a bulk sync: see the note in
+        // `workspace_search_returns_the_matched_text`.
+        let db = state.retrieve_db();
+        db.upsert_document(&sapphire_framework::workspace::Document {
+            id: 1,
+            body: "shared term: quaple".into(),
+            path: root(&state)
+                .join("memory/default/hit.md")
+                .to_string_lossy()
+                .into_owned(),
+            kind: Default::default(),
+        })
+        .unwrap();
+        db.upsert_document(&sapphire_framework::workspace::Document {
+            id: 2,
+            body: "shared term: quaple".into(),
+            path: root(&state)
+                .join("sessions/default/hit.md")
+                .to_string_lossy()
+                .into_owned(),
+            kind: Default::default(),
+        })
+        .unwrap();
+        db.rebuild_fts().unwrap();
+
+        let tool = WorkspaceSearchTool::new(Arc::clone(&state));
+        let global = tool
+            .execute(&json!({"query": "quaple", "limit": 10}))
+            .await
+            .unwrap();
+        assert!(global.contains("memory/default/hit.md"), "{global}");
+        assert!(global.contains("sessions/default/hit.md"), "{global}");
+
+        let scoped = tool
+            .execute(&json!({"query": "quaple", "path": "memory/"}))
+            .await
+            .unwrap();
+        assert!(scoped.contains("memory/default/hit.md"), "{scoped}");
+        assert!(!scoped.contains("sessions/default/hit.md"), "{scoped}");
+    }
+
+    #[tokio::test]
+    async fn workspace_search_path_is_validated() {
+        let state = test_state();
+        let tool = WorkspaceSearchTool::new(Arc::clone(&state));
+        for bad in [
+            json!({"query": "x", "path": ""}),
+            json!({"query": "x", "path": "../etc"}),
+            json!({"query": "x", "path": 7}),
+        ] {
+            let err = tool.execute(&bad).await.unwrap_err().to_string();
+            assert!(err.contains("path"), "{bad}: {err}");
+        }
     }
 
     #[tokio::test]
