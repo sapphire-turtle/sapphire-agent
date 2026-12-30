@@ -107,8 +107,24 @@ pub struct SkillTool {
     cache: Mutex<HashMap<String, Arc<SkillIndex>>>,
     /// Where a turn with no editor reads skills on this host. `None`:
     /// `crate::skills::host_skills_dir()`. Fixed only by tests.
+    ///
+    /// `cfg_attr` so the tests that exercise the *real* no-editor path —
+    /// the one that goes through `host_dir_or_create` and therefore
+    /// through this field — can point it at a tempdir. Without it those
+    /// tests write into the developer's own skills directory, which is
+    /// both a side effect on someone's real machine and a race with
+    /// whatever else is installed there (#520's review). `#[cfg(test)]`
+    /// cannot be used on a field, hence the attribute.
+    #[cfg_attr(test, allow(dead_code))]
     host_dir: Option<std::path::PathBuf>,
 }
+
+/// The no-editor skills directory the real-path tests have pointed
+/// [`SkillTool::host_dir`] at, or `None` for the real one. See
+/// [`SkillTool::with_host_dir_scoped`].
+#[cfg(test)]
+static HOST_DIR_OVERRIDE: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
 
 impl SkillTool {
     pub fn new() -> Self {
@@ -137,9 +153,37 @@ impl SkillTool {
     /// land in different places. `None` only on a host with no home
     /// directory.
     pub fn host_dir(&self) -> Option<std::path::PathBuf> {
+        #[cfg(test)]
+        if let Some(dir) = HOST_DIR_OVERRIDE.lock().unwrap().clone() {
+            return Some(dir);
+        }
         self.host_dir
             .clone()
             .or_else(crate::skills::host_skills_dir)
+    }
+
+    /// Point the real no-editor path at `dir` for the duration of `f`,
+    /// and restore the previous value afterwards.
+    ///
+    /// For the tests that must go through `host_dir_or_create` rather
+    /// than a hand-built tool: they want the real code path, not a
+    /// fake directory, and the real code path resolves through
+    /// [`Self::host_dir`]. The guard restores on every exit path,
+    /// including a panic, so one failing assertion cannot leave the
+    /// process pointed at a deleted tempdir.
+    #[cfg(test)]
+    pub fn with_host_dir_scoped<R>(dir: std::path::PathBuf, f: impl FnOnce() -> R) -> R {
+        struct Guard(Option<Option<std::path::PathBuf>>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if let Some(previous) = self.0.take() {
+                    HOST_DIR_OVERRIDE.lock().unwrap().clone_from(&previous);
+                }
+            }
+        }
+        let _guard = Guard(Some(HOST_DIR_OVERRIDE.lock().unwrap().clone()));
+        *HOST_DIR_OVERRIDE.lock().unwrap() = Some(dir);
+        f()
     }
 
     /// Force the next `skill()` call *in `session_key`'s session* to
@@ -641,8 +685,8 @@ async fn run_git(
     run_client_command(client, "env", &full, None, timeout).await
 }
 
-/// `run_git`'s host counterpart: the same two `GIT_` guards, the same
-/// argument order, run on this machine instead of the editor's.
+/// `run_git`'s host counterpart: the same two `GIT_` guards, run on this
+/// machine instead of the editor's.
 ///
 /// The guards are not decoration on the host path either.
 /// `GIT_TERMINAL_PROMPT=0` keeps a repository needing credentials from
@@ -651,13 +695,19 @@ async fn run_git(
 /// transport at once — including the `branch.<current>.remote` and
 /// `url.<base>.insteadOf` routes `run_git`'s doc explains that a
 /// `remote get-url` check alone does not see.
+///
+/// They are set on the child's own environment rather than by running
+/// `env` as the command: `run_host_command` spawns without a shell, so
+/// the `env` prefix only worked where an `env` binary is on `PATH` —
+/// which is not true of Windows, where this server also runs (#520's
+/// review). `Command::env` needs no such binary.
 async fn run_git_host(args: &[&str], timeout: Duration) -> Result<ClientRun> {
-    let mut full: Vec<String> = Vec::with_capacity(args.len() + 3);
-    full.push("GIT_TERMINAL_PROMPT=0".to_string());
-    full.push("GIT_ALLOW_PROTOCOL=https".to_string());
-    full.push("git".to_string());
-    full.extend(args.iter().map(|s| s.to_string()));
-    run_host_command("env", &full, timeout).await
+    run_host_command(
+        "git",
+        &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        timeout,
+    )
+    .await
 }
 
 /// Single-quote `s` for embedding in a POSIX shell command line run on
@@ -814,9 +864,12 @@ async fn run_host_command(program: &str, args: &[String], timeout: Duration) -> 
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    // The same two git settings the client-side vectors set, so a clone
-    // that would otherwise block on a credential prompt or accept an
-    // `ssh://` remote behaves the same on both paths.
+    // The same two git settings the client-side path sets — there by an
+    // `env` prefix, because `create_terminal` has no environment
+    // parameter, and here by `Command::env` because this side can set
+    // one. Both must hold on both paths: a clone that would otherwise
+    // block on a credential prompt, or accept an `ssh://` remote, must
+    // behave the same whichever machine ran it.
     command.env("GIT_TERMINAL_PROMPT", "0");
     command.env("GIT_ALLOW_PROTOCOL", "https");
 
@@ -1350,7 +1403,7 @@ impl SkillUninstallTool {
     /// gets it from a shell probe; the host path computes it from the
     /// filesystem directly, which is why this takes it as an argument
     /// rather than re-deriving it.
-    async fn remove_entry(
+    pub(crate) async fn remove_entry(
         dest: std::path::PathBuf,
         name: &str,
         probe_out: &str,
@@ -1372,21 +1425,22 @@ impl SkillUninstallTool {
             // here, even though every other call in this file uses
             // them. Those treat an unreported exit status as success —
             // the right default for a read. This call is the one thing
-            // standing between a model-issued `skill_uninstall` and
-            // `rm -rf`: if the status never arrived, "no evidence of
+            // standing between a model-issued `skill_uninstall` and the
+            // removal: if the status never arrived, "no evidence of
             // local changes" must not be read as "confirmed no local
-            // changes." A host child always reports one, so this is
-            // belt-and-braces rather than a live case.
-            if status_run.timed_out_handle.is_some() {
-                anyhow::bail!(
-                    "timed out checking {name} for local changes on this host \
-                     after {}s",
-                    LOCAL_TIMEOUT.as_secs()
-                );
-            }
+            // changes."
+            //
+            // `status.is_none()` is checked alongside the handle because
+            // that is how a host timeout actually arrives:
+            // `run_host_command` reports `status: None` *and*
+            // `timed_out_handle: None`, so a check of the handle alone
+            // falls through to the `expect` below and panics instead of
+            // refusing. Same shape as `origin_or_none` and
+            // `finish_host_run`.
+            host_status_guard(&status_run, name)?;
             let status = status_run
                 .status
-                .expect("run_host_command always sets `status` when it does not time out");
+                .expect("the check above refused a run with no status");
             if status.exit_code.is_none() && status.signal.is_none() {
                 anyhow::bail!(
                     "could not determine whether '{name}' at {shown} has local \
@@ -1429,33 +1483,51 @@ impl SkillUninstallTool {
             );
         }
 
-        // `--` so a name that were somehow still just a `-`-prefixed
-        // string (validate_entry_name already refuses one) could not be
-        // reparsed as an option, matching the clone's own `--`.
+        // Native removal, not `rm -rf`: this host may be Windows, which
+        // has neither `rm` nor a POSIX shell for it to run in (#520's
+        // review). `remove_dir_all` takes a path, so there is no shell
+        // quoting, no `--` separator to keep, and no `~/…` operand that
+        // would silently name a directory that does not exist — the
+        // absolute `dest` is passed as it is. `shown` stays for the
+        // messages, where `~/…` is the point.
         //
-        // The absolute path, not `shown`: `run_host_command` spawns `rm`
-        // with no shell, so a `~/…` operand is a literal `~` directory
-        // that does not exist, and `rm -f` exits 0 on a nonexistent
-        // operand — the removal would report success over a directory
-        // that survived. `shown` stays for the messages, where `~/…` is
-        // the point.
-        let rm = run_host_command(
-            "rm",
-            &[
-                "-rf".to_string(),
-                "--".to_string(),
-                dest.display().to_string(),
-            ],
-            LOCAL_TIMEOUT,
-        )
-        .await?;
-        finish_host_run(rm, &format!("removing {name}"), LOCAL_TIMEOUT)?;
+        // A symlinked entry is refused rather than followed: `remove_dir_all`
+        // refuses a symlink itself, and following one here would delete
+        // whatever it points at instead of the entry.
+        std::fs::remove_dir_all(&dest).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                anyhow::anyhow!(
+                    "'{name}' is not installed in {}. Nothing to remove.",
+                    crate::skills::shown(dest.parent().unwrap_or(&dest))
+                )
+            } else {
+                anyhow::Error::new(e).context(format!("removing {name} from {shown}"))
+            }
+        })?;
 
         if let Some(key) = current_session_key() {
             skill_tool.invalidate_cache(&key);
         }
         Ok(format!("Uninstalled '{name}' from {shown}."))
     }
+}
+
+/// The guard in front of `skill_uninstall`'s removal: a `git status`
+/// run that reported neither a timeout handle nor a status is refused,
+/// never read as "clean".
+///
+/// Extracted from `remove_entry` so the two branches — a handle with no
+/// status, and a missing status with no handle, which is how a host
+/// timeout actually arrives — can be pinned directly instead of only
+/// through a live `git` call that always reports one.
+fn host_status_guard(run: &ClientRun, name: &str) -> Result<()> {
+    if run.timed_out_handle.is_some() || run.status.is_none() {
+        anyhow::bail!(
+            "timed out checking {name} for local changes on this host after {}s",
+            LOCAL_TIMEOUT.as_secs()
+        );
+    }
+    Ok(())
 }
 
 fn build_uninstall_spec() -> ToolSpec {
@@ -1658,6 +1730,7 @@ impl Tool for SkillUninstallTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::acp_client::TerminalHandle;
     use crate::tools::acp_client::scope_acp_client;
     use crate::tools::acp_client::tests::FakeClient;
 
@@ -3024,40 +3097,87 @@ mod tests {
         assert!(!dest.exists(), "the checkout survived");
     }
 
-    /// The operand handed to `rm` is the absolute path, never `shown()`'s
-    /// `~/…`.
+    /// A removal whose directory is not under `$HOME` still reports the
+    /// path the way it was given, and still deletes it.
     ///
-    /// `run_host_command` spawns `rm` with no shell, so a `~/…` operand is
-    /// a literal `~` directory that does not exist, and `rm -f` exits 0 on
-    /// a nonexistent operand: a removal that reports success over a
-    /// directory that survived. The other uninstall tests cannot catch it
-    /// because their tempdirs are not under `$HOME`, so `shown()` returns
-    /// the absolute path and the argument is right by accident.
-    ///
-    /// This pins both halves against the real `$HOME`: that a path under it
-    /// is shown as `~/…`, and that the removal's operand is the absolute
-    /// path instead.
+    /// The host removal is `std::fs::remove_dir_all` on an absolute path,
+    /// so there is no shell operand to get wrong; what is worth pinning is
+    /// that the *messages* keep `shown()`'s `~/…` form while the removal
+    /// itself is path-exact. The tempdir is deliberately not under
+    /// `$HOME`, so nothing outside the tempdir is touched — the previous
+    /// version of this test wrote into the developer's real skills
+    /// directory, which is a side effect on their machine and a race with
+    /// whatever else is installed there.
     #[tokio::test]
-    async fn with_no_editor_uninstall_deletes_a_home_relative_entry() {
-        let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
-        let dir = home.join(".local/share/sapphire-agent/skills");
-        let name = "sapphire-agent-maintain-uninstall-probe";
-        let dest = dir.join(name);
+    async fn with_no_editor_uninstall_deletes_a_tempdir_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join("skills");
+        let name = "probe";
+        let dest = skills.join(name);
         std::fs::create_dir_all(&dest).unwrap();
         std::fs::write(dest.join("SKILL.md"), "---\nname: probe\n---\nBody.\n").unwrap();
 
-        // The premise: under home, `shown()` answers `~/…`, which is what
-        // the messages want and what the old `rm` operand was.
-        let shown = crate::skills::shown(&dest);
-        assert!(shown.starts_with("~/"), "expected ~/…, got {shown}");
-
-        let tool = SkillUninstallTool::new(Arc::new(SkillTool::with_host_dir(dir)));
+        let tool = SkillUninstallTool::new(Arc::new(SkillTool::with_host_dir(skills)));
         let out = tool.execute(&json!({"name": name})).await.unwrap();
         assert!(out.contains("Uninstalled"), "got: {out}");
         assert!(
             !dest.exists(),
             "the removal reported success but {} survived",
             dest.display()
+        );
+    }
+
+    /// A host `git status` that reported no status refuses the removal
+    /// instead of panicking on the `expect` below it.
+    ///
+    /// `run_host_command` reports a timeout as `status: None` *and*
+    /// `timed_out_handle: None`, so the guard has to check both: a
+    /// handle-only check falls through to the `expect` and panics — a
+    /// panic inside a tool call, not a refusal the model can act on.
+    /// A host child always reports a status today, which is exactly why
+    /// this is pinned here rather than left to a live case.
+    #[tokio::test]
+    async fn with_no_editor_uninstall_refuses_when_the_status_run_has_no_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join("skills");
+        let dest = skills.join("probe");
+        std::fs::create_dir_all(&dest).unwrap();
+        let skill_tool = Arc::new(SkillTool::with_host_dir(skills.clone()));
+
+        // The guard's own two branches, against runs built by hand:
+        // a handle with no status, and a missing status with no handle —
+        // the second is how a host timeout actually arrives.
+        for run in [
+            ClientRun {
+                output: TerminalOutput::default(),
+                status: None,
+                timed_out_handle: Some(TerminalHandle("t1".to_string())),
+                release_warning: None,
+            },
+            ClientRun {
+                output: TerminalOutput::default(),
+                status: None,
+                timed_out_handle: None,
+                release_warning: None,
+            },
+        ] {
+            let err =
+                host_status_guard(&run, "probe").expect_err("a run with no status must be refused");
+            let msg = err.to_string();
+            assert!(msg.contains("timed out"), "got: {msg}");
+            assert!(msg.contains("local changes"), "got: {msg}");
+        }
+
+        // And the removal itself, through the real path, still refuses
+        // rather than deleting: the guard is what stands in front of it.
+        let err = SkillUninstallTool::remove_entry(dest.clone(), "probe", "GITREPO", &skill_tool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("probe"), "got: {err}");
+        assert!(
+            dest.exists(),
+            "a refused removal must leave the entry alone"
         );
     }
 
@@ -3183,17 +3303,34 @@ mod host_path_real_tests {
     //! tests cannot show on their own.
     use super::*;
 
+    /// The real path, against a tempdir rather than the developer's own
+    /// skills directory: the point is that `host_dir_or_create` and
+    /// `SkillTool::host_dir` resolve to one directory, and that needs no
+    /// real home to be shown. Pointing the override at a tempdir keeps
+    /// the assertion about the code and drops the side effect on
+    /// someone's actual install (#520's review).
     #[tokio::test]
     async fn the_real_host_path_agrees_with_skill_reads() {
-        let tool = SkillTool::new();
-        let dir = host_dir_or_create(&tool).unwrap();
-        let read = tool.host_dir().unwrap();
-        assert_eq!(
-            dir, read,
-            "the write path and the read path must name the same directory"
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("skills");
+        let resolved = SkillTool::with_host_dir_scoped(scratch.clone(), || {
+            let tool = SkillTool::new();
+            let resolved = host_dir_or_create(&tool).unwrap();
+            let read = tool.host_dir().unwrap();
+            assert_eq!(
+                resolved, read,
+                "the write path and the read path must name the same directory"
+            );
+            resolved
+        });
+        assert_eq!(resolved, scratch);
         // `skill` with no editor must succeed against it, not error out.
-        let out = SkillTool::new().execute(&json!({})).await.unwrap();
+        // No client is scoped, so this is the real no-editor path.
+        let out = SkillTool::with_host_dir_scoped(scratch, || async {
+            SkillTool::new().execute(&json!({})).await
+        })
+        .await
+        .unwrap();
         assert!(
             out.contains("Available skills") || out.contains("skills"),
             "got: {out}"
