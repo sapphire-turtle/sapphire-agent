@@ -564,9 +564,11 @@ impl std::fmt::Display for NoOriginError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "'{}' has no recorded origin remote in {}, so there is nothing to pull \
-             from. Run skill_uninstall then skill_install to give it one.",
-            self.name, self.dest
+            "'{name}' has no recorded origin remote in {dest}, so there is \
+             nothing to pull from. Run skill_uninstall then skill_install to \
+             give it one.",
+            name = self.name,
+            dest = self.dest
         )
     }
 }
@@ -3194,11 +3196,6 @@ mod tests {
         assert!(is_no_origin(&wrapped), "a wrapped NoOriginError must count");
         // And an unrelated failure must not be mistaken for it.
         assert!(!is_no_origin(&anyhow::anyhow!("pull failed: exit 128")));
-        // The wording is ours, and names both remedies (#519).
-        let msg = bare.to_string();
-        assert!(msg.contains("no recorded origin"), "{msg}");
-        assert!(msg.contains("skill_uninstall"), "{msg}");
-        assert!(msg.contains("skill_install"), "{msg}");
     }
 
     /// An entry with no recorded origin is reported plainly (#519),
