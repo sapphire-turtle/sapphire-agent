@@ -1105,7 +1105,7 @@ mod tests {
     // ---------------------------------------------------------------------
 
     /// Index one document and rebuild the FTS index. Direct `upsert_document`
-    // rather than a bulk sync, because the tempdir root is dotted and the
+    /// rather than a bulk sync, because the tempdir root is dotted and the
     /// indexer's walk prunes dotted components at any depth, the root included
     /// (see `workspace_search_returns_the_matched_text`).
     fn index_doc(state: &Arc<WorkspaceState>, id: i64, rel: &str, body: &str) {
@@ -1123,26 +1123,30 @@ mod tests {
         state.retrieve_db().rebuild_fts().unwrap();
     }
 
-    /// The rejected-`path` cases the tool documents but the original test did
-    /// not reach: a NUL, a bare `.` component, and a trailing `/..` — the
-    /// latter two being the cases a caller most plausibly types.
+    /// Every rejected `path`, each asserted on the message that distinguishes
+    /// the branch it lands in — every message here contains the word "path",
+    /// so a bare `contains("path")` would pass even if a case fell into the
+    /// wrong branch.
     #[tokio::test]
     async fn workspace_search_path_is_validated() {
         let state = test_state();
         let tool = WorkspaceSearchTool::new(Arc::clone(&state));
-        for bad in [
-            json!({"query": "x", "path": ""}),
-            json!({"query": "x", "path": "/"}),
-            json!({"query": "x", "path": "notes\0/a.md"}),
-            json!({"query": "x", "path": "./notes"}),
-            json!({"query": "x", "path": "notes/./a.md"}),
-            json!({"query": "x", "path": "../etc"}),
-            json!({"query": "x", "path": "notes/../etc"}),
-            json!({"query": "x", "path": 7}),
-            json!({"query": "x", "path": true}),
+        for (bad, expected) in [
+            (json!({"query": "x", "path": ""}), "must not be empty"),
+            (json!({"query": "x", "path": "/"}), "must not be '/'"),
+            (
+                json!({"query": "x", "path": "notes\0/a.md"}),
+                "must not contain NUL",
+            ),
+            (json!({"query": "x", "path": "./notes"}), "'.' or '..'"),
+            (json!({"query": "x", "path": "notes/./a.md"}), "'.' or '..'"),
+            (json!({"query": "x", "path": "../etc"}), "'.' or '..'"),
+            (json!({"query": "x", "path": "notes/../etc"}), "'.' or '..'"),
+            (json!({"query": "x", "path": 7}), "must be a string"),
+            (json!({"query": "x", "path": true}), "must be a string"),
         ] {
             let err = tool.execute(&bad).await.unwrap_err().to_string();
-            assert!(err.contains("path"), "{bad}: {err}");
+            assert!(err.contains(expected), "{bad}: {err}");
         }
     }
 
@@ -1191,36 +1195,17 @@ mod tests {
     }
 
     /// A hit whose snippet is empty renders the path alone, with no bare
-    /// indented line under it. The retrieve layer yields an empty snippet for
-    /// an image document; that is the reachable case here.
-    #[tokio::test]
-    async fn workspace_search_renders_an_empty_snippet_as_the_bare_path() {
-        let state = test_state();
-        let path = root(&state).join("img/logo.png");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"png").unwrap();
-        state
-            .retrieve_db()
-            .upsert_document(&sapphire_framework::workspace::Document {
-                id: 1,
-                body: String::new(),
-                path: path.to_string_lossy().into_owned(),
-                // `DocKind` is not re-exported by the workspace facade, so an
-                // image hit is not reachable from a test here; the empty-snippet
-                // case is asserted on `render_hit` directly below.
-                kind: Default::default(),
-            })
-            .unwrap();
-        state.retrieve_db().rebuild_fts().unwrap();
-
-        let out = render_hit(&path.to_string_lossy(), None, "");
-        assert!(!out.contains("\n"), "{out:?}");
-        assert!(out.ends_with(path.to_string_lossy().as_ref()), "{out:?}");
+    /// indented line under it. Asserted on `render_hit` rather than through
+    /// `execute`: the retrieve layer yields an empty snippet for an image
+    /// document, and `DocKind` is not re-exported by the workspace facade, so
+    /// a test in this crate cannot build one.
+    #[test]
+    fn workspace_search_renders_an_empty_snippet_as_the_bare_path() {
+        let path = "/ws/img/logo.png";
+        let out = render_hit(path, None, "");
+        assert_eq!(out, format!("- {path}"), "{out:?}");
         // A hit that does have text keeps the indented excerpt.
-        let with_text = render_hit(&path.to_string_lossy(), Some(0.5), "logo art");
-        assert_eq!(
-            with_text,
-            format!("- {} [score: 0.5000]\n  logo art", path.to_string_lossy())
-        );
+        let with_text = render_hit(path, Some(0.5), "logo art");
+        assert_eq!(with_text, format!("- {path} [score: 0.5000]\n  logo art"));
     }
 }
