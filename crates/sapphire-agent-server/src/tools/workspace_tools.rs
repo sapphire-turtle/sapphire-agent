@@ -1085,20 +1085,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workspace_search_path_is_validated() {
-        let state = test_state();
-        let tool = WorkspaceSearchTool::new(Arc::clone(&state));
-        for bad in [
-            json!({"query": "x", "path": ""}),
-            json!({"query": "x", "path": "../etc"}),
-            json!({"query": "x", "path": 7}),
-        ] {
-            let err = tool.execute(&bad).await.unwrap_err().to_string();
-            assert!(err.contains("path"), "{bad}: {err}");
-        }
-    }
-
-    #[tokio::test]
     async fn memory_read_bumps_counters_in_writable_namespace() {
         let state = test_state();
         let path = root(&state).join("memory/mom/knowledge/x.md");
@@ -1113,5 +1099,128 @@ mod tests {
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains("read_count: 1"), "{raw}");
         assert!(raw.contains("last_read_at:"), "{raw}");
+    }
+
+    // #523: the validation and rendering branches #522 did not cover.
+    // ---------------------------------------------------------------------
+
+    /// Index one document and rebuild the FTS index. Direct `upsert_document`
+    // rather than a bulk sync, because the tempdir root is dotted and the
+    /// indexer's walk prunes dotted components at any depth, the root included
+    /// (see `workspace_search_returns_the_matched_text`).
+    fn index_doc(state: &Arc<WorkspaceState>, id: i64, rel: &str, body: &str) {
+        let path = root(state).join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        state
+            .retrieve_db()
+            .upsert_document(&sapphire_framework::workspace::Document {
+                id,
+                body: body.into(),
+                path: path.to_string_lossy().into_owned(),
+                kind: Default::default(),
+            })
+            .unwrap();
+        state.retrieve_db().rebuild_fts().unwrap();
+    }
+
+    /// The rejected-`path` cases the tool documents but the original test did
+    /// not reach: a NUL, a bare `.` component, and a trailing `/..` — the
+    /// latter two being the cases a caller most plausibly types.
+    #[tokio::test]
+    async fn workspace_search_path_is_validated() {
+        let state = test_state();
+        let tool = WorkspaceSearchTool::new(Arc::clone(&state));
+        for bad in [
+            json!({"query": "x", "path": ""}),
+            json!({"query": "x", "path": "/"}),
+            json!({"query": "x", "path": "notes\0/a.md"}),
+            json!({"query": "x", "path": "./notes"}),
+            json!({"query": "x", "path": "notes/./a.md"}),
+            json!({"query": "x", "path": "../etc"}),
+            json!({"query": "x", "path": "notes/../etc"}),
+            json!({"query": "x", "path": 7}),
+            json!({"query": "x", "path": true}),
+        ] {
+            let err = tool.execute(&bad).await.unwrap_err().to_string();
+            assert!(err.contains("path"), "{bad}: {err}");
+        }
+    }
+
+    /// The prefix must anchor on a path boundary. `memory` without a trailing
+    /// slash takes the "add a separator" branch of `search_path_prefix`; if
+    /// that branch ever regressed, the raw prefix would also swallow the
+    /// sibling `memory-annexes/`, which is the bug this pins.
+    #[tokio::test]
+    async fn workspace_search_path_scope_ends_on_a_boundary() {
+        let state = test_state();
+        index_doc(&state, 1, "memory/hit.md", "shared term: kelpie");
+        index_doc(
+            &state,
+            2,
+            "memory-annexes/outside.md",
+            "shared term: kelpie",
+        );
+
+        let tool = WorkspaceSearchTool::new(Arc::clone(&state));
+        // No trailing slash: the boundary separator has to be added for us.
+        let scoped = tool
+            .execute(&json!({"query": "kelpie", "path": "memory"}))
+            .await
+            .unwrap();
+        assert!(scoped.contains(&rel_tail("memory/hit.md")), "{scoped}");
+        assert!(
+            !scoped.contains(&rel_tail("memory-annexes/outside.md")),
+            "{scoped}"
+        );
+        // And the same scope spelled with the slash the caller would type
+        // lands on the same pair of files.
+        let with_slash = tool
+            .execute(&json!({"query": "kelpie", "path": "memory/"}))
+            .await
+            .unwrap();
+        assert_eq!(with_slash, scoped, "{with_slash} != {scoped}");
+        // The negative assertion above is not vacuous: unscoped, both come back.
+        let global = tool
+            .execute(&json!({"query": "kelpie", "limit": 10}))
+            .await
+            .unwrap();
+        assert!(
+            global.contains(&rel_tail("memory-annexes/outside.md")),
+            "{global}"
+        );
+    }
+
+    /// A hit whose snippet is empty renders the path alone, with no bare
+    /// indented line under it. The retrieve layer yields an empty snippet for
+    /// an image document; that is the reachable case here.
+    #[tokio::test]
+    async fn workspace_search_renders_an_empty_snippet_as_the_bare_path() {
+        let state = test_state();
+        let path = root(&state).join("img/logo.png");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"png").unwrap();
+        state
+            .retrieve_db()
+            .upsert_document(&sapphire_framework::workspace::Document {
+                id: 1,
+                body: String::new(),
+                path: path.to_string_lossy().into_owned(),
+                // `DocKind` is not re-exported by the workspace facade, so an
+                // image hit is not reachable from a test here; the empty-snippet
+                // case is asserted on `render_hit` directly below.
+                kind: Default::default(),
+            })
+            .unwrap();
+        state.retrieve_db().rebuild_fts().unwrap();
+
+        let out = render_hit(&path.to_string_lossy(), None, "");
+        assert!(!out.contains("\n"), "{out:?}");
+        assert!(out.ends_with(path.to_string_lossy().as_ref()), "{out:?}");
+        // A hit that does have text keeps the indented excerpt.
+        let with_text = render_hit(&path.to_string_lossy(), Some(0.5), "logo art");
+        assert_eq!(
+            with_text,
+            format!("- {} [score: 0.5000]\n  logo art", path.to_string_lossy())
+        );
     }
 }
