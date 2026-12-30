@@ -564,10 +564,32 @@ fn search_path_prefix(own: &WorkspaceState, input: &Value) -> Result<Option<std:
                 "'path' must not contain '.' or '..' components: {rel:?}"
             );
             let root = lock(own).workspace.root.clone();
-            let joined = root.join(rel);
+            // The retrieve layer matches with a raw string `starts_with`, so an
+            // unanchored prefix like `memory` would also swallow `memory-annexes/`.
+            // Keep the trailing separator when the caller gave one, and add it
+            // when they did not, so the match is always on a path boundary.
+            let mut joined = root.join(rel);
+            if !joined.to_string_lossy().ends_with('/') {
+                joined.push("");
+            }
             Ok(Some(joined))
         }
         Some(other) => anyhow::bail!("path must be a string, got {other}"),
+    }
+}
+
+/// Render one search hit: the path, an optional score, and the matched excerpt.
+/// A document with an empty body has an empty snippet, which would otherwise
+/// leave a bare indented line under the path.
+fn render_hit(path: &str, score: Option<f64>, snippet: &str) -> String {
+    let head = match score {
+        Some(s) => format!("- {path} [score: {s:.4}]"),
+        None => format!("- {path}"),
+    };
+    if snippet.is_empty() {
+        head
+    } else {
+        format!("{head}\n  {snippet}")
     }
 }
 
@@ -653,7 +675,7 @@ impl Tool for WorkspaceSearchTool {
             }
             let lines: Vec<String> = results
                 .iter()
-                .map(|r| format!("- {} [score: {:.4}]\n  {}", r.path, r.score, r.snippet))
+                .map(|r| render_hit(&r.path, Some(r.score), &r.snippet))
                 .collect();
             return Ok(format!("[semantic]\n{}", lines.join("\n")));
         }
@@ -679,7 +701,7 @@ impl Tool for WorkspaceSearchTool {
         };
         let lines: Vec<String> = results
             .iter()
-            .map(|r| format!("- {}\n  {}", r.path, r.snippet))
+            .map(|r| render_hit(&r.path, None, &r.snippet))
             .collect();
         Ok(format!("{}{}", header, lines.join("\n")))
     }
@@ -965,15 +987,35 @@ mod tests {
             kind: Default::default(),
         })
         .unwrap();
+        // Indexed too, so the negative assertion below is not vacuous: the query
+        // matches a.md only, and b.md must be absent for that reason and not
+        // merely because it was never in the index.
+        db.upsert_document(&sapphire_framework::workspace::Document {
+            id: 2,
+            body: "The zibroflax wilted by autumn.".into(),
+            path: dir.join("b.md").to_string_lossy().into_owned(),
+            kind: Default::default(),
+        })
+        .unwrap();
         db.rebuild_fts().unwrap();
 
         let tool = WorkspaceSearchTool::new(Arc::clone(&state));
-        let out = tool.execute(&json!({"query": "zibroflax"})).await.unwrap();
         // The excerpt is what makes a session hit usable: without it the
         // result is just a path the agent would have to read back.
+        let out = tool
+            .execute(&json!({"query": "zibroflax blooms"}))
+            .await
+            .unwrap();
         assert!(out.contains("notes/a.md"), "{out}");
         assert!(out.contains("zibroflax blooms in spring"), "{out}");
+        // b.md is indexed and matches "zibroflax" alone, so its absence here is
+        // the phrase filter working, not an empty index.
         assert!(!out.contains("notes/b.md"), "{out}");
+        // ...and it does come back once the phrase is dropped, which is what
+        // makes the line above mean something.
+        let both = tool.execute(&json!({"query": "zibroflax"})).await.unwrap();
+        assert!(both.contains("notes/b.md"), "{both}");
+        assert!(both.contains("zibroflax wilted by autumn"), "{both}");
     }
 
     #[tokio::test]
