@@ -578,6 +578,17 @@ fn search_path_prefix(own: &WorkspaceState, input: &Value) -> Result<Option<std:
     }
 }
 
+/// The tail of an indexed path, relative to the workspace root, in the form a
+/// caller would recognise. Windows hands back verbatim paths (`\\?\C:\...`)
+/// with backslash separators, so a literal `"notes/a.md"` never appears in the
+/// output there; joining with `std::path::MAIN_SEPARATOR` keeps the assertion
+/// platform-independent instead of pinning it to POSIX.
+fn rel_tail(_state: &WorkspaceState, rel: &str) -> String {
+    rel.split('/')
+        .collect::<Vec<&str>>()
+        .join(&std::path::MAIN_SEPARATOR.to_string())
+}
+
 /// Render one search hit: the path, an optional score, and the matched excerpt.
 /// A document with an empty body has an empty snippet, which would otherwise
 /// leave a bare indented line under the path.
@@ -1006,15 +1017,16 @@ mod tests {
             .execute(&json!({"query": "zibroflax blooms"}))
             .await
             .unwrap();
-        assert!(out.contains("notes/a.md"), "{out}");
+        let a = rel_tail(&state, "notes/a.md");
+        assert!(out.contains(&a), "{out}");
         assert!(out.contains("zibroflax blooms in spring"), "{out}");
         // b.md is indexed and matches "zibroflax" alone, so its absence here is
         // the phrase filter working, not an empty index.
-        assert!(!out.contains("notes/b.md"), "{out}");
+        assert!(!out.contains(&rel_tail(&state, "notes/b.md")), "{out}");
         // ...and it does come back once the phrase is dropped, which is what
         // makes the line above mean something.
         let both = tool.execute(&json!({"query": "zibroflax"})).await.unwrap();
-        assert!(both.contains("notes/b.md"), "{both}");
+        assert!(both.contains(&rel_tail(&state, "notes/b.md")), "{both}");
         assert!(both.contains("zibroflax wilted by autumn"), "{both}");
     }
 
@@ -1059,15 +1071,17 @@ mod tests {
             .execute(&json!({"query": "quaple", "limit": 10}))
             .await
             .unwrap();
-        assert!(global.contains("memory/default/hit.md"), "{global}");
-        assert!(global.contains("sessions/default/hit.md"), "{global}");
+        let m = rel_tail(&state, "memory/default/hit.md");
+        let sess = rel_tail(&state, "sessions/default/hit.md");
+        assert!(global.contains(&m), "{global}");
+        assert!(global.contains(&sess), "{global}");
 
         let scoped = tool
             .execute(&json!({"query": "quaple", "path": "memory/"}))
             .await
             .unwrap();
-        assert!(scoped.contains("memory/default/hit.md"), "{scoped}");
-        assert!(!scoped.contains("sessions/default/hit.md"), "{scoped}");
+        assert!(scoped.contains(&m), "{scoped}");
+        assert!(!scoped.contains(&sess), "{scoped}");
     }
 
     #[tokio::test]
