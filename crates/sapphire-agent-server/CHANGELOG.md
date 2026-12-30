@@ -10,6 +10,61 @@ Changes up to `0.8.0`, when this crate was a binary of its own, are recorded in
 
 ## [Unreleased]
 
+## [0.16.2](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-server-v0.16.1...sapphire-agent-server-v0.16.2) - 2026-12-30
+
+### Added
+
+- *(voice)* Send Irodori-TTS-Server options from openai_tts
+- *(tools)* Add `random_pick` and `random_config` for coin, dice and tarot draws
+- *(tools)* Drop `variants` from `random_pick` and the tarot preset
+- *(tools)* Stop naming tarot in `random_pick`'s description
+
+### Changed
+
+- *(verify)* Let rustfmt wrap the MEMORY.md namespace filter
+
+### Documentation
+
+- *(autonomous)* State the #458 status-file rule once, in terms of the background device
+- *(autonomous)* Drop the doc fragment the retitle left behind
+- *(placement)* Name both unreadable-id cases, and the guards' no-re-arm rule
+
+### Fixed
+
+- *(placement)* Log an unresolvable sync id, and pin the mint/corrupt paths
+- *(placement)* Log an unresolvable sync id once, and say what differs
+- *(placement)* Restore the sync_world doc, and say which case diverges
+- *(placement)* Dedup the ledger-read warning, and name the unsynced host
+- *(verify)* Report MEMORY.md from memory/<namespace>/, not the workspace root
+- *(verify)* Say so when a MEMORY.md sits at the workspace root
+- *(tools)* Name the count overflow, list the preset cap in random_config
+- *(tools)* Sum random_pick's numeric total in i128, drop tarot from comments
+- *(timer)* Warn when two preset files collide case-insensitively
+
+### Other
+
+- *(voice)* Note whether irodori options are attached in the POST log
+- *(random)* Warn when two preset files collide case-insensitively
+
+### Performance
+
+- *(placement)* Resolve the workspace id without the status call
+
+### Testing
+
+- *(placement)* Pin which member the ledger fallback yields
+- *(placement)* Derive the ledger path from the fixture; retitle the #458 doc
+- *(placement)* Pin that role() reads the ledger once per call
+- *(placement)* Make the ledger-read test observe the read, not count it
+- *(placement)* Read the ledger twice per role() call, and see both answers
+- *(placement)* Pick this host's ledger record by its file name
+- *(skills)* Point HOME at a scratch dir so no test writes to the real home
+- *(skills)* Name and document the scratch HOME the tests set
+- *(random)* Cover the MAX_CHOICES bound
+- *(random)* Share the warning-capture helper and skip the case-collision test on macOS
+
+
+
 ## [0.16.1](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-server-v0.16.0...sapphire-agent-server-v0.16.1) - 2026-12-25
 
 ### Added

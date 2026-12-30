@@ -10,6 +10,10 @@ version with `sapphire-agent-server`) are recorded in the root `CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [0.13.1](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-core-v0.13.0...sapphire-agent-core-v0.13.1) - 2026-12-30
+
+
+
 ## [0.13.0](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-core-v0.12.1...sapphire-agent-core-v0.13.0) - 2026-12-06
 
 ### Added
