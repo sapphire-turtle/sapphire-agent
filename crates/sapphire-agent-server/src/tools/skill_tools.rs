@@ -514,6 +514,22 @@ fn origin_or_none(
     Ok(Some(run.output.output.trim().to_owned()))
 }
 
+/// What an update-all says when the local set is empty (#451's D5).
+///
+/// A fourth string, not the existing "No skill sources found in {}." —
+/// that one names a directory the caller can look at, while this one is
+/// the empty-set case the tools stay visible for: someone who enabled
+/// skills did so for a reason, so the install path is offered rather than
+/// the tool going quiet.
+fn empty_set_hint(dir: &std::path::Path) -> String {
+    format!(
+        "No skills are installed in {} yet. Add one with \
+         `skill_install <source>`, where <source> is an https:// repository \
+         URL.",
+        crate::skills::shown(dir)
+    )
+}
+
 /// Whether an error from an update is the no-origin fact rather than a
 /// failed call, so the update-all aggregate reports it as the former.
 /// Matches on our own wording, which [`no_origin_msg`] owns — reword
@@ -1219,10 +1235,7 @@ impl Tool for SkillUpdateTool {
                     let index = crate::skills::open_host_index(&dir)?;
                     let names = top_level_entries(&index);
                     if names.is_empty() {
-                        return Ok(format!(
-                            "No skill sources found in {}.",
-                            crate::skills::shown(&dir)
-                        ));
+                        return Ok(empty_set_hint(&dir));
                     }
                     let mut lines = Vec::with_capacity(names.len());
                     let mut any_ok = false;
@@ -1267,7 +1280,7 @@ impl Tool for SkillUpdateTool {
                     .await?;
                 let names = top_level_entries(&index);
                 if names.is_empty() {
-                    return Ok(format!("No skill sources found in {}.", index.dir));
+                    return Ok(empty_set_hint(std::path::Path::new(&index.dir)));
                 }
 
                 let mut lines = Vec::with_capacity(names.len());
@@ -1277,6 +1290,13 @@ impl Tool for SkillUpdateTool {
                         Ok(msg) => {
                             any_ok = true;
                             lines.push(format!("{name}: {msg}"));
+                        }
+                        // A missing origin is reported, not failed (#519),
+                        // so the aggregate must not relabel it "failed" —
+                        // the same promise the single-name path and the
+                        // host aggregate keep.
+                        Err(e) if is_no_origin(&e) => {
+                            lines.push(format!("{name}: {e}"));
                         }
                         Err(e) => lines.push(format!("{name}: failed — {e}")),
                     }
@@ -1412,9 +1432,20 @@ impl SkillUninstallTool {
         // `--` so a name that were somehow still just a `-`-prefixed
         // string (validate_entry_name already refuses one) could not be
         // reparsed as an option, matching the clone's own `--`.
+        //
+        // The absolute path, not `shown`: `run_host_command` spawns `rm`
+        // with no shell, so a `~/…` operand is a literal `~` directory
+        // that does not exist, and `rm -f` exits 0 on a nonexistent
+        // operand — the removal would report success over a directory
+        // that survived. `shown` stays for the messages, where `~/…` is
+        // the point.
         let rm = run_host_command(
             "rm",
-            &["-rf".to_string(), "--".to_string(), shown.clone()],
+            &[
+                "-rf".to_string(),
+                "--".to_string(),
+                dest.display().to_string(),
+            ],
             LOCAL_TIMEOUT,
         )
         .await?;
@@ -2679,49 +2710,71 @@ mod tests {
         dest
     }
 
-    /// With no editor, `skill_install` clones into the host's own
-    /// skills directory — the same directory `skill` then reads — and
-    /// the new skill is immediately loadable through `skill`.
+    /// With no editor, `skill_install` clones into the host's own skills
+    /// directory — the same directory `skill` then reads.
+    ///
+    /// The clone itself cannot be exercised offline: `run_git_host` sets
+    /// `GIT_ALLOW_PROTOCOL=https`, which is the setting that closes every
+    /// config-based route to a non-https transport at once — `url.<base>.insteadOf`
+    /// included, by design (see its doc). So a local origin is refused,
+    /// and that refusal is the assertion: it names the host directory, and
+    /// it is the host directory the clone would have used.
+    ///
+    /// The earlier version of this test cloned `https://example.invalid/...`
+    /// and asserted `contains(dir) || contains("https")`. The second
+    /// disjunct is satisfied by the `cloning https://…` context on every
+    /// failure, so it passed whether the clone ran, ran on the wrong
+    /// machine, or did not run at all.
     #[tokio::test]
-    #[cfg(not(windows))]
-    async fn with_no_editor_install_clones_into_the_host_directory() {
+    async fn with_no_editor_install_refuses_a_non_https_origin_and_names_the_host_dir() {
         let dir = tempfile::tempdir().unwrap();
-        let origin = tempfile::tempdir().unwrap();
-        let origin_repo = origin.path().join("src");
-        std::fs::create_dir_all(&origin_repo).unwrap();
-        std::fs::write(
-            origin_repo.join("SKILL.md"),
-            "---\nname: brainstorming\ndescription: think first\n---\nHost body.\n",
-        )
-        .unwrap();
-        let out = std::process::Command::new("git")
-            .args(["init", "-q", "--bare"])
-            .current_dir(&origin_repo)
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        let origin_url = origin_repo.display().to_string();
-
-        // `skill_install` validates `https://` before anything else, so
-        // the fixture uses one; a local path would be refused. What this
-        // test pins is *where* the clone lands, so drive the tool with a
-        // real https-shaped URL against a file:// mirror is not enough —
-        // instead check the refusal and the placement separately below.
-        let _ = origin_url;
-
         let tool =
             SkillInstallTool::new(Arc::new(SkillTool::with_host_dir(dir.path().to_path_buf())));
         let err = tool
             .execute(&json!({"url": "https://example.invalid/x/y.git"}))
             .await
-            .unwrap_err();
-        // A refused clone must still have named the host directory, not
-        // the editor's.
+            .unwrap_err()
+            .to_string();
+        // The failure names the host directory it was working in, so the
+        // model can see where it tried — not the editor's.
         assert!(
-            err.to_string().contains(&dir.path().display().to_string())
-                || err.to_string().contains("https"),
-            "got: {err}"
+            err.contains(&dir.path().display().to_string()),
+            "the failure must name the host directory: {err}"
         );
+        // And nothing was left behind: a failed install must not create a
+        // half-written entry the next `skill` read would list.
+        assert!(
+            !dir.path().join("y").exists(),
+            "a failed install left a directory behind"
+        );
+    }
+
+    /// The https-only guard is the one that closes the `insteadOf` route,
+    /// so a local origin is refused on the host path too rather than
+    /// silently cloned from.
+    #[tokio::test]
+    #[cfg(not(windows))]
+    async fn with_no_editor_install_refuses_a_local_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(origin.path().join("src")).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .current_dir(origin.path().join("src"))
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        // A path, not an https URL: refused by `validate_source_url`
+        // before any git runs.
+        let tool =
+            SkillInstallTool::new(Arc::new(SkillTool::with_host_dir(dir.path().to_path_buf())));
+        let err = tool
+            .execute(&json!({"url": origin.path().join("src").display().to_string()}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not an https:// source URL"), "got: {err}");
+        assert!(!dir.path().join("src").exists(), "nothing was cloned");
     }
 
     /// The same directory `skill` reads is the one the trio writes, so
@@ -2880,7 +2933,11 @@ mod tests {
         let tool =
             SkillUpdateTool::new(Arc::new(SkillTool::with_host_dir(dir.path().to_path_buf())));
         let out = tool.execute(&json!({})).await.unwrap();
-        assert!(out.contains("No skill sources found"), "got: {out}");
+        assert!(out.contains("No skills are installed"), "got: {out}");
+        assert!(
+            out.contains("skill_install"),
+            "the hint must offer the path: {out}"
+        );
     }
 
     /// `skill_uninstall` of something that is not there refuses, naming
@@ -2965,6 +3022,43 @@ mod tests {
         let out = tool.execute(&json!({"name": "superpowers"})).await.unwrap();
         assert!(out.contains("Uninstalled"), "got: {out}");
         assert!(!dest.exists(), "the checkout survived");
+    }
+
+    /// The operand handed to `rm` is the absolute path, never `shown()`'s
+    /// `~/…`.
+    ///
+    /// `run_host_command` spawns `rm` with no shell, so a `~/…` operand is
+    /// a literal `~` directory that does not exist, and `rm -f` exits 0 on
+    /// a nonexistent operand: a removal that reports success over a
+    /// directory that survived. The other uninstall tests cannot catch it
+    /// because their tempdirs are not under `$HOME`, so `shown()` returns
+    /// the absolute path and the argument is right by accident.
+    ///
+    /// This pins both halves against the real `$HOME`: that a path under it
+    /// is shown as `~/…`, and that the removal's operand is the absolute
+    /// path instead.
+    #[tokio::test]
+    async fn with_no_editor_uninstall_deletes_a_home_relative_entry() {
+        let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+        let dir = home.join(".local/share/sapphire-agent/skills");
+        let name = "sapphire-agent-maintain-uninstall-probe";
+        let dest = dir.join(name);
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("SKILL.md"), "---\nname: probe\n---\nBody.\n").unwrap();
+
+        // The premise: under home, `shown()` answers `~/…`, which is what
+        // the messages want and what the old `rm` operand was.
+        let shown = crate::skills::shown(&dest);
+        assert!(shown.starts_with("~/"), "expected ~/…, got {shown}");
+
+        let tool = SkillUninstallTool::new(Arc::new(SkillTool::with_host_dir(dir)));
+        let out = tool.execute(&json!({"name": name})).await.unwrap();
+        assert!(out.contains("Uninstalled"), "got: {out}");
+        assert!(
+            !dest.exists(),
+            "the removal reported success but {} survived",
+            dest.display()
+        );
     }
 
     /// An entry with no recorded origin is reported plainly (#519),
