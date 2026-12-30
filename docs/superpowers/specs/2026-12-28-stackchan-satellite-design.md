@@ -2,6 +2,11 @@
 
 Date: 2026-12-28
 
+> **Partly superseded (2026-12-31).** The character is now drawn entirely on the server:
+> see `2026-12-31-server-avatar-rendering-design.md`. It replaces the face parts and
+> on-device compositing ("Face", §7, stage 4), the deferred realtime rendering (stage 5)
+> and the device's expression declaration (§5). Where the two disagree, it wins.
+
 ## Why
 
 The user wants something on the desk to talk to hands-free. The portable recorder
@@ -262,6 +267,8 @@ start sample offset within the reply (unused for now).
 
 ### 5. Tools for device turns
 
+> Superseded by `2026-12-31-server-avatar-rendering-design.md`.
+
 As in the desktop companion design, `set_expression` is offered only on turns whose client
 declared expressions. The StackChan declares them in `voice/subscribe`'s params:
 
@@ -286,6 +293,8 @@ conversation turns of `converse` devices.
 These are HTTP `/rpc` additions; `APP_API` versions the IPC methods and is not involved.
 
 ### 7. Serving face parts
+
+> Superseded by `2026-12-31-server-avatar-rendering-design.md`.
 
 - Parts live in the workspace at `avatar/stackchan/`: `manifest.json` plus images (see
   "Face"). Workspace sync brings them to the server.
@@ -430,6 +439,8 @@ by the builder: at most QVGA, at least 5 fps on the CoreS3, frames stay on the d
 
 ## Face (stage 4)
 
+> Superseded by `2026-12-31-server-avatar-rendering-design.md`.
+
 ### Rendering the parts (desktop)
 
 The desktop app renders the StackChan parts from the workspace's VRM avatar. It already
@@ -490,6 +501,8 @@ shapes), so the same machinery renders the images.
   (shapes for eyes and mouth) with a corner mark saying the face parts are missing.
 
 ## Server-side realtime rendering (stage 5, later)
+
+> Superseded by `2026-12-31-server-avatar-rendering-design.md`.
 
 Requirements only. Before implementing, a throwaway spike measures how many fps bakeneko
 gets rendering the VRM at 320×240, on llvmpipe and again with Venus enabled.
