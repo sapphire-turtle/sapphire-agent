@@ -67,12 +67,12 @@ curl -fsSL https://raw.githubusercontent.com/sapphire-turtle/sapphire-agent/main
 [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) は同じリリースファイルをビルドせずに `~/.cargo/bin` へダウンロードします：
 
 ```sh
-cargo binstall sapphire-agent-headless
+cargo binstall --git https://github.com/sapphire-turtle/sapphire-agent sapphire-agent-headless
 # またはビルドする
-cargo install sapphire-agent-headless
+cargo install --git https://github.com/sapphire-turtle/sapphire-agent sapphire-agent-headless
 ```
 
-どちらも `sapphire-agent` バイナリを入れます（0.11 までは `sapphire-agent` という crate 名で公開していました。0.8 までバイナリだった `sapphire-agent-cli` と `sapphire-agent-server` は、今は両方の版が使うライブラリです）。
+どちらも `sapphire-agent` バイナリを入れます。0.16 より後の版は crates.io にないので、`--git` を付けないと古い版が入ります（0.11 までは `sapphire-agent` という crate 名で公開していました。0.8 までバイナリだった `sapphire-agent-cli` と `sapphire-agent-server` は、今は両方の版が使うライブラリです）。
 
 ### ソースから
 

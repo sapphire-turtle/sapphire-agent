@@ -12,11 +12,13 @@ desktop app's binary runs the same commands and is put on PATH under the same na
 # Install script (Linux, macOS)
 curl -fsSL https://raw.githubusercontent.com/sapphire-turtle/sapphire-agent/main/install/install.sh | sh
 
-cargo binstall sapphire-agent-headless   # the release file
-cargo install sapphire-agent-headless    # or build it
+# The release file
+cargo binstall --git https://github.com/sapphire-turtle/sapphire-agent sapphire-agent-headless
+# or build it
+cargo install --git https://github.com/sapphire-turtle/sapphire-agent sapphire-agent-headless
 ```
 
-Either installs the `sapphire-agent` binary. The desktop app's binary runs the same
+Either installs the `sapphire-agent` binary. Versions after 0.16 are not on crates.io. The desktop app's binary runs the same
 commands; install only one of the two. Up to 0.11 this edition was published as the
 `sapphire-agent` crate.
 

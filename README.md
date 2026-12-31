@@ -68,12 +68,13 @@ The options are those of [sapphire-framework's script](https://github.com/sapphi
 [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) downloads the same release files into `~/.cargo/bin` rather than building them:
 
 ```sh
-cargo binstall sapphire-agent-headless
+cargo binstall --git https://github.com/sapphire-turtle/sapphire-agent sapphire-agent-headless
 # or build it
-cargo install sapphire-agent-headless
+cargo install --git https://github.com/sapphire-turtle/sapphire-agent sapphire-agent-headless
 ```
 
-Either installs the `sapphire-agent` binary. (Up to 0.11 it was published as the
+Either installs the `sapphire-agent` binary. Versions after 0.16 are not on crates.io, so
+`--git` is needed: without it an old one is installed. (Up to 0.11 it was published as the
 `sapphire-agent` crate. `sapphire-agent-cli` and `sapphire-agent-server`, binaries up to
 0.8, are now the libraries both editions share.)
 

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The headless edition is no longer published to crates.io: install it with the install
+  script, or with `cargo binstall --git https://github.com/sapphire-turtle/sapphire-agent
+  sapphire-agent-headless`. A copy installed from crates.io stays at its version until
+  then; `sapphire-agent update` still names the old command for one that cargo-binstall
+  installed.
+
 ## [0.16.1](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.16.0...v0.16.1) - 2026-12-25
 
 ### Other

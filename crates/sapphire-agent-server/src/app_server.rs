@@ -259,17 +259,22 @@ pub enum Edition {
     Desktop,
 }
 
+/// What `cargo install` takes to install the headless edition.
+const HEADLESS_FROM_GIT: &str =
+    "--git https://github.com/sapphire-turtle/sapphire-agent sapphire-agent-headless";
+
 impl Edition {
     /// Where the edition's releases are published: what `update` installs
     /// from, and where the server looks once a day for a newer one. Both are
     /// in the shared `v{version}` release (release-binaries.yml), as
-    /// `<crate>-<os>-<arch>`; only the headless edition is on crates.io.
+    /// `<crate>-<os>-<arch>`. Neither is on crates.io, so the command
+    /// `update` advises to a copy that cargo installed names the repository.
     pub fn releases(self) -> ReleaseSource {
         let source = ReleaseSource::github("sapphire-turtle", "sapphire-agent");
         match self {
             Edition::Headless => source
                 .asset("sapphire-agent-headless")
-                .cargo_crate("sapphire-agent-headless"),
+                .cargo_crate(HEADLESS_FROM_GIT),
             Edition::Desktop => source.asset("sapphire-agent-desktop"),
         }
     }
