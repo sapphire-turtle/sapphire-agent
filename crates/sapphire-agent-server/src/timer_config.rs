@@ -210,12 +210,30 @@ pub fn load_timer_dir(dir: &Path) -> Vec<TimerPreset> {
 
 /// The preset named `name` (ignoring case), read from disk now, so an
 /// edit takes effect on the next start.
+///
+/// Two files whose stems differ only by case are both loaded and both
+/// listed in the tool's description, while a start silently resolves to
+/// whichever sorts first. That is warned about here, at the moment the
+/// ambiguity is resolved, so the log says which name won.
 pub fn find_preset(dir: &Path, name: &str) -> Result<TimerPreset> {
     let presets = load_timer_dir(dir);
     let known: Vec<String> = presets.iter().map(|p| p.name.clone()).collect();
-    presets
+    let matches: Vec<&TimerPreset> = presets
+        .iter()
+        .filter(|p| p.name.eq_ignore_ascii_case(name))
+        .collect();
+    if matches.len() > 1 {
+        let stems: Vec<&str> = matches.iter().map(|p| p.name.as_str()).collect();
+        warn!(
+            "timer preset '{name}' matches {} files that differ only by case: {stems:?}; starting from '{}'",
+            stems.len(),
+            stems[0]
+        );
+    }
+    matches
         .into_iter()
-        .find(|p| p.name.eq_ignore_ascii_case(name))
+        .next()
+        .cloned()
         .ok_or_else(|| anyhow!("unknown timer preset '{name}'. Known presets: {known:?}"))
 }
 
@@ -421,6 +439,51 @@ mod tests {
             .map(|p| p.name)
             .collect();
         assert_eq!(names, vec!["deep", "pomodoro"]);
+    }
+
+    /// `Pomodoro.md` and `pomodoro.md` are two presets to the loader and
+    /// one to a start. The start keeps resolving to the first by sort
+    /// order; the warning is what makes that visible instead of silent.
+    ///
+    /// Skipped on macOS and Windows, where the two names are the same
+    /// file: the second `write` would overwrite the first and the loader
+    /// would see one preset, so the collision cannot exist there.
+    #[test]
+    fn two_presets_differing_only_by_case_are_warned_about() {
+        if cfg!(any(target_os = "macos", windows)) {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), "pomodoro.md", POMODORO);
+        write(
+            d.path(),
+            "Pomodoro.md",
+            "---\ncycles: 2\nsteps:\n  - { label: Short, minutes: 10 }\n---\n",
+        );
+        let names: Vec<String> = load_timer_dir(d.path())
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(names, vec!["Pomodoro", "pomodoro"]);
+
+        let warnings = crate::test_support::capture_warnings(|| {
+            find_preset(d.path(), "POMODORO").unwrap();
+        });
+        // The count is what the test is for: exactly one warning for the
+        // collision, naming both files, and not one per file.
+        let matching: Vec<&String> = warnings
+            .iter()
+            .filter(|l| l.contains("differ only by case"))
+            .collect();
+        assert_eq!(matching.len(), 1, "{warnings:?}");
+        let line = matching[0];
+        assert!(
+            line.contains("Pomodoro") && line.contains("pomodoro"),
+            "{line:?}"
+        );
+        // The winner is the first by sort order, which is what the old
+        // `.find()` resolved to as well.
+        assert_eq!(find_preset(d.path(), "POMODORO").unwrap().name, "Pomodoro");
     }
 
     #[test]
