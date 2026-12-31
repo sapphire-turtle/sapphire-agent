@@ -3,6 +3,8 @@ enabled: false
 priority: 10
 cooldown_days: 7
 max_turns: 3
+# device: my-desktop  # optional: the device that runs it once the workspace
+#                     # is synced, primary or not; unset, the primary runs it
 ---
 
 # Example: look for refactoring work

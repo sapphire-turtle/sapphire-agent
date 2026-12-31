@@ -17,11 +17,11 @@
 #![allow(dead_code)] // Tasks 3-7 wire this into the agent.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::task::AbortHandle;
 use tracing::warn;
@@ -45,7 +45,7 @@ pub(crate) enum TaskKind {
         message_ids: Vec<String>,
         question: String,
         asked_by: Option<String>,
-        deadline: DateTime<Utc>,
+        deadline: Timestamp,
     },
     /// A shell command run in the background. `timeout_secs` is its run time
     /// limit; `on` says whose machine it runs on.
@@ -91,7 +91,7 @@ pub(crate) struct PendingTask {
     pub id: TaskId,
     pub kind: TaskKind,
     pub label: String,
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
 }
 
 /// A tool call the subagent wanted to make but could not, because nobody was
@@ -142,7 +142,7 @@ pub(crate) struct Completion {
     pub task_id: TaskId,
     pub kind: TaskKind,
     pub outcome: Outcome,
-    pub finished_at: DateTime<Utc>,
+    pub finished_at: Timestamp,
 }
 
 /// What is written for one session. `inbox` includes in-flight entries.
@@ -208,6 +208,8 @@ pub(crate) struct BackgroundTasks {
     dir: Option<PathBuf>,
     max_per_session: usize,
     sessions: Mutex<HashMap<String, SessionTasks>>,
+    /// Notified whenever a task ends or the inbox grows, in any session.
+    changed: tokio::sync::Notify,
 }
 
 impl BackgroundTasks {
@@ -216,7 +218,15 @@ impl BackgroundTasks {
             dir: None,
             max_per_session,
             sessions: Mutex::new(HashMap::new()),
+            changed: tokio::sync::Notify::new(),
         })
+    }
+
+    /// Where state is persisted; `None` for the in-memory registry. Host-local
+    /// and keyed by session id, so other host-local per-session records
+    /// (the autonomous loop's run record) live under it.
+    pub(crate) fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
     }
 
     /// `~/.cache/sapphire-agent/background`, beside the subagent cache.
@@ -263,7 +273,7 @@ impl BackgroundTasks {
                     closed_questions: persisted.closed_questions,
                     ..Default::default()
                 };
-                let now = Utc::now();
+                let now = Timestamp::now();
                 for p in persisted.pending {
                     if is_question(&p) {
                         // Nothing ran in the process: the question is still
@@ -296,6 +306,7 @@ impl BackgroundTasks {
             dir,
             max_per_session,
             sessions: Mutex::new(sessions),
+            changed: tokio::sync::Notify::new(),
         });
         {
             let map = this.lock();
@@ -387,7 +398,7 @@ impl BackgroundTasks {
                 id: id.clone(),
                 kind,
                 label,
-                started_at: Utc::now(),
+                started_at: Timestamp::now(),
             },
             abort: None,
         });
@@ -419,7 +430,7 @@ impl BackgroundTasks {
                 id: id.clone(),
                 kind,
                 label,
-                started_at: Utc::now(),
+                started_at: Timestamp::now(),
             },
             abort: None,
         });
@@ -440,6 +451,7 @@ impl BackgroundTasks {
         };
         s.running.remove(pos);
         self.persist(session, s);
+        self.changed.notify_waiters();
         true
     }
 
@@ -490,9 +502,10 @@ impl BackgroundTasks {
             task_id: r.task.id,
             kind: r.task.kind,
             outcome,
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
         });
         self.persist(session, s);
+        self.changed.notify_waiters();
         true
     }
 
@@ -521,9 +534,10 @@ impl BackgroundTasks {
             task_id,
             kind,
             outcome: Outcome::FollowUp { text, from },
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
         });
         self.persist(session, s);
+        self.changed.notify_waiters();
         true
     }
 
@@ -576,9 +590,10 @@ impl BackgroundTasks {
             task_id: r.task.id,
             kind: r.task.kind,
             outcome,
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
         });
         self.persist(session, s);
+        self.changed.notify_waiters();
         true
     }
 
@@ -612,6 +627,7 @@ impl BackgroundTasks {
             s.inbox.append(&mut s.in_flight);
             s.inbox.sort_by_key(|c| c.finished_at);
             self.persist(session, s);
+            self.changed.notify_waiters();
         }
     }
 
@@ -633,6 +649,32 @@ impl BackgroundTasks {
         self.lock().get(session).is_some_and(|s| {
             !s.running.is_empty() || !s.inbox.is_empty() || !s.in_flight.is_empty()
         })
+    }
+
+    /// Wait until `session` has an undelivered completion (`true`), or has
+    /// neither one nor a running task (`false`). Questions are not waited
+    /// for: a human answers those, in their own time.
+    pub(crate) async fn wait_for_completion(&self, session: &str) -> bool {
+        loop {
+            // Registered before the check, so a task that ends between the
+            // check and the await still wakes this.
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let map = self.lock();
+                let Some(s) = map.get(session) else {
+                    return false;
+                };
+                if !s.inbox.is_empty() {
+                    return true;
+                }
+                if s.running.iter().all(|r| is_question(&r.task)) {
+                    return false;
+                }
+            }
+            changed.await;
+        }
     }
 
     /// Whether `id` is a shell command of `session` that has ended (one of
@@ -663,6 +705,7 @@ impl BackgroundTasks {
         let task = r.task.clone();
         Self::cancel_running(s, r);
         self.persist(session, s);
+        self.changed.notify_waiters();
         Ok(task)
     }
 
@@ -696,6 +739,7 @@ impl BackgroundTasks {
         {
             let _ = std::fs::remove_file(dir.join(format!("{session}.json")));
         }
+        self.changed.notify_waiters();
         questions
     }
 
@@ -708,7 +752,7 @@ impl BackgroundTasks {
             task_id: r.task.id,
             kind: r.task.kind,
             outcome: Outcome::Cancelled,
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
         });
     }
 }
@@ -982,7 +1026,7 @@ mod tests {
             task_id: "bg-1".into(),
             kind: kind("h1"),
             outcome,
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
         };
         let s = render(
             &mk(Outcome::Finished {
@@ -1100,7 +1144,7 @@ mod tests {
             task_id: "bg-1".into(),
             kind: shell("cargo test\n--workspace"),
             outcome,
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
         };
         let exited = |exit_code, timed_out| Outcome::Exited {
             exit_code,
@@ -1241,7 +1285,7 @@ mod tests {
             message_ids: vec![mid.into()],
             question: text.into(),
             asked_by: asked_by.map(Into::into),
-            deadline: Utc::now() + chrono::Duration::hours(24),
+            deadline: Timestamp::now() + jiff::SignedDuration::from_hours(24),
         }
     }
 
@@ -1397,7 +1441,7 @@ mod tests {
             task_id: "bg-1".into(),
             kind: question("!r", "m1", "Ship it?\nsecond line", asked_by),
             outcome,
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
         };
         let s = render(
             &mk(
@@ -1436,5 +1480,98 @@ mod tests {
             s,
             "[Question bg-1 was interrupted by a restart: \"Ship it?\"]"
         );
+    }
+
+    /// `wait_for_completion`, failing rather than hanging.
+    async fn wait(t: &BackgroundTasks, session: &str) -> bool {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            t.wait_for_completion(session),
+        )
+        .await
+        .expect("the wait never woke")
+    }
+
+    /// Start a wait on `session` and let it go to sleep.
+    async fn start_wait(
+        t: &Arc<BackgroundTasks>,
+        session: &'static str,
+    ) -> tokio::task::JoinHandle<bool> {
+        let t = Arc::clone(t);
+        let waiting = tokio::spawn(async move { wait(&t, session).await });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "nothing has ended yet");
+        waiting
+    }
+
+    #[tokio::test]
+    async fn wait_returns_false_with_nothing_running() {
+        let t = BackgroundTasks::in_memory(4);
+        assert!(!wait(&t, "s").await);
+    }
+
+    #[tokio::test]
+    async fn wait_ignores_questions() {
+        let t = BackgroundTasks::in_memory(4);
+        t.register_question("s", question("!r", "m1", "ok?", None), "q".into())
+            .unwrap();
+        assert!(!wait(&t, "s").await);
+    }
+
+    #[tokio::test]
+    async fn wait_returns_true_for_an_undelivered_completion() {
+        let t = BackgroundTasks::in_memory(4);
+        let id = t.register("s", kind("h"), "a".into()).unwrap();
+        t.complete("s", &id, fin());
+        assert!(wait(&t, "s").await);
+    }
+
+    #[tokio::test]
+    async fn wait_wakes_on_complete() {
+        let t = BackgroundTasks::in_memory(4);
+        let id = t.register("s", kind("h"), "a".into()).unwrap();
+        let waiting = start_wait(&t, "s").await;
+        t.complete("s", &id, fin());
+        assert!(waiting.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn wait_wakes_on_cancel() {
+        let t = BackgroundTasks::in_memory(4);
+        let id = t.register("s", kind("h"), "a".into()).unwrap();
+        let waiting = start_wait(&t, "s").await;
+        t.cancel("s", &id).unwrap();
+        assert!(waiting.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn wait_wakes_on_teardown() {
+        let t = BackgroundTasks::in_memory(4);
+        t.register("s", kind("h"), "a".into()).unwrap();
+        let waiting = start_wait(&t, "s").await;
+        t.cancel_all("s");
+        assert!(!waiting.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn wait_wakes_on_discard() {
+        let t = BackgroundTasks::in_memory(4);
+        let id = t.register("s", kind("h"), "a".into()).unwrap();
+        let waiting = start_wait(&t, "s").await;
+        t.discard("s", &id);
+        assert!(!waiting.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn wait_is_per_session() {
+        let t = BackgroundTasks::in_memory(4);
+        let a = t.register("a", kind("h"), "a".into()).unwrap();
+        let b = t.register("b", kind("h"), "b".into()).unwrap();
+        let waiting = start_wait(&t, "a").await;
+        t.complete("b", &b, fin());
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "another session's task woke it");
+        t.complete("a", &a, fin());
+        assert!(waiting.await.unwrap());
     }
 }

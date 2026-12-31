@@ -4,7 +4,7 @@
 
 > Language: **English** | [日本語](README.ja.md)
 
-A personal AI assistant agent that works on file-based, local-first [`sapphire-framework`](https://github.com/sapphire-turtle/sapphire-framework) workspaces together with you — talking through Matrix and Discord.
+A personal AI assistant agent that works on file-based, local-first [`sapphire-framework`](https://github.com/sapphire-turtle/sapphire-framework) workspaces together with you — talking through Matrix, Discord, and Telegram.
 
 > **Status: personal project.** This is something I built for my own use. It only has to work in my environment, and that is the only environment I test it in. You are welcome to use it, fork it, or send pull requests, but I am not going to maintain providers, channels, or features I do not personally use. If your use case overlaps with mine, great; if not, fork freely.
 >
@@ -14,25 +14,25 @@ A personal AI assistant agent that works on file-based, local-first [`sapphire-f
 
 ## What it does
 
-- **Channels**: Matrix (E2EE via `matrix-sdk`) and Discord (`serenity`), running concurrently.
-- **Providers**: Anthropic Messages API with SSE streaming and a multi-round tool-use loop, plus OpenAI-compatible backends (local LLMs, OpenRouter, …) selectable per room/session via the `[providers]` / `[profiles]` / `[room_profile]` schema.
+- **Channels**: Matrix (E2EE via `matrix-sdk`) Discord (`serenity`), and Telegram (`telers`), running concurrently. An empty `rooms` list means listen everywhere the bot can see. A room can speak into a turn in flight — a message sent mid-turn is read by the turn at its next round — and steer it outright: `!stop` (or `/stop`) cancels the running turn, `!reset` (or `/reset`) stops it and starts the room's conversation over. Neither word enters the history; a message queued before a stop or reset is answered by the next turn rather than lost with the stopped one.
+- **Providers**: Anthropic Messages API with SSE streaming and a multi-round tool-use loop, plus OpenAI-compatible backends (local LLMs, OpenRouter, …) selectable per room/session via the `[providers]` / `[profiles]` / `[session_profile]` schema.
 - **Workspace**: backed by [`sapphire-framework`](https://github.com/sapphire-turtle/sapphire-framework) — file index, full-text + vector search (redb + tantivy, plus LanceDB vectors by default).
-- **Built-in tools**: `file_read`, `file_write`, `file_append`, `file_delete`, `dir_list`, `dir_walk`, `shell`, plus workspace memory / search / sync tools. The seven that touch a filesystem or a shell (`file_read`, `file_write`, `file_append`, `file_delete`, `dir_list`, `dir_walk`, `shell`) plus `shell_start` / `shell_output` / `shell_kill` for long-running commands are **session-routed: which machine they reach is decided by the session, not by the name**. Inside an ACP session they act on the machine the connected editor is running on, over `/acp`'s `fs/*` and `terminal/*` requests, and only for the capabilities that editor declared at `initialize` — with no fallback to the agent's own disk when one is missing. Everywhere else (Matrix, Discord, `/rpc`, voice, `/a2a`, heartbeat, autonomous, subagents) they act on this agent's own machine, and are opt-in: `[tools.host_access] enabled = false` by default, for every origin. Turning that on is a deliberate act; running the agent in a container is the recommended way to do it once it is. See [Shell and file tools: whose machine](#shell-and-file-tools-whose-machine) below.
+- **Built-in tools**: `file_read`, `file_write`, `file_append`, `file_delete`, `dir_list`, `dir_walk`, `shell`, plus workspace memory tools and the `workspace_search` / `workspace_sync` index tools (the latter two in the `fs` group, since search reaches every file's path). The seven that touch a filesystem or a shell (`file_read`, `file_write`, `file_append`, `file_delete`, `dir_list`, `dir_walk`, `shell`) plus `shell_start` / `shell_output` / `shell_kill` for long-running commands are **session-routed: which machine they reach is decided by the session, not by the name**. Inside an ACP session they act on the machine the connected editor is running on, over `/acp`'s `fs/*` and `terminal/*` requests, and only for the capabilities that editor declared at `initialize` — with no fallback to the agent's own disk when one is missing. Everywhere else (Matrix, Discord, Telegram, `/rpc`, voice, `/a2a`, heartbeat, autonomous, subagents) they act on this agent's own machine, and are opt-in: `[tools.fs] / [tools.shell] enabled = false` by default, for every origin. Turning that on is a deliberate act; running the agent in a container is the recommended way to do it once it is. See [Shell and file tools: whose machine](#shell-and-file-tools-whose-machine) below.
 - **Sessions**: human-readable [`grain-id`](https://crates.io/crates/grain-id) aliases, auto-generated titles, history dump on resume.
 - **Background**: heartbeat cron tasks, periodic memory compaction, periodic workspace re-index, daily / weekly / monthly / yearly logs with catch-up.
 - **Voice**: a server-side STT → turn → TTS pipeline (`voice/*` on `/rpc`) with local STT/TTS via `sherpa-onnx`, for networked voice clients. The `sapphire-agent-cli voice` satellite and the desktop's voice input / spoken replies were dropped when the local clients moved to IPC ([#278](https://github.com/sapphire-turtle/sapphire-agent/issues/278)); the satellite role moves to wearable device firmware.
 - **Ambient audio ingest**: optional always-on capture from a wearable/pendant device — `POST /audio/ingest` takes raw audio (metadata in query params, no JSON/base64 framing) from a bearer-authenticated device, re-gates it, transcribes it, attributes it to a speaker against reference audio curated in the workspace, and stores the transcript outside the workspace. Records without answering: nothing in this path starts an LLM turn. `transcript_read`, `speaker_candidates` and `speaker_promote` expose the result as agent tools. Disabled by default — enable via `[ambient].enabled = true`; see `config.example.toml`.
 - **Agent-to-agent**: `/a2a` endpoint speaks the v1 A2A protocol (JSON-RPC `SendMessage`, AgentCard) with per-device bearer-token auth — enable via `[a2a].enabled = true`.
 - **Subagents**: `<workspace>/agents/<name>.md` definitions the main agent can delegate a task to via the `subagent` tool — its own system prompt, its own tool loop, only the final answer comes back, it can be resumed by handle for a later round, and a delegated agent can itself delegate up to `[tools.subagent] max_depth` deep. See [Subagents](#subagents) below.
-- **Skills**: written procedures (planning, TDD, debugging, code review, …) loaded on request from a checkout on the *editor's* machine, over ACP. Requires an ACP client that declared terminal support — off entirely for Matrix, Discord and voice. See [Skills](#skills) below.
+- **Skills**: written procedures (planning, TDD, debugging, code review, …) loaded on request — over ACP from a checkout on the *editor's* machine (the editor must declare terminal support), and in chat channels, voice, autonomous and heartbeat sessions from one on the *server's* machine. See [Skills](#skills) below.
 - **Editor integration**: Zed (or any ACP client) drives the running agent over the Agent Client Protocol — on the agent's own machine by starting `sapphire-agent acp` (stdio, relayed to the running agent over its local IPC endpoint), from elsewhere over the `/acp` WebSocket endpoint (`[acp].enabled = true`); see [Zed / ACP](#zed--acp) below.
 - **Commands**:
   - `sapphire-agent serve` — start the agent: channel listeners and the local IPC endpoint, plus the JSON-RPC HTTP API (`/rpc`, `/a2a`, `/acp`) when `[serve]` is configured (HTTP is off by default). With no usable config (a new host, say) it runs the IPC endpoint alone, so `workspace init --sync --remote-workspace <name>` can fetch the workspace and its `.sapphire-agent/config.toml`; it restarts into the agent once either config changes
-  - `sapphire-agent chat` — interactive REPL with the agent running on this host, over its local IPC endpoint (`-m TEXT` for one message, `--list`, `--history`, `--session ID`, `--json`); runs under `[cli].room_profile`
+  - `sapphire-agent chat` — interactive REPL with the agent running on this host, over its local IPC endpoint (`-m TEXT` for one message, `--list`, `--history`, `--session ID`, `--json`); runs under `[cli].profile`
   - `sapphire-agent acp` — ACP on stdio for an editor, relayed to the running agent over IPC
   - `sapphire-agent init [PATH]` — seed a workspace with the files the agent reads (`AGENTS.md`, `SOUL.md`, …), then print the host-local config to paste; never overwrites an existing file
-  - `sapphire-agent verify` — validate config and report loaded workspace files, including the room profile each API key runs under
-  - The sapphire-framework verbs, which talk to the running server or the bridge: `status`; `service install|uninstall|status`; `workspace init|select|show|…` (the agent serves the selected workspace — `workspace_dir` in `config.toml` is only adopted on the first start, and switching restarts the agent around the new one); `api-key add|list|rotate|retire|restore` (clients that reach the agent with a bearer token: the workspace's API keys, each running under the room profile `add --profile` names — `add` and `rotate` print the token once); `config`. The workgroup, its devices and embedding are the bridge's: `sapphire-bridge workgroup|device|embedding`
+  - `sapphire-agent verify` — validate config and report loaded workspace files, including the session profile each API key runs under
+  - The sapphire-framework verbs, which talk to the running server: `status`; `service install|uninstall|status`; `workspace init|select|show|…` (the agent serves the selected workspace — `workspace_dir` in `config.toml` is only adopted on the first start, and switching restarts the agent around the new one); `api-key add|list|rotate|retire|restore` (clients that reach the agent with a bearer token: the workspace's API keys, each running under the session profile `add --profile` names — `add` and `rotate` print the token once); `config` (embedding, too: the `embed.*` settings); `device list|invite|retire` and `workspace join <ticket>`, for the workspace's devices
 
 ## Install
 
@@ -61,9 +61,7 @@ curl -fsSL https://raw.githubusercontent.com/sapphire-turtle/sapphire-agent/main
 
 This installs `sapphire-agent` into `~/.local/bin`, after checking the download against its
 SHA-256 and, when [minisign](https://jedisct1.github.io/minisign/) is on `PATH`, its signature.
-It does not install `sapphire-bridge`, which the app syncs through: on a host that syncs,
-install it with [sapphire-framework's script](https://github.com/sapphire-turtle/sapphire-framework/tree/main/install) as well. The options are the same as
-that script's.
+The options are those of [sapphire-framework's script](https://github.com/sapphire-turtle/sapphire-framework/tree/main/install).
 
 ### Headless: cargo-binstall or cargo
 
@@ -91,7 +89,7 @@ Release binaries of the headless edition (`sapphire-agent-headless-<os>-<arch>`)
 
 On Windows the `shell` tool runs commands under Windows PowerShell unless a call names another shell (`pwsh`, `cmd`, `bash`, …); elsewhere it uses `$SHELL`, falling back to `/bin/sh`. Inside an ACP session, commands (and the file and skill tools' scripts) run on the editor's machine under `bash`, so a Windows editor needs Git Bash on `PATH`; with WSL enabled the editor may pick WSL's `bash.exe` instead (#303).
 
-The server and its CLI are one binary ([#278](https://github.com/sapphire-turtle/sapphire-agent/issues/278)), the way `sapphire-ledger` and the other sapphire-framework apps are: the client commands (`chat`, `acp`, `status`, …) talk to the server already running on the same host over its local IPC endpoint. So does the window of `sapphire-agent-desktop`, the GUI chat client; like `chat` it runs under `[cli].room_profile`. Its binary is the CLI too: run bare it opens the window, and with a subcommand it does what `sapphire-agent` does — `serve` included.
+The server and its CLI are one binary ([#278](https://github.com/sapphire-turtle/sapphire-agent/issues/278)), the way `sapphire-ledger` and the other sapphire-framework apps are: the client commands (`chat`, `acp`, `status`, …) talk to the server already running on the same host over its local IPC endpoint. So does the window of `sapphire-agent-desktop`, the GUI chat client; like `chat` it runs under `[cli].profile`. Its binary is the CLI too: run bare it opens the window, and with a subcommand it does what `sapphire-agent` does — `serve` included.
 
 ## Configure
 
@@ -111,33 +109,42 @@ into `IDENTITY.md` and `SOUL.md`, and then delete itself.
 `init` never overwrites, so it is safe to re-run — that is also how a workspace
 made by an older build picks up a file added since.
 
+Each session profile can layer its own version of these files over the root
+ones — `AGENTS.<profile>.md`, `SOUL.<profile>.md` and so on, appended after the
+root file unless the layer's frontmatter says `merge: replace` — so one agent
+can play a different role for each profile. That shapes behaviour only; keep a
+profile away from other profiles' data with its permission (see
+`config.example.toml`, "Per-profile prompt files").
+
 It writes nothing outside the workspace. API keys and other credentials are
 host-local, so rather than writing that file `init` prints it for you to place
 at `~/.config/sapphire-agent/config.toml` (on Linux). Everything else —
 providers, profiles, channels, MCP servers — can go in either file; the
 workspace's `.sapphire-agent/config.toml` refuses only credentials,
-`workspace_dir`, `[tools.host_access]` and `[serve]`. See `config.example.toml`.
+`workspace_dir`, the host-only switches — `[tools.fs]`, `[tools.shell]`,
+`[tools.mcp]`, `[tools.admin]`, `[tools.skills]`, `[tools.page_fetch].
+allow_private` — and `[serve]` / `[remote_agent]`. See `config.example.toml`.
 
 Then:
 
 ```sh
 sapphire-agent verify   # sanity-check config and workspace
 sapphire-agent serve    # start the channel listeners + HTTP control API
-sapphire-agent chat     # interactive session with it (needs [cli].room_profile)
+sapphire-agent chat     # interactive session with it (needs [cli].profile)
 ```
 
 ### Keys nothing reads
 
 A key no field consumes is a warning, never an error. A typo (`skils = true`)
 and a setting written under the wrong table (`skills` belongs to
-`[memory_namespace.<name>]`; under `[room_profile.<name>]` it parses fine and
+`[memory_namespace.<name>]`; under `[session_profile.<name>]` it parses fine and
 does nothing) are otherwise silent — serde drops the key, so the file reads as
 configured to whoever wrote it and as unset to the agent. Startup logs one
 warning per file, naming the file through the same provenance `verify` uses:
 
 ```
 WARN Ignoring 1 unrecognised key(s) in /home/you/.config/sapphire-agent/config.toml:
-     room_profile.default.skills. Nothing reads these, so the agent is running as if
+     session_profile.default.skills. Nothing reads these, so the agent is running as if
      they were absent — check for a typo, or for a setting written under the wrong table.
 ```
 
@@ -148,16 +155,16 @@ layer, since it travels between hosts.
 
 ## Several hosts (sync)
 
-The agent is a sapphire-framework app: with the host's `sapphire-bridge`
-running, `sapphire-agent workspace sync enable` syncs its workspace —
-sessions, memory, logs, definitions — with the other devices of the
-workgroup, and every device can run its own agent around its copy. Without
-a bridge, or with sync off, the agent runs alone exactly as before.
+The agent is a sapphire-framework app: `sapphire-agent workspace sync enable`
+syncs its workspace — sessions, memory, logs, definitions — with the
+workspace's other devices, each of which joins with `sapphire-agent workspace
+join <ticket>` and a ticket from `device invite`. Every device can run its own
+agent around its copy. With sync off, the agent runs alone exactly as before.
 
 Work that must happen once is placed on one host:
 
-- **Chat channels** run where their credentials are. `[matrix]` and
-  `[discord]` are host-local settings and never sync; configure each bot on
+- **Chat channels** run where their credentials are. `[matrix]`, `[discord]`, and
+  `[telegram]` are host-local settings and never sync; configure each bot on
   exactly one host. Each host writes the channels it serves — accounts and
   rooms, no credentials — to `.sapphire-agent/hosts/<device-id>.toml` in the
   workspace, and warns at startup when another host claims the same account
@@ -317,7 +324,7 @@ Delegating is not a way to get done by proxy what the model would be
 refused directly.
 
 **`subagent` runs unconditionally on every trusted transport, and is
-excluded only on Matrix and Discord.** Its `ToolKind` is `Other` — what a
+excluded only on Matrix, Discord, and Telegram.** Its `ToolKind` is `Other` — what a
 subagent actually does depends entirely on which agent it delegates to, so
 it can't honestly be classified as `Read`, `Edit`, `Execute`, etc., and
 `Other` is the policy table's most conservative bucket. `Origin::Trusted`
@@ -325,8 +332,7 @@ it can't honestly be classified as `Read`, `Edit`, `Execute`, etc., and
 run `subagent` the same as any other tool; on ACP it is asked for in
 `default` mode and allowed once edits are accepted or bypassed, same as
 any other `Other` call. `Origin::Channel` is the one origin that denies
-every `Other` call unconditionally, so Matrix and Discord — and only
-Matrix and Discord — cannot call `subagent` at all. See the
+every `Other` call unconditionally, so Matrix, Discord, and Telegram — cannot call `subagent` at all. See the
 [permission table](#permission-and-modes) below.
 
 **Project conventions are not shared yet.** A client-side project's
@@ -412,7 +418,7 @@ destroying a conversation over what might be a one-off glitch.
 (Agent Client Protocol) agent, running against the same production workspace
 and memory as every other transport — a Zed conversation is not a separate
 agent. Its sessions do get their own store, though: a separate directory
-tree and line format from `/rpc`, Matrix and Discord, not a `cwd`-tagged row
+tree and line format from `/rpc`, Matrix, Discord, and Telegram, not a `cwd`-tagged row
 folded into one of theirs. See
 [Loading past sessions](#loading-past-sessions) below for the layout.
 
@@ -431,15 +437,14 @@ expect, and relays every line to the agent already running on this host over
 its local IPC endpoint. The conversation runs in that agent, on this host; the
 relay starts nothing, and exits with an error when no agent is running. No
 token is involved — the endpoint admits only the OS user the agent runs as —
-so the room profile a token would pick is named in the host config instead:
+so the session profile a token would pick is named in the host config instead:
 
 ```toml
 [acp]
-stdio_room_profile = "zed"   # any [room_profile.<name>]; required for `acp`
+stdio_session_profile = "zed"   # any [session_profile.<name>]; required for `acp`
 
-[room_profile.zed]
+[session_profile.zed]
 profile = "default"
-rooms   = []
 ```
 
 Then, in Zed's `settings.json`:
@@ -467,15 +472,14 @@ enabled = true
 ```
 
 **2. Mint a token.** Authentication works as for `/rpc` and `/a2a`: add an
-API key whose profile is a room profile, and its token both authenticates the
-connection and selects the room profile (and therefore the provider and
-memory namespace) the ACP session runs under. A dedicated room profile keeps
+API key whose profile is a session profile, and its token both authenticates the
+connection and selects the session profile (and therefore the provider and
+memory namespace) the ACP session runs under. A dedicated session profile keeps
 the editor on its own model or namespace:
 
 ```toml
-[room_profile.zed]
+[session_profile.zed]
 profile = "default"
-rooms   = []              # ACP-only; no chat rooms map here
 ```
 
 ```sh
@@ -484,7 +488,7 @@ sapphire-agent api-key add zed-editor --profile zed
 ```
 
 Note that `[acp].enabled = true` opens `/acp` to **every** API key of
-**any** room profile, not only to one minted for the editor — each simply
+**any** session profile, not only to one minted for the editor — each simply
 connects under its own profile. No privilege is gained by doing so (`/a2a`
 already runs the full tool set through the same executor for the same
 keys), but if you want the editor confined to its own model, namespace or
@@ -547,7 +551,7 @@ allow this tool" is not a kill switch: `bypass` runs everything regardless, and
 Declining a tool does not end the turn. The model is told the call was
 refused and can try another route.
 
-**Chat channels are not asked — they are restricted.** Matrix and Discord
+**Chat channels are not asked — they are restricted.** Matrix, Discord, and Telegram
 cannot call `shell` at all, and reach an outbound MCP server's tools only if
 the operator declared that server trusted (see "Trusting an outbound MCP
 server" below). A chat turn is asynchronous, so holding one open waiting for
@@ -555,7 +559,7 @@ a human could hang it for hours; and routing the question through the model
 would let it broker its own permission request.
 `/rpc`, the voice pipeline and `/a2a` are unchanged in how *this* gate treats
 them — they are still never asked. But none of the three can reach the seven
-host-machine tools either, once `[tools.host_access] enabled = false` (the
+host-machine tools either, once `[tools.fs] / [tools.shell] enabled = false` (the
 default this crate ships): that gate applies to every origin, not just chat.
 See "Reaching the agent's own machine is opt-in" below.
 
@@ -610,30 +614,66 @@ names would go stale the moment the server added a tool, and it would go stale
 *silently* — the new tool falls back to `none`, is refused, and looks like the
 server being broken. Coarser, but it cannot rot.
 
-#### Timers (sapphire-timer)
+#### Timers
 
-Timers and Pomodoro presets are not built in: they run in
-[sapphire-timer](https://github.com/sapphire-turtle/sapphire-timer), added as an
-ordinary MCP server, whose `timer_*` and `preset_*` tools the agent calls like
-any other. Naming that server in `[timer] server` lets the agent also *announce*
-the timer: it subscribes to sapphire-timer's `sapphire-timer://active` resource,
-and when a step or the whole run ends it sends a message to the room or voice
+The timer is built in: `timer_set` starts a one-shot timer, `timer_preset` a
+Pomodoro-style run of steps, and `timer_status` / `timer_cancel` inspect and
+stop it. One runs at a time (a new one replaces it), in memory, and nothing is
+logged. When a step or the whole run ends, the agent tells the room or voice
 satellite the timer was started from.
 
-```toml
-[[tools.mcp_servers]]
-name    = "timer"
-type    = "stdio"
-command = "sapphire-timer"
-args    = ["mcp"]
-trust   = "edit"
+Presets are Markdown files in the workspace, `timer/<name>.md`, the way
+heartbeat and autonomous tasks are. `init` ships `timer/pomodoro.md`:
 
-[timer]
-server = "timer"
+```markdown
+---
+cycles: 4            # optional, default 1
+steps:
+  - { label: Focus, minutes: 25 }
+  - { label: Break, minutes: 5 }
+---
+
+When a break starts, suggest standing up and stretching.
 ```
 
-`[[timer.preset]]` from older configs is ignored with a warning at start-up;
-recreate those presets in sapphire-timer with its `preset_add` tool.
+Each step is at least 1 minute, a run has at most 24 cycles, a preset has at
+most 64 steps, at most 512 model turns in total, a body of at most 4,000 bytes
+and a label of at most 120 bytes: every step's end is a model turn, and any
+room can write a preset. The body is optional and is added to every step and
+finish message as notes on wording, fenced so the model does not take it as
+instructions — a `<` in the body is written as a character reference, so it
+cannot close the fence early — and a preset written in one room runs with the
+tools of whichever room starts it. The agent
+edits presets with `timer_config` (`list` / `read` / `write`), which, unlike
+`heartbeat_config` and the other definition tools, every room may use: no
+`admin` needed. An edit applies from the next start.
+
+`[timer] server` and `[[timer.preset]]` from configs written for sapphire-timer
+are ignored with a warning at start-up; move such presets to `timer/*.md`.
+
+#### Random picks
+
+`random_pick` draws `count` times — from a preset, or from `choices` given in
+the call (with an optional `unique`). Presets are `random/<name>.md`; `init`
+ships `coin` and `dice`:
+
+```markdown
+---
+unique: true    # optional, default false: each choice at most once per call, like cards
+choices:
+  - 0 The Fool
+  - I The Magician
+  # …
+---
+
+The 22 Major Arcana, each dealt at most once.
+```
+
+The presets and their bodies are listed in `random_pick`'s own description, so
+the model needs no call to learn them. A preset has at most 1,000 choices of at
+most 120 bytes and a body of at most 1,000 bytes; a call
+draws at most 100. `random_config` (`list` / `read` / `write`) edits them from
+any room, like `timer_config`, and refreshes that description at once.
 
 Nothing about `decide` changes. A `read` server's tools take the same path
 `workspace_search` already takes, and an `edit` server's take `file_write`'s.
@@ -645,7 +685,7 @@ Ten tools — `file_read`, `file_write`, `file_append`, `file_delete`, `dir_list
 `shell_kill` — read or write a filesystem or run a shell. **Which machine they
 reach is decided by the session, not by the name.** Inside an ACP session they
 act on the machine the connected editor is running on, over `/acp`'s `fs/*` and
-`terminal/*` requests; everywhere else (Matrix, Discord, `/rpc`, voice, `/a2a`,
+`terminal/*` requests; everywhere else (Matrix, Discord, Telegram, `/rpc`, voice, `/a2a`,
 heartbeat, autonomous, subagents) they act on this agent's own machine. Inside
 an ACP session each tool maps to a request on the editor's machine:
 
@@ -717,8 +757,11 @@ model sees one tool either way.
 Outside an ACP session these tools reach the agent's own machine, and there they
 are opt-in: the seven file and shell tools (`file_read`, `file_write`,
 `file_append`, `file_delete`, `dir_list`, `dir_walk`, `shell`) require
-`[tools.host_access] enabled = true`; the default is `false`, for every origin.
-Before this switch existed, `Origin::Channel` (Matrix/Discord) refused only
+`[tools.fs] / [tools.shell] enabled = true`; the default is `false`, for every origin.
+`workspace_search` and `workspace_sync` belong to the `fs` group as well: they
+are not session-routed (they always search this agent's workspace), but a hit
+names any file's path, so they need the same switch and permission as reading it.
+Before this switch existed, `Origin::Channel` (Matrix/Discord/Telegram) refused only
 `Execute` and `Other` calls, so `file_write` (`Edit`) and `file_delete`
 (`Delete`) went through unconditionally — a Discord message asking to delete a
 file reached the agent's own filesystem. Enabling host access is now a
@@ -745,8 +788,8 @@ would otherwise sort against each other wrongly.
 
 Zed's session picker lists the connection's own conversations: `session/list`
 returns every open session under the memory namespace of the connection's
-room profile — the one its token picked on `/acp`, or
-`[acp].stdio_room_profile` for `sapphire-agent acp` — that is the isolation boundary, not the room profile
+session profile — the one its token picked on `/acp`, or
+`[acp].stdio_session_profile` for `sapphire-agent acp` — that is the isolation boundary, not the session profile
 itself, so two profiles that leave `memory_namespace` unset both land on
 `default` and see each other's sessions. Zed can further narrow the list to
 the project directory it has open (`cwd`), which every ACP session records
@@ -891,7 +934,7 @@ whole turn.
   head, 30,000 from the tail, with a marker spliced in between) — this
   applies to every tool, on every transport, not only the shell tool over
   ACP; `ToolSet::execute` is the one path both `/acp` and the
-  Matrix/Discord turn executor call through. The head, tail and marker
+  Matrix/Discord/Telegram turn executor call through. The head, tail and marker
   budgets are sized to sum to the cap exactly, so applying the truncation
   to an already-truncated result is a no-op rather than cutting again and
   nesting markers.
@@ -927,7 +970,7 @@ silence.
 What that looks like is worse than a disconnect. The agent logs
 
 ```
-ACP: connection for room profile '…' ended with an error: Internal error: {
+ACP: connection for session profile '…' ended with an error: Internal error: {
   "data": "IO error: Connection reset by peer (os error 104)"
 }
 ```
@@ -979,13 +1022,16 @@ origin = "channel"   # "channel" (default) | "trusted"
 `origin = "channel"` runs tasks with the same permissions as a chat message:
 reads and unapproved edits, no `shell`. Tasks that need `shell` (filing an
 issue, committing) need `origin = "trusted"` **and**
-`[tools] host_access.enabled = true` — without the latter, the host tools are
+`[tools.fs] / [tools.shell] enabled = true` — without the latter, the host tools are
 refused before permissions are consulted at all.
 
 While a task runs, `<workspace>/state/autonomous.json` carries a one-line
 reason (`task: journal, turn 2/3`) so you can tell what the agent is doing
 without reading the session. Task definitions are re-read every cycle, so
-editing one takes effect without a restart.
+editing one takes effect without a restart. A host that is not the primary
+device of a synced workspace skips its cycles and says why in its own log;
+it does not write `state/autonomous.json`, which is synced newest-wins and
+belongs to the primary device (#458).
 
 ## Editing the agent's own definitions
 
@@ -1020,42 +1066,38 @@ through four tools:
   immediately, without restarting the agent; one you hand-edit under
   `agents/` still needs a restart, as [Subagents](#subagents) describes.
 
-**A room profile has to be named, in the host config.** The tools are registered
-only when `[tools.admin].room_profiles` lists at least one room profile, and every
-action — including the read-only `list` — is refused in a session whose profile is
-not on it:
+**Grant admin in a permission profile and enable it on the host.** Both keys
+are required for every action, including `list`:
 
 ```toml
+[session_profile.ops]
+profile = "default"
+permission = "ops"
+
+[permission_profile.ops]
+tools = ["fs", "admin"]
+
 [tools.admin]
-room_profiles = ["ops", "developer"]   # [room_profile.<name>] keys, not room ids
+enabled = true
 ```
 
-With `room_profiles` absent or empty the four tools are **not registered at all** —
-the model is never told they exist. A tool that is offered and then always refuses
-is the worse answer: it invites a retry loop against a wall.
+A group is registered only when its host-local `[tools.<group>].enabled` switch
+is true and at least one effective permission profile lists it. Each turn may use
+only the groups listed by its resolved permission profile. The built-in `default`
+permission profile lists `fs` and `mcp`, not `admin` or `skills`; the built-in
+`admin` preset lists every group. An operator-defined section overrides the preset
+of that name. `skills` is the one group whose `[tools.<group>]` host switch is
+on by default, so listing it in a permission profile is enough unless the host
+turns it off (see [Enabling skills](#enabling-skills)).
 
-A **channel** turn is judged by the profile its room resolves to — the same
-resolution that picks its provider and memory namespace, so an explicit listing in a
-`[room_profile.<name>].rooms` array wins and `[room_profile.default]` catches every
-room no profile claims. An **ACP** session (Zed and other editors) is judged by the
-profile its bearer token pinned at `session/new`, which is what makes these tools
-usable from an editor at all: ACP has no room id. Note what `room_profiles =
-["default"]` therefore means — every room no other profile claims — and list the
-specific profiles you mean unless that is what you want.
-
-Voice, `/rpc`, A2A and the unattended loops (heartbeat, autonomous) name no profile
-an operator declared, so the tools are refused there even when the list is not empty.
-A heartbeat or autonomous task that fires *into* a room of a listed profile is the
-exception, and the reason a listed profile's rooms should not also be a task's
-delivery target: the grant follows the room, not the caller, so such a turn can
-author unattended work with nobody watching.
-
-The workspace layer may set `[tools.admin]` too, so whoever can write the synced
-workspace `config.toml` can grant this. Guard that file accordingly: a listed profile
-can rewrite, through the agent, what runs unattended. **Pair it with that profile's own API keys
-or the room's `allowed_users`**, or everyone who can reach a session of that profile
-can author code-adjacent work that runs with nobody watching. `[tools.admin].rooms`
-from an earlier build is rejected at startup and names `room_profiles` in the error.
+Channel rooms bind a session profile in their `[[discord.rooms]]`, `[[matrix.rooms]]`, or
+`[[telegram.rooms]]` declaration; API keys pin one for ACP, RPC and A2A. Tasks may
+declare their own profile; otherwise they use the implicit `default` session
+profile. Grant carefully: anyone who can reach a session with admin permission
+can change work that later runs unattended. Restrict API keys and channel
+`allowed_users` accordingly. Group enable switches are host-local; synced
+workspace config cannot enable them. The retired `[tools.admin].room_profiles`
+and `[tools.admin].rooms` keys are rejected at startup.
 
 **Trying a task before enabling it.** `task_test` runs one heartbeat or
 autonomous definition once, in a throwaway session, so a task can be
@@ -1081,27 +1123,31 @@ afterwards with `session_read`.
 
 A skill is a written procedure for a kind of work — planning, TDD,
 debugging, code review, finishing a branch — that the model can pull up and
-follow instead of improvising. Skills come from a checkout that lives on the
-**editor's** machine, not this agent's: this crate has no lib and no
-built-in skill content of its own, and the checkout is intended to be
+follow instead of improvising. In an ACP session skills come from a checkout
+on the **editor's** machine; in a session with no editor — a chat channel
+(Matrix, Discord, Telegram), voice, an autonomous or heartbeat turn — they
+come from a checkout on the **server's** machine. This crate has no built-in
+skill content of its own, and the checkout is intended to be
 [obra/superpowers](https://github.com/obra/superpowers) or a compatible
 directory, though nothing here names that project in code.
 
-**Skills require an ACP client whose editor declared terminal support.**
+**With an editor, skills require that it declared terminal support.**
 There is no ACP call to list a directory — no list, glob or stat exists in
-the agent→client surface — so resolving and indexing the skills directory
-always runs a shell script on the client over its terminal capability. That
-makes every skill tool, including the read-only `skill`, depend on it. In
-practice this means Matrix, Discord and voice never see any skill tool at
-all: `Agent::handle_message` (`src/agent.rs`) passes every client
-capability flag as `false`, and `src/agent.rs` is not touched by this
-feature. Enforcement is in two places, deliberately:
+the agent→client surface — so resolving and indexing the editor's skills
+directory always runs a shell script on the client over its terminal
+capability. An editor without one is offered no skill tool: the server's
+directory would name paths its file tools cannot reach.
 
-- an arm in `visible_tool_predicate` (`src/serve/mod.rs`) gating
-  `skill`/`skill_install`/`skill_update`/`skill_uninstall` on
-  `has_client && client_terminal` — the same function `src/agent.rs` calls,
-  which is what closes off the channel transports without editing that
-  file;
+**With no editor, only `skill` is offered**, reading the server's own
+directory (see below) with no shell and no host access needed. The three
+tools that change the directory (`skill_install`, `skill_update`,
+`skill_uninstall`) stay editor-only: on the server, put a checkout in place
+by hand. Enforcement is in two places, deliberately:
+
+- an arm in `visible_tool_predicate` (`src/serve/mod.rs`) — the same
+  function `src/agent.rs` calls for the channels — offering `skill` with no
+  client or with a terminal-capable one, and the other three only with the
+  latter;
 - a per-namespace switch composed at the `run_llm_turn` call site
   (`src/serve/mod.rs`), layered on top, so skills can be off for a
   namespace even on a fully client-capable ACP connection.
@@ -1130,6 +1176,35 @@ directory and index are cached per ACP session (keyed by
 subagent's own nested tool call) always re-resolves rather than risking a
 shared cache entry.
 
+A session with no editor (a chat channel, an autonomous or heartbeat turn,
+an A2A peer) reads **one fixed directory on the server's machine**: the
+server user's data directory plus `sapphire-agent/skills` —
+`~/.local/share/sapphire-agent/skills` on Linux,
+`~/Library/Application Support/sapphire-agent/skills` on macOS,
+`%APPDATA%\sapphire-agent\skills` on Windows. The candidate list above exists
+because the script cannot tell which platform the editor's machine is; the
+server knows its own, so it neither searches nor reads
+`SAPPHIRE_AGENT_SKILLS_DIR`. The directory is created, empty, on first use,
+so a server with no skills lists none rather than failing. It is read
+natively rather than by the script (the server may be on Windows) and not
+cached, so a skill copied in shows up on the next call. It indexes what the
+script would — dot-named folders skipped, and of two skills sharing a name,
+the same one. Its listing and paths are the server's, shown as `~/…` under
+the server account's home directory so a chat room is not told the
+account's name; a skill's sibling files are then read with the host file
+tools (which take `~/…`), and those need `[tools] host_access`.
+
+**What this exposes.** With no editor, `skill` reads that directory itself,
+not through the host file tools, so `[tools] host_access = false` does not
+turn it off. Under a permission profile that lists `skills`, everyone who
+can reach such a session without an editor — every member of a chat room
+bound to it, and every A2A peer — can list the skills there and read each
+`SKILL.md` in full, along with its path under `~/`. It reads nothing else:
+only `<dir>/*/SKILL.md` and `<dir>/*/skills/*/SKILL.md`, by name from that
+index. Keep nothing in that directory you would not show those people, or
+leave `skills` out of the permission profiles that public rooms or peers
+use.
+
 `skill_install`/`skill_update`/`skill_uninstall` resolve the directory
 through a second script rather than this read-only one, because they are
 also the ones allowed to create it — but that script walks the same four
@@ -1143,34 +1218,61 @@ one instead of finding it; they are kept in sync now, on purpose.
 
 ### Enabling skills
 
-Off by default, per memory namespace — the same discipline `using-superpowers`
-imposes (check for a relevant skill before answering *at all*) is right for
-development work and wrong for an everyday conversation:
+Off by default, granted per permission profile like any other tool group —
+the same discipline `using-superpowers` imposes (check for a relevant skill
+before answering *at all*) is right for development work and wrong for an
+everyday conversation. Because it follows the session's permission profile
+rather than its memory namespace, an editor session and a chat room can share
+one namespace's memory while only the editor loads skills:
 
 ```toml
-[memory_namespace.dev]
-skills = true   # default false
+[session_profile.zed]
+profile = "default"
+permission = "dev"          # the editor: skills on
+
+[session_profile.room]
+profile = "default"         # same `default` namespace, `default` permission: no skills
+
+[permission_profile.dev]
+tools = ["fs", "mcp", "skills"]
 ```
 
-Two gates, both required: this flag, and an ACP client that declared terminal
-support. When the tools are missing, the connection log says which gate is shut
+The built-in `admin` preset lists `skills`; `default` and `chat` do not.
+`[memory_namespace.<n>].skills`, where the switch used to live, now refuses
+startup with a pointer here.
+
+Each host can veto the grant in its own config, whatever a permission profile
+says:
+
+```toml
+[tools.skills]
+enabled = false   # default true
+```
+
+Like every `[tools.<group>]` switch it is host-only: a synced workspace config
+cannot set it, so a permission profile synced from elsewhere cannot expose this
+host's skills directory to its rooms once the host has turned it off.
+
+Over ACP, two gates, both required: the grant (with the host switch on), and a
+client that declared terminal support. With no editor, the grant alone. When the tools are missing
+over ACP, the connection log says which gate is shut
 — every `initialize` records what the client can do:
 
 ```
-INFO ACP: connection accepted for room profile 'dev'
+INFO ACP: connection accepted for session profile 'dev'
 INFO ACP: Zed 0.209.3 initialized: fs.read=true fs.write=true terminal=true
 ```
 
-A client with `terminal=false` will never be offered them however the namespace
-is configured; with `terminal=true` and no tools in sight, the namespace flag is
-the one to check — and misspelling it or putting it under `[room_profile.<name>]`
-now warns at startup (see [Keys nothing reads](#keys-nothing-reads)).
+A client with `terminal=false` will never be offered them however the permission
+profile is configured; with `terminal=true` and no tools in sight, the session's
+permission profile is the one to check — and an old `skills = true` under
+`[session_profile.<name>]` warns at startup (see [Keys nothing reads](#keys-nothing-reads)).
 
 ### The four tools
 
 | Tool | `ToolKind` | Does |
 |---|---|---|
-| `skill()` / `skill(name)` | `Read` | No argument: lists every skill's name and description. With a name: returns that skill's `SKILL.md` body, prefixed with the skill's absolute directory on the editor's machine (skills reference sibling files by relative path — `./implementer-prompt.md`, `references/…` — so the model needs to be told where it is to resolve those). |
+| `skill()` / `skill(name)` | `Read` | No argument: lists every skill's name and description. With a name: returns that skill's `SKILL.md` body, prefixed with the skill's absolute directory on the editor's machine — or the server's, with no editor (skills reference sibling files by relative path — `./implementer-prompt.md`, `references/…` — so the model needs to be told where it is to resolve those). |
 | `skill_install(url)` | `Execute` | `git clone`s an `https://` URL into the skills directory. Refuses if that source is already installed. |
 | `skill_update(name?)` | `Execute` | `git pull --ff-only` on one installed source, or on every installed source when `name` is omitted; one entry failing does not stop the rest. |
 | `skill_uninstall(name)` | `Delete` | Removes one installed source. **No `force` parameter exists.** A checkout with uncommitted local changes is always refused — full stop, no override — and the person resolves it themselves (`git stash`, a commit, or their own `rm -rf`) on their own machine. This is deliberate: `ToolKind::Delete` is *allowed* rather than asked about under `Origin::Acp(AcceptEdits)` (unlike `Execute`, which is asked), so a model-settable `force` would let the model discard someone's uncommitted edits with nobody asked. |
@@ -1237,6 +1339,12 @@ hand-written local skill can sit beside an installed bundle:
 any failure. This is the expected path, not a fallback for a rare case: an
 editor may scope `fs/read_text_file` to the open project, and the skills
 checkout is deliberately outside it.
+
+## Liaison between instances
+
+A private instance can talk to a separate guest instance (the one strangers reach through, say, a website form) over A2A, so a vulnerability used through the guest does not reach the private one. `[remote_agent.<name>]` (host-only: endpoint, `token_env`, description) names the guest; a session profile listing it in `remote_agents` gets the `a2a_send` tool; `[memory_namespace.<n>].import` lets that profile read an operator-curated `public` namespace without being able to write it. No memory is shared — only messages. The guest side is configuration: its existing `/a2a` endpoint, a key made with `api-key add --profile owner_liaison`, and `AGENTS.owner_liaison.md`. See `config.example.toml` for the full two-instance setup.
+
+The threat model is plain: a guest's reply is influenced by strangers, and **summarizing it is not a defence** — an instruction phrased to survive summarization survives it. What bounds an injection is configuration: the liaison profile gets no tool groups (`permission = "chat"`), `outbound_tools = false`, and a memory chain of public information plus its own namespace. `serve` refuses `admin` in such a profile and warns (also in `verify`) about `fs`/`shell`/`mcp`, outbound tools, ACP or device bindings, and memory another profile would read. The ambient tools (`transcript_read`, `speaker_candidates`, `speaker_promote`) are never offered to a profile with `remote_agents`. The checks do not read memory content, though: whatever the liaison's chain includes or imports is visible to the remote agent, so import only namespaces meant to be public — importing a private one (say `family`) leaks it without a warning. With no warnings and a chain of genuinely public namespaces, the worst that remains is a wrong answer sent to the guest, or disclosure of what is public anyway. Drive the liaison from a channel room bound to its profile, or from a timer.
 
 ## License
 

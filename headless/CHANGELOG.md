@@ -7,6 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.1](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.16.0...v0.16.1) - 2026-12-25
+
+### Other
+
+- Update Cargo.lock dependencies
+
+
+
+## [0.16.0](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.15.3...v0.16.0) - 2026-12-18
+
+### Other
+
+- Update Cargo.lock dependencies
+
+
+
+## [0.15.3](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.15.2...v0.15.3) - 2026-12-10
+
+
+
+## [0.15.2](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.15.1...v0.15.2) - 2026-12-08
+
+### Other
+
+- Update Cargo.lock dependencies
+
+
+
+## [0.15.1](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.15.0...v0.15.1) - 2026-12-08
+
+### Other
+
+- Update Cargo.lock dependencies
+
+
+
+## [0.15.0](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.14.0...v0.15.0) - 2026-12-06
+
+### Other
+
+- Update Cargo.lock dependencies
+
+
+
+## [0.14.0](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.13.1...v0.14.0) - 2026-11-20
+
+### Other
+
+- Update Cargo.lock dependencies
+
+
+
 ## [0.13.1](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.13.0...v0.13.1) - 2026-11-09
 
 ### Added

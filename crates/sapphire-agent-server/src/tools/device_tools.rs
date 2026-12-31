@@ -72,6 +72,10 @@ pub(crate) fn specialize_specs(specs: &mut Vec<ToolSpec>, has_device_turn: bool)
 // -- end_conversation --------------------------------------------------------
 
 static END_CONVERSATION_SPEC: LazyLock<ToolSpec> = LazyLock::new(|| ToolSpec {
+    // `Think`, as for the avatar tools: it changes nothing but whether
+    // the device keeps listening, and a device turn has nobody to ask.
+    kind: ToolKind::Think,
+    group: None,
     name: END_CONVERSATION.into(),
     description: "End the conversation on this device: it stops listening for you \
                   until someone says your name again. Call it when the conversation \
@@ -86,12 +90,6 @@ pub(crate) struct EndConversationTool;
 impl Tool for EndConversationTool {
     fn spec(&self) -> &ToolSpec {
         &END_CONVERSATION_SPEC
-    }
-
-    /// `Think`, as for the avatar tools: it changes nothing but whether
-    /// the device keeps listening, and a device turn has nobody to ask.
-    fn kind(&self) -> ToolKind {
-        ToolKind::Think
     }
 
     async fn execute(&self, _input: &Value) -> Result<String> {
@@ -133,6 +131,8 @@ mod tests {
     #[test]
     fn specs_follow_the_device_turn() {
         let other = ToolSpec {
+            kind: ToolKind::Read,
+            group: None,
             name: "file_read".into(),
             description: "".into(),
             input_schema: json!({"type":"object"}),

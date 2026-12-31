@@ -26,7 +26,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
-use chrono::{DateTime, TimeZone, Utc};
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -48,7 +48,7 @@ pub struct Segment {
     /// Resolved from the bearer token, never from the request.
     pub device: String,
     /// When the audio was recorded.
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     /// True only for realtime audio. Replayed spool is false, which is what
     /// keeps a future wake-word path from answering hours-old speech.
     pub live: bool,
@@ -138,7 +138,7 @@ pub fn routes(state: Arc<AmbientState>) -> Router {
         .with_state(state)
 }
 
-/// Resolve the bearer to a device id, or the error response to return.
+/// Resolve the bearer to a device, or the error response to return.
 ///
 /// Every refusal `DeviceAuth::resolve` can give (unknown token, retired
 /// key, key from before profiles that no room profile lists) collapses to
@@ -153,15 +153,16 @@ pub fn routes(state: Arc<AmbientState>) -> Router {
 /// 404 rather than 401 so that case stays indistinguishable from the
 /// unmounted one — a device probing for the feature must never be told its
 /// key is wrong.
-async fn authenticate(state: &AmbientState, headers: &HeaderMap) -> Result<String, StatusCode> {
+async fn authenticate(
+    state: &AmbientState,
+    headers: &HeaderMap,
+) -> Result<crate::device_auth::Resolved, StatusCode> {
     if !state.config.enabled {
         return Err(StatusCode::NOT_FOUND);
     }
     let token = crate::serve::extract_bearer(headers).ok_or(StatusCode::UNAUTHORIZED)?;
     match state.devices.resolve(&token).await {
-        // The key id, the same string `voice/subscribe` uses for the device:
-        // the conversation hub joins live transcripts to subscriptions on it.
-        Ok(r) => Ok(r.device.id.to_string()),
+        Ok(r) => Ok(r),
         Err(crate::device_auth::AuthError::Forbidden) => Err(StatusCode::FORBIDDEN),
         Err(crate::device_auth::AuthError::Refused) => {
             debug!("ambient: rejected bearer (unknown, retired, or bound to no room profile)");
@@ -177,7 +178,9 @@ async fn handle_ingest(
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
     let device = match authenticate(&state, &headers).await {
-        Ok(d) => d,
+        // The key id, the same string `voice/subscribe` uses for the device:
+        // the conversation hub joins live transcripts to subscriptions on it.
+        Ok(r) => r.device.id.to_string(),
         Err(status) => return status.into_response(),
     };
 
@@ -228,7 +231,7 @@ async fn handle_ingest(
         }
     };
 
-    let Some(started_at) = Utc.timestamp_millis_opt(params.started_at).single() else {
+    let Some(started_at) = jiff::Timestamp::from_millisecond(params.started_at).ok() else {
         state.forget(&params.segment);
         return (StatusCode::BAD_REQUEST, "started_at out of range").into_response();
     };
@@ -262,11 +265,13 @@ async fn handle_hello(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let device = match authenticate(&state, &headers).await {
-        Ok(d) => d,
+        Ok(r) => r,
         Err(status) => return status.into_response(),
     };
     Json(json!({
-        "device": device,
+        "device": device.device.name,
+        // The key id: what `voice/pipeline_run` expects as `params.device_id`.
+        "device_id": device.device.id.to_string(),
         "sample_rate": PIPELINE_SAMPLE_RATE,
         "accepts": ["audio/L16", "audio/wav"],
         // Reserved as GET /audio/events for S4; not implemented.
@@ -339,20 +344,20 @@ mod tests {
     }
 
     /// Build a `DeviceAuth` binding one device ("pendant") to a token
-    /// ("sa-dev-good"), routed to room_profile "home". A static verifier
+    /// ("sa-dev-good"), routed to session_profile "home". A static verifier
     /// stands in for the workspace's API keys, so the fixed bearer literal used
     /// throughout these tests keeps resolving.
     fn device_auth_fixture() -> Arc<crate::device_auth::DeviceAuth> {
-        let mut room_profiles = std::collections::HashMap::new();
-        room_profiles.insert(
+        let mut session_profiles = std::collections::HashMap::new();
+        session_profiles.insert(
             "home".to_string(),
-            crate::config::RoomProfileConfig {
+            crate::config::SessionProfileConfig {
                 profile: "sonnet".into(),
                 devices: vec!["pendant".to_string()],
                 ..Default::default()
             },
         );
-        crate::device_auth::testing::device_auth(&[("sa-dev-good", "pendant")], &room_profiles)
+        crate::device_auth::testing::device_auth(&[("sa-dev-good", "pendant")], &session_profiles)
     }
 
     async fn token_device_id(auth: &crate::device_auth::DeviceAuth) -> String {
@@ -374,8 +379,7 @@ mod tests {
         depth: usize,
         enabled: bool,
     ) -> (Router, mpsc::Receiver<Segment>, mpsc::Receiver<Segment>) {
-        let (app, rx, live_rx, _auth) = harness_auth(depth, enabled);
-        (app, rx, live_rx)
+        harness_with_auth(device_auth_fixture(), depth, enabled)
     }
 
     /// [`harness_queues`] plus the `DeviceAuth` it runs on, to ask what
@@ -390,19 +394,23 @@ mod tests {
         Arc<crate::device_auth::DeviceAuth>,
     ) {
         let device_auth = device_auth_fixture();
+        let (app, rx, live_rx) = harness_with_auth(Arc::clone(&device_auth), depth, enabled);
+        (app, rx, live_rx, device_auth)
+    }
+
+    fn harness_with_auth(
+        device_auth: Arc<crate::device_auth::DeviceAuth>,
+        depth: usize,
+        enabled: bool,
+    ) -> (Router, mpsc::Receiver<Segment>, mpsc::Receiver<Segment>) {
         let (tx, rx) = mpsc::channel(depth);
         let (live_tx, live_rx) = mpsc::channel(depth);
         let cfg = AmbientConfig {
             enabled,
             ..Default::default()
         };
-        let state = Arc::new(AmbientState::new(
-            cfg,
-            Arc::clone(&device_auth),
-            tx,
-            live_tx,
-        ));
-        (routes(state), rx, live_rx, device_auth)
+        let state = Arc::new(AmbientState::new(cfg, device_auth, tx, live_tx));
+        (routes(state), rx, live_rx)
     }
 
     async fn post_segment(app: &Router, id: &str, live: bool) -> StatusCode {
@@ -482,7 +490,7 @@ mod tests {
         assert!(seg.live);
         assert_eq!(seg.pcm.len(), 16_000);
         assert_eq!(
-            seg.started_at.timestamp_millis(),
+            seg.started_at.as_millisecond(),
             1_787_000_000_000,
             "started_at round-trips from the query param, in milliseconds"
         );
@@ -820,7 +828,7 @@ mod tests {
 
     #[tokio::test]
     async fn hello_reports_ingest_parameters_without_being_required() {
-        let (app, _rx, _live_rx, auth) = harness_auth(16, true);
+        let (app, _rx) = harness();
         let res = app
             .oneshot(
                 Request::post("/audio/hello")
@@ -835,9 +843,34 @@ mod tests {
             .await
             .unwrap();
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(v["device"], token_device_id(&auth).await);
+        assert_eq!(v["device"], "pendant");
         assert_eq!(v["sample_rate"], 16000);
         assert_eq!(v["accepts"][0], "audio/L16");
         assert_eq!(v["downlink"], false, "reserved for S4, not implemented");
+        let id = v["device_id"].as_str().expect("device_id is a string");
+        assert!(!id.is_empty());
+        assert_ne!(id, "pendant", "device_id is the key id, not its name");
+    }
+
+    #[tokio::test]
+    async fn hello_device_id_is_what_rpc_authenticates_as() {
+        let auth = device_auth_fixture();
+        let resolved = auth.resolve("sa-dev-good").await.unwrap();
+        let (app, _rx, _live_rx) = harness_with_auth(auth, 16, true);
+        let res = app
+            .oneshot(
+                Request::post("/audio/hello")
+                    .header("authorization", "Bearer sa-dev-good")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["device_id"], resolved.device.id.to_string());
     }
 }

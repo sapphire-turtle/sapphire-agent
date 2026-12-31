@@ -129,11 +129,12 @@ mod tests {
         // Backdate one blob by ten days.
         let ten_days_ago =
             std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86400);
-        filetime::set_file_mtime(
-            tmp.path().join(&stale),
-            filetime::FileTime::from_system_time(ten_days_ago),
-        )
-        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(tmp.path().join(&stale))
+            .unwrap()
+            .set_modified(ten_days_ago)
+            .unwrap();
 
         let removed = cache
             .sweep(std::time::Duration::from_secs(7 * 86400))

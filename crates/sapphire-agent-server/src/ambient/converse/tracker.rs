@@ -5,7 +5,7 @@
 //! agent until an end phrase, an `end_conversation` tool call, a device
 //! stop, or silence for `idle_timeout_secs`.
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use tracing::debug;
 
 use super::matcher::{contains_end_phrase, match_wake};
@@ -15,7 +15,7 @@ use crate::config::ConverseConfig;
 /// Sample rate of the reply audio the echo window is measured in.
 const REPLY_SAMPLE_RATE: i64 = 16_000;
 /// Slack after the reply audio ends, for playback latency and room echo.
-const ECHO_TAIL: Duration = Duration::seconds(1);
+const ECHO_TAIL: SignedDuration = SignedDuration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SpeakerLabel {
@@ -27,7 +27,7 @@ pub enum SpeakerLabel {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Utterance {
     pub segment: String,
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     pub live: bool,
     pub text: String,
     pub speaker: SpeakerLabel,
@@ -45,19 +45,19 @@ pub enum TrackerEvent {
 pub struct ConversationTracker {
     cfg: ConverseConfig,
     state: DeviceState,
-    last_activity: Option<DateTime<Utc>>,
+    last_activity: Option<Timestamp>,
     turn_in_flight: bool,
-    echo_window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    echo_window: Option<(Timestamp, Timestamp)>,
     /// When the last turn's reply audio finishes playing on the device;
     /// taken by the turn's `on_turn_done`.
-    playback_end: Option<DateTime<Utc>>,
+    playback_end: Option<Timestamp>,
 }
 
 /// When reply audio that started playing at `first_chunk_at` finishes:
 /// the device plays it in real time, however fast it was sent.
-fn playback_end(first_chunk_at: DateTime<Utc>, samples: usize) -> DateTime<Utc> {
+fn playback_end(first_chunk_at: Timestamp, samples: usize) -> Timestamp {
     let ms = samples as i64 * 1000 / REPLY_SAMPLE_RATE;
-    first_chunk_at + Duration::milliseconds(ms)
+    first_chunk_at + SignedDuration::from_millis(ms)
 }
 
 impl ConversationTracker {
@@ -77,7 +77,7 @@ impl ConversationTracker {
         self.state
     }
 
-    pub fn on_utterance(&mut self, now: DateTime<Utc>, u: Utterance) -> Vec<TrackerEvent> {
+    pub fn on_utterance(&mut self, now: Timestamp, u: Utterance) -> Vec<TrackerEvent> {
         // Replayed audio never wakes or converses: only a live segment can
         // reach the conversation branch at all.
         if route_live(u.live, DeviceState::Conversing) != Disposition::RecordAndConverse {
@@ -101,7 +101,7 @@ impl ConversationTracker {
         }
     }
 
-    fn idle_utterance(&mut self, now: DateTime<Utc>, u: Utterance) -> Vec<TrackerEvent> {
+    fn idle_utterance(&mut self, now: Timestamp, u: Utterance) -> Vec<TrackerEvent> {
         let Some(wake) = match_wake(&u.text, &self.cfg.wake_names) else {
             return Vec::new();
         };
@@ -121,7 +121,7 @@ impl ConversationTracker {
         events
     }
 
-    fn conversing_utterance(&mut self, now: DateTime<Utc>, u: Utterance) -> Vec<TrackerEvent> {
+    fn conversing_utterance(&mut self, now: Timestamp, u: Utterance) -> Vec<TrackerEvent> {
         if contains_end_phrase(&u.text, &self.cfg.end_phrases) {
             return self.end();
         }
@@ -131,7 +131,7 @@ impl ConversationTracker {
 
     /// The turn about to be reported done sent `samples` of reply audio,
     /// the first at `first_chunk_at`.
-    pub fn on_reply_audio(&mut self, first_chunk_at: DateTime<Utc>, samples: usize) {
+    pub fn on_reply_audio(&mut self, first_chunk_at: Timestamp, samples: usize) {
         let end = playback_end(first_chunk_at, samples);
         self.echo_window = Some((first_chunk_at, end + ECHO_TAIL));
         self.playback_end = Some(end);
@@ -139,7 +139,7 @@ impl ConversationTracker {
 
     /// A turn finished sending. The idle clock starts when its reply
     /// finishes playing, not when the last chunk was sent.
-    pub fn on_turn_done(&mut self, now: DateTime<Utc>, was_push: bool) -> Vec<TrackerEvent> {
+    pub fn on_turn_done(&mut self, now: Timestamp, was_push: bool) -> Vec<TrackerEvent> {
         self.turn_in_flight = false;
         let played = self.playback_end.take();
         self.last_activity = Some(played.map_or(now, |end| end.max(now)));
@@ -150,7 +150,7 @@ impl ConversationTracker {
         Vec::new()
     }
 
-    pub fn on_device_start(&mut self, now: DateTime<Utc>) -> Vec<TrackerEvent> {
+    pub fn on_device_start(&mut self, now: Timestamp) -> Vec<TrackerEvent> {
         self.last_activity = Some(now);
         if self.state == DeviceState::Idle {
             self.state = DeviceState::Conversing;
@@ -167,13 +167,13 @@ impl ConversationTracker {
         self.end()
     }
 
-    pub fn on_tick(&mut self, now: DateTime<Utc>) -> Vec<TrackerEvent> {
+    pub fn on_tick(&mut self, now: Timestamp) -> Vec<TrackerEvent> {
         if self.state != DeviceState::Conversing || self.turn_in_flight {
             return Vec::new();
         }
-        let timeout = Duration::seconds(self.cfg.idle_timeout_secs as i64);
+        let timeout = SignedDuration::from_secs(self.cfg.idle_timeout_secs as i64);
         match self.last_activity {
-            Some(last) if now - last >= timeout => self.end(),
+            Some(last) if last.duration_until(now) >= timeout => self.end(),
             _ => Vec::new(),
         }
     }
@@ -196,13 +196,12 @@ impl ConversationTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
-    fn t0() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 12, 28, 9, 0, 0).unwrap()
+    fn t0() -> Timestamp {
+        "2026-12-28T09:00:00Z".parse().unwrap()
     }
-    fn secs(n: i64) -> Duration {
-        Duration::seconds(n)
+    fn secs(n: i64) -> SignedDuration {
+        SignedDuration::from_secs(n)
     }
     fn cfg() -> ConverseConfig {
         ConverseConfig {
@@ -210,7 +209,7 @@ mod tests {
             ..ConverseConfig::default()
         }
     }
-    fn utt(text: &str, live: bool, at: DateTime<Utc>) -> Utterance {
+    fn utt(text: &str, live: bool, at: Timestamp) -> Utterance {
         Utterance {
             segment: "seg".into(),
             started_at: at,
@@ -382,7 +381,7 @@ mod tests {
     fn echo_window_drops_own_voice() {
         let mut t = woken();
         t.on_reply_audio(t0(), 48_000);
-        let ms = |n: i64| t0() + Duration::milliseconds(n);
+        let ms = |n: i64| t0() + SignedDuration::from_millis(n);
         assert!(
             t.on_utterance(t0() + secs(5), utt("こんにちは", true, ms(2000)))
                 .is_empty()

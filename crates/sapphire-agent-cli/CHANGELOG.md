@@ -10,6 +10,46 @@ Changes up to `0.8.0`, when this crate was a binary of its own, are recorded in
 
 ## [Unreleased]
 
+## [0.16.1](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-cli-v0.16.0...sapphire-agent-cli-v0.16.1) - 2026-12-25
+
+
+
+## [0.16.0](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-cli-v0.15.3...sapphire-agent-cli-v0.16.0) - 2026-12-18
+
+
+
+## [0.15.3](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-cli-v0.15.2...sapphire-agent-cli-v0.15.3) - 2026-12-10
+
+
+
+## [0.15.2](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-cli-v0.15.1...sapphire-agent-cli-v0.15.2) - 2026-12-08
+
+
+
+## [0.15.1](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-cli-v0.15.0...sapphire-agent-cli-v0.15.1) - 2026-12-08
+
+
+
+## [0.15.0](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-cli-v0.14.0...sapphire-agent-cli-v0.15.0) - 2026-12-06
+
+### Added
+
+- [**breaking**] *(workspace)* Sync and embed without the Sapphire Bridge
+
+
+
+## [0.14.0](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-cli-v0.13.1...sapphire-agent-cli-v0.14.0) - 2026-11-20
+
+### Added
+
+- *(config)* Add ToolGroup and the session/permission profile types
+
+### Changed
+
+- Times are jiff's, not chrono's (RUSTSEC-2026-0543)
+
+
+
 ## [0.13.1](https://github.com/sapphire-turtle/sapphire-agent/compare/sapphire-agent-cli-v0.13.0...sapphire-agent-cli-v0.13.1) - 2026-11-09
 
 

@@ -639,6 +639,8 @@ impl ClientShellStart {
     pub fn new() -> Self {
         Self {
             spec: ToolSpec {
+                kind: ToolKind::Execute,
+                group: None,
                 name: "shell_start".into(),
                 description: format!(
                     "Start a long-running command on the machine the connected \
@@ -650,7 +652,9 @@ impl ClientShellStart {
                     A session may hold at most {MAX_TERMINALS_PER_SESSION} terminals at \
                     once; starting one more than that is refused, naming the handles \
                     already held, until one is freed. \
-                    To be told when a command finishes, use shell with background instead."
+                    To be told when a command finishes, use shell with background instead. \
+                    The turn does not end while such a background command runs, so start one \
+                    that never exits on its own with shell_start."
                 )
                 .into(),
                 input_schema: json!({
@@ -685,10 +689,6 @@ impl Default for ClientShellStart {
 
 #[async_trait]
 impl Tool for ClientShellStart {
-    fn kind(&self) -> ToolKind {
-        ToolKind::Execute
-    }
-
     fn spec(&self) -> &ToolSpec {
         &self.spec
     }
@@ -763,6 +763,8 @@ impl ClientShellOutput {
     pub fn new() -> Self {
         Self {
             spec: ToolSpec {
+                kind: ToolKind::Read,
+                group: None,
                 name: "shell_output".into(),
                 description: "Check on a command started with shell_start (or left \
                     running by a shell call that timed out): its output so far, \
@@ -793,10 +795,6 @@ impl Default for ClientShellOutput {
 
 #[async_trait]
 impl Tool for ClientShellOutput {
-    fn kind(&self) -> ToolKind {
-        ToolKind::Read
-    }
-
     fn spec(&self) -> &ToolSpec {
         &self.spec
     }
@@ -855,6 +853,8 @@ impl ClientShellKill {
     pub fn new() -> Self {
         Self {
             spec: ToolSpec {
+                kind: ToolKind::Execute,
+                group: None,
                 name: "shell_kill".into(),
                 description: format!(
                     "Stop a command started with shell_start (or left \
@@ -886,10 +886,6 @@ impl Default for ClientShellKill {
 
 #[async_trait]
 impl Tool for ClientShellKill {
-    fn kind(&self) -> ToolKind {
-        ToolKind::Execute
-    }
-
     fn spec(&self) -> &ToolSpec {
         &self.spec
     }
@@ -997,6 +993,14 @@ mod tests {
             spec.spec()
                 .description
                 .contains("To be told when a command finishes, use shell with background instead."),
+            "{}",
+            spec.spec().description
+        );
+        assert!(
+            spec.spec().description.contains(
+                "The turn does not end while such a background command runs, so start one \
+                 that never exits on its own with shell_start."
+            ),
             "{}",
             spec.spec().description
         );

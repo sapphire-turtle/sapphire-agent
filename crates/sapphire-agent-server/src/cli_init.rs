@@ -57,6 +57,18 @@ const TEMPLATES: &[(&str, &str)] = &[
         "autonomous/example-autonomous.md",
         include_str!("../templates/workspace/example-autonomous.md"),
     ),
+    (
+        "timer/pomodoro.md",
+        include_str!("../templates/workspace/timer-pomodoro.md"),
+    ),
+    (
+        "random/coin.md",
+        include_str!("../templates/workspace/random-coin.md"),
+    ),
+    (
+        "random/dice.md",
+        include_str!("../templates/workspace/random-dice.md"),
+    ),
 ];
 
 /// Directories created empty. The periodic-log writers fill them at their own
@@ -199,7 +211,43 @@ mod tests {
         "agents/example-reviewer.md",
         "heartbeat/example-morning.md",
         "autonomous/example-autonomous.md",
+        "timer/pomodoro.md",
+        "random/coin.md",
+        "random/dice.md",
     ];
+
+    /// The shipped preset is one the timer can start.
+    #[test]
+    fn the_pomodoro_preset_parses() {
+        let body = TEMPLATES
+            .iter()
+            .find(|(rel, _)| *rel == "timer/pomodoro.md")
+            .map(|(_, body)| *body)
+            .expect("timer/pomodoro.md is shipped");
+        let preset = crate::timer_config::parse_definition("pomodoro", body).unwrap();
+        assert_eq!(preset.cycles, 4);
+        assert_eq!(preset.steps.len(), 2);
+    }
+
+    /// The shipped random presets are ones `random_pick` can draw from.
+    #[test]
+    fn the_random_presets_parse() {
+        let parse = |name: &str| {
+            let rel = format!("random/{name}.md");
+            let body = TEMPLATES
+                .iter()
+                .find(|(r, _)| *r == rel)
+                .map(|(_, body)| *body)
+                .unwrap_or_else(|| panic!("{rel} is shipped"));
+            crate::random_config::parse_definition(name, body).unwrap()
+        };
+        let coin = parse("coin");
+        assert_eq!(coin.pool.choices.len(), 2);
+        assert!(!coin.pool.unique);
+        let dice = parse("dice");
+        assert_eq!(dice.pool.choices, vec!["1", "2", "3", "4", "5", "6"]);
+        assert!(!dice.pool.unique);
+    }
 
     #[test]
     fn a_fresh_directory_gets_every_workspace_file() {
@@ -371,7 +419,15 @@ mod tests {
 
         let ws = crate::workspace::Workspace::new(d.path().to_path_buf(), digest);
         let prompt = ws
-            .build_system_prompt(None, 4, &["default".to_string()], None, None)
+            .build_system_prompt(
+                None,
+                4,
+                &[crate::config::NamespaceInfo::new("default")],
+                None,
+                None,
+                None,
+                false,
+            )
             .await;
 
         for heading in [

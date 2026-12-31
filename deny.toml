@@ -15,11 +15,31 @@ all-features = true
 
 [advisories]
 yanked = "warn"
+# An ignore whose crate never reaches the report is allowed to sit unused.
+#
+# `unmaintained` defaults to the "workspace" scope: it only fails an advisory
+# that applies to a direct dependency of a workspace member. The entries below
+# name *unmaintained* advisories on crates that arrive transitively, so they
+# never error and never register a hit; at the default `"warn"` each is then
+# reported `advisory-not-detected`. Those are warnings, and the exit code comes
+# from error-severity diagnostics alone, so they do not fail the run. This line
+# silences the noise — it is not what made the scheduled run red.
+#
+# Two costs, stated. `allow` also silences `yanked-not-detected`, the same
+# "nothing matched" report for a yanked entry. And `advisory-withdrawn` only
+# fires inside the scope filter, so under the default scope a withdrawal of one
+# of the advisories below passes silently; the only signal left is
+# `unknown-advisory`, when an ID leaves the database. Setting
+# `unmaintained = "transitive"` instead keeps every entry load-bearing and
+# restores both signals — the series template chose `allow` for consistency.
+unused-ignored-advisory = "allow"
+
 # Each ignore must have a reason field so the next contributor can judge
 # whether the entry is still load-bearing. Re-evaluate when the upstream
 # dep moves off the flagged package, or when a more severe advisory is
 # filed.
 ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained. The app's own code uses jiff; chrono remains only through dependencies that require it: rmcp 3 (and schemars `chrono04`), a2a-lf, oauth2, reedline and serde_with; sapphire-agent-server itself only to hand the `cron` crate its schedules and a2a-lf its message timestamps. Drop when they move off chrono." },
     # --- unmaintained (no vulnerability) ---
     # The bincode (RUSTSEC-2025-0141) and encoding (RUSTSEC-2021-0153) entries
     # are gone: both reached us through lance, which left the graph when
@@ -28,6 +48,13 @@ ignore = [
     # went the same way when the desktop moved to bevy 0.20, and came back
     # with bevy_vrm1 (the companion's VRM renderer), which uses it for macros.
     { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained (author-declared, no vulnerability); a compile-time macro crate reached only via bevy_vrm1 0.11. No safe upgrade; drop once bevy_vrm1 moves to pastey or similar." },
+
+    # --- unmaintained, reached only through telers ---
+    # backoff is used by telers' retry/dispatcher helpers, which our channel
+    # does not use (it calls Bot::send directly). backoff also pulls instant.
+    # Drop both when telers moves off these dependencies.
+    { id = "RUSTSEC-2025-0012", reason = "backoff is unmaintained (no vulnerability); reached only via telers' retry/dispatcher helpers, which TelegramChannel does not use (it calls Bot::send directly)." },
+    { id = "RUSTSEC-2024-0384", reason = "instant is unmaintained (no vulnerability); transitive via telers → backoff 0.4.0." },
 
     # --- unmaintained, reached only through the bevy/egui text stack ---
     # ttf-parser is unmaintained upstream (author-declared). It reaches us via
@@ -66,29 +93,6 @@ ignore = [
     # Updated past the advisory in the same commit as this note; kept as a
     # marker in case the wayland stack pins back down.
     # Drop these once wayland-scanner moves off the affected quick-xml range.
-
-    # --- unmaintained, reached only through matrix-sdk ---
-    # The 0.16 entries (bitmaps, proc-macro-error2) left the graph with
-    # matrix-sdk 0.19. anymap2 is still a direct dependency of matrix-sdk
-    # itself; RustSec lists no safe upgrade. Re-check on the next bump.
-    { id = "RUSTSEC-2026-0319", reason = "anymap2 is unmaintained; a direct dependency of matrix-sdk 0.19. No safe upgrade." },
-
-    # --- libsqlite3-sys 0.38 pinned by matrix-sdk-sqlite (#392) ---
-    # Fixed in libsqlite3-sys 0.39.0 (bundled SQLite), but matrix-sdk-sqlite
-    # 0.19.1 (latest) requires rusqlite 0.40, which requires libsqlite3-sys
-    # 0.38. Only a process that opens a database (and its -wal) a less trusted
-    # party could have written is exposed; matrix-sdk opens just its own store
-    # under the agent's state_dir (channel/matrix.rs). Drop this once
-    # matrix-sdk-sqlite moves to rusqlite >= 0.41.
-    { id = "RUSTSEC-2026-0459", reason = "bundled SQLite in libsqlite3-sys 0.38 (CVE-2026-119375); transitive via matrix-sdk-sqlite 0.19.1 → rusqlite 0.40. Only matrix-sdk's own store under state_dir is opened. Drop once matrix-sdk-sqlite moves to rusqlite >= 0.41 (#392)." },
-
-    # --- ruzstd 0.8 pinned by bevy (desktop only) ---
-    # Fixed in ruzstd 0.9.1, but bevy_image requires ^0.8 — still so in bevy
-    # 0.20 — and bevy_egui turns on its `zstd_rust` feature whenever
-    # rendering is on, so it cannot be dropped. It decodes zstd-compressed
-    # KTX2 textures, and the desktop client loads no such assets, let alone
-    # untrusted ones. Drop this when bevy_image takes ruzstd 0.9.
-    { id = "RUSTSEC-2026-0344", reason = "ruzstd decompression bomb; reached only via the desktop's bevy_image, which pins ^0.8 through bevy 0.20 (KTX2 textures, none loaded)." },
 ]
 
 [licenses]

@@ -14,6 +14,62 @@ and predate any user-facing release of this binary.
 
 ## [Unreleased]
 
+## [0.16.1](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.16.0...v0.16.1) - 2026-12-25
+
+### Other
+
+- Update Cargo.lock dependencies
+
+
+
+## [0.16.0](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.15.3...v0.16.0) - 2026-12-18
+
+### Other
+
+- Update Cargo.lock dependencies
+
+
+
+## [0.15.3](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.15.2...v0.15.3) - 2026-12-10
+
+
+
+## [0.15.2](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.15.1...v0.15.2) - 2026-12-08
+
+### Other
+
+- Update Cargo.lock dependencies
+
+
+
+## [0.15.1](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.15.0...v0.15.1) - 2026-12-08
+
+### Other
+
+- Update Cargo.lock dependencies
+
+
+
+## [0.15.0](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.14.0...v0.15.0) - 2026-12-06
+
+### Other
+
+- Update Cargo.lock dependencies
+
+
+
+## [0.14.0](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.13.1...v0.14.0) - 2026-11-20
+
+### Changed
+
+- Times are jiff's, not chrono's (RUSTSEC-2026-0543)
+
+
+
+### Changed
+
+- sapphire-framework 0.29, corundum-framework 0.13.
+
 ## [0.13.1](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.13.0...v0.13.1) - 2026-11-09
 
 ### Added

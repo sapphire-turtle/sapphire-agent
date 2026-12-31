@@ -15,7 +15,10 @@
 //! - **Background work with no delivery target** — the daily, weekly and
 //!   monthly logs, memory compaction, autonomous sessions — runs on the
 //!   workspace's primary device, which the framework elects for exactly this
-//!   (#182): [`Placement::runs_background`].
+//!   (#182): [`Placement::runs_background`]. The workspace config's
+//!   `[placement] background_device` moves it to that device, primary or not, and an
+//!   autonomous task that names a `device:` runs there instead:
+//!   [`runs_background_task`], [`background_device`].
 //!
 //! A host whose workspace is not synced is the only writer there is, and
 //! runs everything, as before.
@@ -30,12 +33,11 @@ use sha2::{Digest, Sha256};
 use tracing::warn;
 
 use sapphire_framework::server::SyncRuntime;
-use sapphire_framework_bridge_client::BridgeClient;
 
 /// The directory of claim files, relative to the workspace root.
 pub const CLAIMS_DIR: &str = ".sapphire-agent/hosts";
 
-/// A device of the workgroup.
+/// A device of the workspace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
     pub id: GrainId,
@@ -58,11 +60,17 @@ pub enum Role {
     Alone,
     /// The workspace is synced with other hosts.
     Member {
-        /// This host, once the bridge has said who it is.
+        /// This host, once its node takes part in the workspace's ledger.
         me: Option<Device>,
         /// Whether this host is the workspace's primary device.
         primary: bool,
-        /// The workgroup's live devices, this host included.
+        /// The workspace's primary device, when the ledger named one and
+        /// that device is still in `peers`. `None` covers three states the
+        /// enum cannot tell apart — no primary elected yet, the ledger read
+        /// failed, or the elected primary's row is gone — so a caller that
+        /// reports it must not claim which one it was (#484).
+        primary_device: Option<Device>,
+        /// The workspace's live devices, this host included.
         peers: Vec<Device>,
     },
 }
@@ -70,37 +78,39 @@ pub enum Role {
 /// Asks the framework where this host stands.
 pub struct Placement {
     synced: Option<Synced>,
+    /// What [`Placement::role`] answers without asking anything, for the
+    /// test seam of [`Placement::for_test_role`]. `None` on every host
+    /// built by `alone` or `synced`, whose role the runtime decides.
+    fixed: Option<Role>,
+    /// The `placement.background_device` [`Placement::background_device`] answers
+    /// for a placement built by `for_test_role`, which has no workspace.
+    fixed_device: Option<String>,
+    /// The `placement.background_device` the primary last warned names no device, so
+    /// a typo is reported once, not every tick.
+    warned_device: std::sync::Mutex<Option<String>>,
 }
 
 struct Synced {
     runtime: Arc<SyncRuntime>,
-    /// This host's own connection to the bridge, for who is who. Opened on
-    /// first use and again after the bridge restarts.
-    bridge: tokio::sync::Mutex<Option<Arc<BridgeClient>>>,
     root: PathBuf,
-}
-
-impl Synced {
-    /// The bridge, connecting to it when there is no live connection.
-    async fn bridge(&self) -> Option<Arc<BridgeClient>> {
-        let mut bridge = self.bridge.lock().await;
-        if let Some(live) = bridge.as_ref().filter(|b| !b.is_closed()) {
-            return Some(Arc::clone(live));
-        }
-        let connected =
-            BridgeClient::connect_running(crate::APP_CTX.app_name, crate::app_server::VERSION)
-                .await
-                .ok()
-                .map(Arc::new);
-        bridge.clone_from(&connected);
-        connected
-    }
+    /// The workspace sync id failure [`Placement::role`] last logged, so an
+    /// unresolvable id is reported once per distinct cause, not on every tick.
+    warned_sync_id: std::sync::Mutex<Option<String>>,
+    /// The device-ledger read failure [`Placement::role`] last logged, for the
+    /// same reason: a corrupt or unreadable ledger must not repeat a line on
+    /// every tick.
+    warned_ledger: std::sync::Mutex<Option<String>>,
 }
 
 impl Placement {
     /// A host with no sync: it runs everything.
     pub fn alone() -> Arc<Placement> {
-        Arc::new(Placement { synced: None })
+        Arc::new(Placement {
+            synced: None,
+            fixed: None,
+            fixed_device: None,
+            warned_device: Default::default(),
+        })
     }
 
     /// A host whose workspace `root` may be synced through `runtime`.
@@ -108,63 +118,256 @@ impl Placement {
         Arc::new(Placement {
             synced: Some(Synced {
                 runtime,
-                bridge: tokio::sync::Mutex::new(None),
                 root,
+                warned_sync_id: Default::default(),
+                warned_ledger: Default::default(),
             }),
+            fixed: None,
+            fixed_device: None,
+            warned_device: Default::default(),
         })
     }
 
-    /// This host's role now. Asks the bridge each time: sync can be turned
+    /// A host whose role is always `fixed`, with no sync runtime behind it.
+    ///
+    /// Tests only: a test that wants a secondary host would otherwise have
+    /// to stand up a real `SyncRuntime`, a device ledger and an election to
+    /// get one, which says nothing more about the code under test than the
+    /// role it hands back. The production path is untouched — `role` still
+    /// asks the runtime for every host built by [`Placement::alone`] or
+    /// [`Placement::synced`].
+    #[cfg(test)]
+    pub(crate) fn for_test_role(fixed: Role) -> Arc<Placement> {
+        Arc::new(Placement {
+            synced: None,
+            fixed: Some(fixed),
+            fixed_device: None,
+            warned_device: Default::default(),
+        })
+    }
+
+    /// [`Placement::for_test_role`] with `placement.background_device` set to `device`.
+    #[cfg(test)]
+    pub(crate) fn for_test_background(fixed: Role, device: &str) -> Arc<Placement> {
+        Arc::new(Placement {
+            synced: None,
+            fixed: Some(fixed),
+            fixed_device: Some(device.to_owned()),
+            warned_device: Default::default(),
+        })
+    }
+
+    /// The workspace config's `placement.background_device`, read now.
+    ///
+    /// Read from the synced file on every call rather than from the config
+    /// loaded at startup: a change that syncs in from another host takes
+    /// effect at once, so hosts do not act on different values until each
+    /// is restarted. A host-local config cannot set it
+    /// (`config_layer::WORKSPACE_ONLY_PATHS`).
+    pub fn background_device(&self) -> Option<String> {
+        if self.fixed.is_some() {
+            return self.fixed_device.clone();
+        }
+        background_device(&self.synced.as_ref()?.root)
+    }
+
+    /// This host's role now. Asks the sync runtime each time: sync can be turned
     /// on or off, and the primary re-elected, while the agent runs.
     pub async fn role(&self) -> Role {
+        if let Some(fixed) = &self.fixed {
+            return fixed.clone();
+        }
         let Some(s) = &self.synced else {
             return Role::Alone;
         };
-        // `status` also refreshes the roles `is_primary` reads.
-        let status = s.runtime.status(&s.root).await;
-        let (true, Some(workspace_id)) = (status.enabled, status.workspace_id) else {
+        // A lookup, not `status`: that one also reads the device ledger,
+        // locks the replica and asks the live-peer table, and this runs
+        // on every tick. The ledger is read once, below.
+        //
+        // The identity is the file the runtime writes when sync is enabled, so
+        // this takes no lock and reads no ledger. A missing id file is not an
+        // error — `sync_id` mints and writes one — so on a host with the
+        // marker dir but no id file this writes that file once and then reads
+        // it; the minted id is not in the membership table, so the host is
+        // still alone. A missing or unreadable id means this workspace is not
+        // synced here, which is the answer `status` gave for a workspace that
+        // was never enabled. The case where the two differ is an id file that
+        // cannot be read while sync is still enabled — corrupt, or unreadable
+        // for any other reason: `status` took the id from its in-memory map
+        // and kept the host a Member, whereas this mints a fresh id that is
+        // not in the membership table and so runs the background work alone,
+        // until sync is enabled again.
+        let workspace_id =
+            match sapphire_framework::server::sync::sync_id(crate::APP_CTX.app_name, &s.root) {
+                Ok(id) => id,
+                // Not synced here, or the id file is unreadable. Either way this
+                // host is alone, which is what it acts on. Logged once per
+                // distinct cause: `role` runs on every tick, and a corrupt id
+                // file would otherwise demote this host to Alone forever with
+                // either no trace or the same line every 30 seconds.
+                Err(e) => {
+                    Self::warn_sync_id_failure(s, &format!("{e:#}"));
+                    return Role::Alone;
+                }
+            };
+        // The runtime's membership table knows whether this host was admitted
+        // at all; a workspace enabled and then disabled keeps its id file, so
+        // that table is what says "alone" here.
+        if s.runtime.node().me(workspace_id).is_none() {
             return Role::Alone;
-        };
-        let primary = s.runtime.is_primary(workspace_id).await;
-        let bridge = s.bridge().await;
-        let answers = match &bridge {
-            Some(bridge) => Some((bridge.status().await, bridge.peers().await)),
-            None => None,
-        };
-        let (me, peers) = match answers {
-            Some((Ok(st), Ok(p))) => {
-                let peers: Vec<Device> = p
-                    .peers
+        }
+        // The workspace's ledger, as this server's node knows it. One
+        // call answers both who this host is and who the primary is; a
+        // failed read falls back to the runtime's in-memory elected
+        // roles, so a corrupt ledger demotes nobody silently (#437 I2).
+        let ledger = s.runtime.peers(workspace_id);
+        let (peers, primary_id) = match &ledger {
+            Ok(p) => (
+                p.peers
                     .iter()
                     .map(|d| Device {
                         id: d.device_id,
                         name: d.name.clone(),
                     })
-                    .collect();
-                // The bridge names this host by its node id; the device list
-                // carries each device's, which is how the two meet.
-                let me = p
-                    .peers
-                    .iter()
-                    .find(|d| d.node_id == st.node_id)
-                    .map(|d| Device {
-                        id: d.device_id,
-                        name: d.name.clone(),
-                    });
-                (me, peers)
+                    .collect::<Vec<_>>(),
+                p.roles_for(workspace_id).and_then(|r| r.primary),
+            ),
+            Err(e) => {
+                Self::warn_ledger_failure(s, &format!("{e:#}"));
+                // No retry: an empty peer list cannot name a primary
+                // anyway, and the in-memory fallback below is the
+                // recovery the comment promises.
+                (Vec::new(), None)
             }
-            _ => (None, Vec::new()),
         };
-        Role::Member { me, primary, peers }
+        let me = s
+            .runtime
+            .this_device(workspace_id)
+            .and_then(|id| peers.iter().find(|d| d.id == id).cloned());
+        let primary = match primary_id {
+            Some(id) => me.as_ref().is_some_and(|m| m.id == id),
+            // The ledger read failed: fall back to the runtime's
+            // in-memory election, which is what runs_background used.
+            None if ledger.is_err() => s.runtime.is_primary(workspace_id),
+            None => false,
+        };
+        let primary_device = primary_id.and_then(|id| peers.iter().find(|d| d.id == id).cloned());
+        Role::Member {
+            me,
+            primary,
+            primary_device,
+            peers,
+        }
     }
 
     /// Whether this host runs the work that must happen once and has no
-    /// delivery target: alone, or the primary device.
+    /// delivery target: alone, the workspace's `placement.background_device`, or —
+    /// when that is unset — the primary device.
     pub async fn runs_background(&self) -> bool {
-        match self.role().await {
-            Role::Alone => true,
-            Role::Member { primary, .. } => primary,
+        let role = self.role().await;
+        let device = self.background_device();
+        self.warn_unplaced(device.as_deref(), &role);
+        runs_background_task(device.as_deref(), &role)
+    }
+
+    /// Log an unresolvable workspace sync id once per distinct cause.
+    ///
+    /// [`Placement::role`] runs on every autonomous tick, every heartbeat check
+    /// and every claim-keeper pass, so an unlogged failure would be silent and
+    /// an unguarded one would repeat the same line forever.
+    ///
+    /// The guard is never re-armed by a later success: it remembers the last
+    /// cause logged, so a cause that returns after a working tick is not
+    /// logged again, and an A-B-A cycle logs twice, not three times. That is
+    /// deliberate — the point is to stop a *standing* failure repeating, not to
+    /// count occurrences.
+    fn warn_sync_id_failure(s: &Synced, cause: &str) {
+        let Ok(mut warned) = s.warned_sync_id.lock() else {
+            return;
+        };
+        if warned.as_deref() != Some(cause) {
+            warn!("placement: cannot resolve the workspace sync id: {cause}");
+            *warned = Some(cause.to_owned());
         }
+    }
+
+    /// Log a device-ledger read failure once per distinct cause.
+    ///
+    /// The same reasoning as [`Placement::warn_sync_id_failure`], including its
+    /// no-re-arm semantics: `role` runs on every autonomous tick, every
+    /// heartbeat check and every claim-keeper pass, so a corrupt or unreadable
+    /// ledger would otherwise repeat this line forever. The fallback below it —
+    /// an empty peer list, then the runtime's in-memory election — is the
+    /// recovery, so nothing is lost by staying quiet between distinct causes.
+    fn warn_ledger_failure(s: &Synced, cause: &str) {
+        let Ok(mut warned) = s.warned_ledger.lock() else {
+            return;
+        };
+        if warned.as_deref() != Some(cause) {
+            warn!("placement: cannot read the device ledger: {cause}");
+            *warned = Some(cause.to_owned());
+        }
+    }
+
+    /// On the primary, warn once per value when `placement.background_device` names
+    /// no device of the workspace: no host runs the background work then.
+    pub fn warn_unplaced(&self, device: Option<&str>, role: &Role) {
+        let Role::Member {
+            primary: true,
+            peers,
+            ..
+        } = role
+        else {
+            return;
+        };
+        let Ok(mut warned) = self.warned_device.lock() else {
+            return;
+        };
+        match device {
+            Some(sel) if !peers.is_empty() && !peers.iter().any(|p| p.is(sel)) => {
+                if warned.as_deref() != Some(sel) {
+                    warn!(
+                        "placement: placement.background_device '{sel}' is not a device of this workspace; \
+                         no host runs the background work"
+                    );
+                    *warned = Some(sel.to_owned());
+                }
+            }
+            _ => *warned = None,
+        }
+    }
+}
+
+/// `placement.background_device` from the workspace config under `root`, if set.
+///
+/// A missing or malformed file is no device: the startup load already
+/// warns about a malformed one, and every host falls back to the primary
+/// alike.
+pub fn background_device(root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(crate::config::workspace_config_path(root)).ok()?;
+    let doc: toml::Value = toml::from_str(&text).ok()?;
+    let device = doc
+        .get("placement")?
+        .get("background_device")?
+        .as_str()?
+        .trim();
+    (!device.is_empty()).then(|| device.to_owned())
+}
+
+/// Whether this host runs background work placed on `device` — an
+/// autonomous task's `device:`, else the workspace's `placement.background_device` —
+/// given its `role`.
+///
+/// Work placed on a device runs on that device, primary or not: the tools
+/// and channels it needs may be set up on that host only. While that
+/// device is down, nobody runs it. Work placed nowhere runs on the
+/// primary. A host whose own device is not known yet runs no placed
+/// work, since it cannot tell whether the work is its own.
+pub fn runs_background_task(device: Option<&str>, role: &Role) -> bool {
+    match (role, device) {
+        (Role::Alone, _) => true,
+        (Role::Member { primary, .. }, None) => *primary,
+        (Role::Member { me, .. }, Some(selector)) => me.as_ref().is_some_and(|m| m.is(selector)),
     }
 }
 
@@ -188,8 +391,8 @@ pub struct HostView<'a> {
     pub role: &'a Role,
     /// The rooms this host's channels serve (`seed_routing_from_config`).
     pub local_rooms: &'a HashMap<String, String>,
-    /// Whether one of this host's channels lists no rooms — a Discord bot
-    /// with no `channel_ids` listens everywhere it can see.
+    /// Whether one of this host's channels has an empty `rooms` map and
+    /// listens everywhere it can see.
     pub local_catch_all: bool,
     /// The room a heartbeat with no target goes to on this host.
     pub default_room: Option<&'a str>,
@@ -197,6 +400,9 @@ pub struct HostView<'a> {
     pub claims: &'a [Claim],
     /// Whether the heartbeat's voice satellite is subscribed to this host.
     pub voice_here: bool,
+    /// The workspace's `placement.background_device`: where a heartbeat with no
+    /// target runs, in place of the primary.
+    pub background_device: Option<&'a str>,
 }
 
 /// Who runs a heartbeat.
@@ -217,14 +423,17 @@ pub enum Runner {
 /// | `device:` | that device |
 /// | `room_id:` | the host that serves the room |
 /// | `voice:` only | the host the satellite is subscribed to |
-/// | none | the primary, delivering to its default room |
+/// | none | the workspace's `placement.background_device`, else the primary, delivering to its default room |
 ///
 /// With both `room_id` and `voice`, the room's host runs it, and its voice
 /// fallback stays inside that host: whether the satellite is subscribed to
 /// another host is not visible from here, and falling back across hosts
 /// could deliver twice.
 pub fn heartbeat_runner(target: &HeartbeatTarget, view: &HostView<'_>) -> Runner {
-    let Role::Member { me, primary, peers } = view.role else {
+    let Role::Member {
+        me, primary, peers, ..
+    } = view.role
+    else {
         return Runner::Here;
     };
     let primary = *primary;
@@ -261,16 +470,24 @@ pub fn heartbeat_runner(target: &HeartbeatTarget, view: &HostView<'_>) -> Runner
             Runner::Elsewhere
         };
     }
-    if !primary {
+    // No target: the background device runs it, else the primary. Who
+    // reports that it cannot is the same host — it is the one that knows.
+    let (here, which) = match view.background_device {
+        Some(selector) => match me {
+            Some(me) => (me.is(selector), "the background device"),
+            None => return quiet_unless(primary, "this host's device is not known yet"),
+        },
+        None => (primary, "the primary device"),
+    };
+    if !here {
         return Runner::Elsewhere;
     }
     match view.default_room {
         Some(_) => Runner::Here,
-        None => Runner::Nobody(
-            "it names no target, and the primary device has no chat channel; give it a \
+        None => Runner::Nobody(format!(
+            "it names no target, and {which} has no chat channel; give it a \
              `room_id:` or a `device:`"
-                .to_owned(),
-        ),
+        )),
     }
 }
 
@@ -305,10 +522,10 @@ impl Claim {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimedChannel {
-    /// `matrix` or `discord`.
+    /// `matrix`, `discord`, or `telegram`.
     pub kind: String,
     /// Which account: the Matrix user id, or a fingerprint of the Discord
-    /// bot token (the token itself never leaves this host's config).
+    /// or Telegram bot token (the token itself never leaves this host's config).
     pub account: String,
     pub rooms: Vec<String>,
 }
@@ -320,14 +537,21 @@ pub fn local_channels(config: &crate::config::Config) -> Vec<ClaimedChannel> {
         out.push(ClaimedChannel {
             kind: "matrix".to_owned(),
             account: m.user_id.clone(),
-            rooms: m.room_ids.clone(),
+            rooms: m.rooms.iter().map(|r| r.room_id.clone()).collect(),
         });
     }
     if let Some(d) = &config.discord {
         out.push(ClaimedChannel {
             kind: "discord".to_owned(),
             account: token_fingerprint(&d.bot_token),
-            rooms: d.channel_ids.clone(),
+            rooms: d.rooms.iter().map(|r| r.room_id.clone()).collect(),
+        });
+    }
+    if let Some(t) = &config.telegram {
+        out.push(ClaimedChannel {
+            kind: "telegram".to_owned(),
+            account: token_fingerprint(&t.bot_token),
+            rooms: t.rooms.iter().map(|r| r.room_id.clone()).collect(),
         });
     }
     out
@@ -343,7 +567,7 @@ fn token_fingerprint(token: &str) -> String {
 
 const CLAIM_HEADER: &str = "\
 # Written by sapphire-agent: the chat channels this host serves, so the other
-# hosts of the workgroup know where a heartbeat for one of these rooms runs.
+# hosts of the workspace know where a heartbeat for one of these rooms runs.
 # Holds no credentials. Rewritten whenever this host's channels change.
 ";
 
@@ -433,7 +657,7 @@ pub fn shared_accounts<'a>(
 
 /// Keep this host's claim current, and warn once about a shared account.
 ///
-/// Runs every 30 seconds: the role is only known once the bridge answers,
+/// Runs every 30 seconds: the role is only known once the node has joined,
 /// and sync can be enabled after the agent starts.
 pub fn spawn_claim_keeper(
     placement: Arc<Placement>,
@@ -477,12 +701,39 @@ pub fn spawn_claim_keeper(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::capture_warnings_async;
 
     fn dev(name: &str) -> Device {
         Device {
             id: GrainId::random(),
             name: name.to_owned(),
         }
+    }
+
+    /// A task pinned by `device:` runs on that device whether or not it
+    /// is the primary, and nowhere else; an unpinned one on the primary.
+    #[test]
+    fn a_pinned_background_task_runs_on_its_device_only() {
+        let desk = dev("desk");
+        let laptop = dev("laptop");
+        let member = |me: Option<&Device>, primary: bool| Role::Member {
+            me: me.cloned(),
+            primary,
+            primary_device: None,
+            peers: vec![desk.clone(), laptop.clone()],
+        };
+        let secondary = member(Some(&desk), false);
+        let primary = member(Some(&laptop), true);
+        let id = desk.id.to_string();
+
+        assert!(runs_background_task(Some("desk"), &secondary));
+        assert!(runs_background_task(Some(&id), &secondary), "by id too");
+        assert!(!runs_background_task(None, &secondary));
+        assert!(!runs_background_task(Some("desk"), &primary));
+        assert!(runs_background_task(None, &primary));
+        assert!(!runs_background_task(Some("desk"), &member(None, true)));
+        assert!(runs_background_task(Some("desk"), &Role::Alone));
+        assert!(runs_background_task(None, &Role::Alone));
     }
 
     fn claim(d: &Device, rooms: &[&str]) -> Claim {
@@ -519,6 +770,14 @@ mod tests {
         }
 
         fn runners(&self, target: &HeartbeatTarget) -> Vec<(String, Runner)> {
+            self.runners_with(target, None)
+        }
+
+        fn runners_with(
+            &self,
+            target: &HeartbeatTarget,
+            background_device: Option<&str>,
+        ) -> Vec<(String, Runner)> {
             let peers = vec![self.desk.clone(), self.laptop.clone()];
             [
                 (&self.desk, true, "!desk", false),
@@ -529,6 +788,7 @@ mod tests {
                 let role = Role::Member {
                     me: Some(me.clone()),
                     primary,
+                    primary_device: None,
                     peers: peers.clone(),
                 };
                 let local: HashMap<String, String> =
@@ -540,6 +800,7 @@ mod tests {
                     default_room: Some(room),
                     claims: &self.claims,
                     voice_here,
+                    background_device,
                 };
                 (me.name.clone(), heartbeat_runner(target, &view))
             })
@@ -615,6 +876,69 @@ mod tests {
         assert_eq!(w.the_one_runner(&HeartbeatTarget::default()), "desk");
     }
 
+    /// With `placement.background_device` set, a heartbeat with no target
+    /// runs there instead of on the primary; a target still wins.
+    #[test]
+    fn a_heartbeat_with_no_target_runs_on_the_background_device() {
+        let w = World::new();
+        let here = |t: &HeartbeatTarget| -> Vec<String> {
+            w.runners_with(t, Some("laptop"))
+                .into_iter()
+                .filter(|(_, r)| *r == Runner::Here)
+                .map(|(n, _)| n)
+                .collect()
+        };
+        assert_eq!(here(&HeartbeatTarget::default()), vec!["laptop"]);
+        let room = HeartbeatTarget {
+            room_id: Some("!desk".into()),
+            ..Default::default()
+        };
+        assert_eq!(here(&room), vec!["desk"], "a target still wins");
+        // A device that is no host runs it nowhere; nobody else steps in.
+        assert!(
+            w.runners_with(&HeartbeatTarget::default(), Some("gone"))
+                .iter()
+                .all(|(_, r)| *r == Runner::Elsewhere)
+        );
+    }
+
+    /// `placement.background_device` comes from the workspace config file.
+    #[test]
+    fn the_background_device_is_read_from_the_workspace_config() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(background_device(d.path()), None, "no file");
+        let path = crate::config::workspace_config_path(d.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "[placement]\nbackground_device = \"spph12\"\n").unwrap();
+        assert_eq!(background_device(d.path()).as_deref(), Some("spph12"));
+        std::fs::write(&path, "[placement]\nbackground_device = \"  \"\n").unwrap();
+        assert_eq!(background_device(d.path()), None, "blank is unset");
+        std::fs::write(&path, "[placement\n").unwrap();
+        assert_eq!(background_device(d.path()), None, "malformed is unset");
+    }
+
+    /// The background device runs background work though it is not the
+    /// primary, and the primary then does not.
+    #[tokio::test]
+    async fn runs_background_follows_the_background_device() {
+        let desk = dev("desk");
+        let laptop = dev("laptop");
+        let role = |me: &Device, primary: bool| Role::Member {
+            me: Some(me.clone()),
+            primary,
+            primary_device: None,
+            peers: vec![desk.clone(), laptop.clone()],
+        };
+        let on = |r: Role| Placement::for_test_background(r, "laptop");
+        assert!(on(role(&laptop, false)).runs_background().await);
+        assert!(!on(role(&desk, true)).runs_background().await);
+        assert!(
+            Placement::for_test_role(role(&desk, true))
+                .runs_background()
+                .await
+        );
+    }
+
     #[test]
     fn a_room_nobody_serves_is_reported_once_by_the_primary() {
         let w = World::new();
@@ -647,6 +971,7 @@ mod tests {
         let role = Role::Member {
             me: Some(w.laptop.clone()),
             primary: false,
+            primary_device: None,
             peers,
         };
         let local = HashMap::new();
@@ -657,6 +982,7 @@ mod tests {
             default_room: None,
             claims: &w.claims,
             voice_here: false,
+            background_device: None,
         };
         let unlisted = HeartbeatTarget {
             room_id: Some("98765".into()),
@@ -684,6 +1010,7 @@ mod tests {
             default_room: None,
             claims: &[],
             voice_here: false,
+            background_device: None,
         };
         for t in [
             HeartbeatTarget::default(),
@@ -704,12 +1031,12 @@ mod tests {
     fn a_claim_round_trips_and_holds_no_token() {
         let tmp = tempfile::tempdir().unwrap();
         let me = dev("desk");
-        let mut config = crate::config::Config::for_test();
-        config.discord = Some(crate::config::DiscordConfig {
-            bot_token: "SECRET-TOKEN".into(),
-            channel_ids: vec!["123".into()],
-            allowed_users: vec![],
-        });
+        let config = crate::config::Config::parse_for_test(
+            "[discord]\nbot_token = \"SECRET-DISCORD-TOKEN\"\n[[discord.rooms]]\nroom_id = \"123\"\n\
+             [telegram]\nbot_token = \"SECRET-TELEGRAM-TOKEN\"\n[[telegram.rooms]]\nroom_id = \"-1001:42\"\n\
+             [matrix]\nhomeserver = \"h\"\naccess_token = \"SECRET-MATRIX-TOKEN\"\n\
+             user_id = \"@b:x\"\ndevice_id = \"d\"\n[[matrix.rooms]]\nroom_id = \"!a:x\"\n",
+        );
         let channels = local_channels(&config);
 
         assert!(publish_claim(tmp.path(), &me, &channels).unwrap());
@@ -719,13 +1046,47 @@ mod tests {
         );
 
         let raw = std::fs::read_to_string(claim_path(tmp.path(), me.id)).unwrap();
-        assert!(!raw.contains("SECRET-TOKEN"), "{raw}");
+        assert!(!raw.contains("SECRET-"), "{raw}");
         let claims = read_claims(tmp.path());
         assert_eq!(claims.len(), 1);
         assert!(claims[0].serves("123"));
+        assert!(claims[0].serves("-1001:42"));
+        assert!(claims[0].serves("!a:x"));
+        assert!(!claims[0].serves("-1001:43"));
 
         assert!(publish_claim(tmp.path(), &me, &[]).unwrap(), "removed");
         assert!(read_claims(tmp.path()).is_empty());
+    }
+
+    /// The test seam answers with the role it was built with, and does not
+    /// need a sync runtime to do it.
+    #[tokio::test]
+    async fn for_test_role_answers_with_the_role_it_was_given() {
+        let me = dev("laptop");
+        let desk = dev("desk");
+        let p = Placement::for_test_role(Role::Member {
+            me: Some(me.clone()),
+            primary: false,
+            primary_device: Some(desk.clone()),
+            peers: vec![me.clone(), desk.clone()],
+        });
+        assert_eq!(
+            p.role().await,
+            Role::Member {
+                me: Some(me.clone()),
+                primary: false,
+                primary_device: Some(desk.clone()),
+                peers: vec![me, desk],
+            },
+            "the role comes back as given"
+        );
+        assert!(!p.runs_background().await, "a secondary runs no background");
+        assert!(
+            Placement::for_test_role(Role::Alone)
+                .runs_background()
+                .await,
+            "an unsynced host runs everything"
+        );
     }
 
     #[test]
@@ -741,5 +1102,338 @@ mod tests {
         assert_eq!(shared_accounts(&me, &mine, &claims, &peers).len(), 1);
         // A retired host's leftover claim is not a conflict.
         assert!(shared_accounts(&me, &mine, &claims, std::slice::from_ref(&me)).is_empty());
+    }
+
+    // ── role() against a real SyncRuntime (#479) ────────────────────────────
+    //
+    // `role()` used to make two ledger reads per call: `status()` reads the
+    // device ledger inside, and then `peers()` read it again. It now reads it
+    // once, and [`a_ledger_is_read_once_per_role_call`] counts it. The other
+    // tests here pin the *answers* that single read gives — the role of an
+    // unsynced host, the role of a synced host that is its own only device,
+    // and the peers list such a host sees.
+
+    /// How many captured warnings contain `needle`.
+    fn warn_count(warnings: &[String], needle: &str) -> usize {
+        warnings.iter().filter(|l| l.contains(needle)).count()
+    }
+
+    /// A scratch tree with the context's directories pointed into it, and a
+    /// workspace root in it.
+    ///
+    /// Each world gets its own leaked `AppContext`: `set_cache_dir` and
+    /// friends are first-writer-wins (`OnceLock`), so a shared static context
+    /// would hand every test after the first a directory it never chose, and
+    /// the tests run in parallel. Leaking is the framework's own test idiom
+    /// and costs one context per test.
+    struct SyncWorld {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        runtime: Arc<SyncRuntime>,
+        /// The fixture's own context: the app name the ledger's directory is
+        /// derived from, so a test never spells that directory out by hand.
+        ctx: &'static sapphire_framework::workspace::AppContext,
+    }
+
+    impl SyncWorld {
+        /// The workspace's device ledger, `{root}/.{app}/devices/` — the path
+        /// `Node::peers` opens, derived from the fixture's context rather than
+        /// from a literal app name.
+        fn devices_dir(&self) -> PathBuf {
+            sapphire_framework::server::sync::node::devices_dir(self.ctx, &self.root)
+        }
+    }
+
+    fn sync_world() -> SyncWorld {
+        let ctx: &'static sapphire_framework::workspace::AppContext = Box::leak(Box::new(
+            sapphire_framework::workspace::AppContext::new("sapphire-agent-placement-test"),
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        ctx.set_cache_dir(tmp.path().join("cache"));
+        ctx.set_data_dir(tmp.path().join("data"));
+        ctx.set_config_dir(tmp.path().join("config"));
+        ctx.init(sapphire_framework::workspace::AppKind::Server);
+        let root = tmp.path().join("ws");
+        // The runtime mints the sync id under its own context's app name, and
+        // `Placement::role` looks it up under the agent's, so the fixture makes
+        // both marker dirs and gives the agent's the same identity.
+        std::fs::create_dir_all(root.join(format!(".{}", ctx.app_name))).unwrap();
+        let agent_marker = root.join(format!(".{}", crate::APP_CTX.app_name));
+        std::fs::create_dir_all(&agent_marker).unwrap();
+        let id = sapphire_framework::server::sync::sync_id(ctx.app_name, &root).unwrap();
+        std::fs::write(agent_marker.join("sync-id"), format!("{id}\n")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let net = sapphire_framework_net::peer::LoopbackNetwork::new();
+        // The node gets a data dir of its own, outside the context's: it
+        // writes its invites and availability files there and owns them.
+        let node = sapphire_framework::server::Node::new(
+            ctx,
+            Arc::new(net.transport("role-test")),
+            &tmp.path().join("node"),
+        );
+        let runtime = Arc::new(SyncRuntime::new(ctx, Arc::new(node)));
+        SyncWorld {
+            _tmp: tmp,
+            root,
+            runtime,
+            ctx,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsynced_host_is_alone() {
+        let w = sync_world();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+        assert_eq!(placement.role().await, Role::Alone);
+        assert!(placement.runs_background().await);
+    }
+
+    #[tokio::test]
+    async fn a_synced_host_is_a_member_of_its_own_workspace() {
+        let w = sync_world();
+        let workspace_id = w.runtime.enable(&w.root).await.unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+        match placement.role().await {
+            Role::Member { me, peers, .. } => {
+                // The only device in the ledger is this one, and `me` is that
+                // device found inside the peers list — not merely a lookup
+                // that happened to succeed.
+                assert_eq!(peers.len(), 1);
+                let mine = w
+                    .runtime
+                    .this_device(workspace_id)
+                    .expect("a record of its own");
+                assert_eq!(me.map(|d| d.id), Some(mine));
+                assert_eq!(peers.iter().filter(|d| d.id == mine).count(), 1);
+            }
+            other => panic!("expected Member, got {other:?}"),
+        }
+    }
+
+    /// A corrupt id file leaves this host alone.
+    ///
+    /// This pins the *new* path only: the old `status`-based gate answered
+    /// `Member` here, taking the id from its in-memory map. It is the one
+    /// documented divergence, not a behaviour-preservation test.
+    #[tokio::test]
+    async fn a_corrupt_sync_id_file_makes_the_host_alone() {
+        let w = sync_world();
+        let path = w
+            .root
+            .join(format!(".{}", crate::APP_CTX.app_name))
+            .join("sync-id");
+        std::fs::write(&path, "not-a-grain-id\n").unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+        assert_eq!(placement.role().await, Role::Alone);
+    }
+
+    /// A missing id file is minted, and the host is still alone.
+    ///
+    /// Pins the new path only — the old gate answered `Member` without ever
+    /// looking at the file — and the `path.exists()` half is new-path-only too.
+    #[tokio::test]
+    async fn a_missing_sync_id_file_mints_one_and_stays_alone() {
+        let w = sync_world();
+        let path = w
+            .root
+            .join(format!(".{}", crate::APP_CTX.app_name))
+            .join("sync-id");
+        std::fs::remove_file(&path).unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+        // The minted id is not in the membership table, so the host is alone —
+        // and the file now exists for the next tick to read.
+        assert_eq!(placement.role().await, Role::Alone);
+        assert!(path.exists());
+    }
+
+    #[tokio::test]
+    async fn disabling_sync_makes_the_host_alone_again() {
+        let w = sync_world();
+        w.runtime.enable(&w.root).await.unwrap();
+        w.runtime.disable(&w.root).await.unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+        assert_eq!(placement.role().await, Role::Alone);
+    }
+
+    /// `role()` reads the ledger on every call, and reads it once (#501, #479).
+    ///
+    /// The old implementation asked `status()` — which reads the ledger inside —
+    /// and then `peers()`, so every autonomous tick, heartbeat check and
+    /// claim-keeper pass paid for the same directory twice.
+    ///
+    /// The instrument is this host's own ledger record, and every call reads
+    /// the ledger twice — once with the record gone, once with it put back.
+    /// `role()` builds `me` from the directory it reads, so the first read
+    /// answers `None` and the second answers `Some`: a cached answer would give
+    /// the same one twice, and a single read would give `None` twice, since the
+    /// record is only restored between the two. The host stays a `Member`
+    /// either way — membership comes from the runtime's table, not the ledger.
+    ///
+    /// The path comes from the fixture's own context, which is the one whose
+    /// ledger `role()` opens through `SyncRuntime`.
+    #[tokio::test]
+    async fn a_ledger_is_read_once_per_role_call() {
+        let w = sync_world();
+        let workspace_id = w.runtime.enable(&w.root).await.unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+
+        // Warm up outside the count, and pin what a full ledger answers: this
+        // host is its own only device.
+        match placement.role().await {
+            Role::Member { me, peers, .. } => {
+                assert_eq!(peers.len(), 1);
+                assert_eq!(me.map(|d| d.id), w.runtime.this_device(workspace_id));
+            }
+            other => panic!("expected Member, got {other:?}"),
+        }
+
+        // This host's own record, picked by its file name rather than by being
+        // the first entry: a second device in the ledger would otherwise make
+        // the test delete someone else's file and fail for the wrong reason.
+        let dir = w.devices_dir();
+        let own = w
+            .runtime
+            .this_device(workspace_id)
+            .expect("the fixture admitted this host");
+        let record = dir.join(format!("{own}.toml"));
+        assert!(
+            record.is_file(),
+            "the fixture's ledger holds this host's record at {}",
+            record.display()
+        );
+        let written = std::fs::read(&record).unwrap();
+
+        /// This host's own record out of the ledger, and `role`'s answer for it.
+        async fn role_me(placement: &Placement) -> Option<GrainId> {
+            match placement.role().await {
+                Role::Member { me, .. } => me.map(|d| d.id),
+                other => panic!("expected Member, got {other:?}"),
+            }
+        }
+
+        for _ in 0..3 {
+            std::fs::remove_file(&record).unwrap();
+            // First read: the ledger without this host's record, so `me` is
+            // gone — the warm-up's answer, which came from a full ledger, is
+            // not what this is.
+            assert!(
+                role_me(&placement).await.is_none(),
+                "a cached answer, not a fresh read"
+            );
+            // Second read, against the restored ledger: a fresh read finds this
+            // host again, a stale one would still answer `None`.
+            std::fs::write(&record, &written).unwrap();
+            assert!(
+                role_me(&placement).await.is_some(),
+                "the ledger is back, so a fresh read must find this host"
+            );
+        }
+    }
+
+    /// A device-ledger read failure is warned about once, not on every tick.
+    ///
+    /// `role` runs on every autonomous tick, so an unguarded `warn!` here would
+    /// repeat the same line forever on a host with a corrupt ledger — the same
+    /// shape the sync-id dedup removed. The ledger is made unreadable by putting
+    /// a *file* where `Node::peers` expects its directory: `read_dir` on a
+    /// missing directory yields no entries and so no error, while a file there
+    /// makes it fail.
+    #[tokio::test]
+    async fn a_ledger_read_failure_is_warned_about_once() {
+        let w = sync_world();
+        w.runtime.enable(&w.root).await.unwrap();
+        let devices = w.devices_dir();
+        std::fs::remove_dir_all(&devices).unwrap();
+        std::fs::write(&devices, "not a directory\n").unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+
+        let logs = capture_warnings_async(move || async move {
+            for _ in 0..3 {
+                // The fallback keeps the host a member with an empty peer list,
+                // not a silent demotion — so the dedup cannot hide a lost role.
+                match placement.role().await {
+                    Role::Member { peers, .. } => assert!(peers.is_empty()),
+                    other => panic!("expected Member, got {other:?}"),
+                }
+            }
+        });
+        assert_eq!(
+            warn_count(&logs, "cannot read the device ledger"),
+            1,
+            "expected one warning, got {logs:?}"
+        );
+    }
+
+    /// A distinct cause after the first is logged again: the dedup is per cause,
+    /// so a ledger that changes its mind is not silent.
+    ///
+    /// It walks A-B, not A-B-A: the guards are not re-armed by a success, so a
+    /// cause that returns after a working tick is not logged again. That is the
+    /// documented semantics of both guards, not an oversight.
+    #[tokio::test]
+    async fn a_changed_ledger_failure_is_warned_about_again() {
+        let w = sync_world();
+        w.runtime.enable(&w.root).await.unwrap();
+        let devices = w.devices_dir();
+        std::fs::remove_dir_all(&devices).unwrap();
+        std::fs::write(&devices, "not a directory\n").unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+
+        let logs = capture_warnings_async(move || async move {
+            assert!(matches!(placement.role().await, Role::Member { .. }));
+            // Restore the ledger, then break it a different way: a bad record
+            // inside it, which fails on parsing rather than on the open. The
+            // second cause is a new failure and must not be swallowed by the
+            // first.
+            std::fs::remove_file(&devices).unwrap();
+            std::fs::create_dir_all(&devices).unwrap();
+            std::fs::write(devices.join("not-a-grain-id.toml"), "name = \"x\"\n").unwrap();
+            assert!(matches!(placement.role().await, Role::Member { .. }));
+            assert!(matches!(placement.role().await, Role::Member { .. }));
+        });
+        assert_eq!(
+            warn_count(&logs, "cannot read the device ledger"),
+            2,
+            "expected two warnings for two distinct causes, got {logs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_sync_id_is_warned_about_once() {
+        let w = sync_world();
+        let path = w
+            .root
+            .join(format!(".{}", crate::APP_CTX.app_name))
+            .join("sync-id");
+        std::fs::write(&path, "not-a-grain-id\n").unwrap();
+        let placement = Placement::synced(Arc::clone(&w.runtime), w.root.clone());
+
+        let first = placement.clone();
+        let logs = capture_warnings_async(move || async move {
+            for _ in 0..3 {
+                assert_eq!(first.role().await, Role::Alone);
+            }
+        });
+        // `role` runs on every tick, so the same corrupt file must not repeat
+        // the line; the count is what the dedup buys.
+        assert_eq!(
+            warn_count(&logs, "cannot resolve the workspace sync id"),
+            1,
+            "expected one warning, got {logs:?}"
+        );
+
+        // A different cause is a different problem and gets its own line: the
+        // marker dir going away is what `sync_id` reports as missing, not the
+        // unreadable file above.
+        std::fs::remove_dir_all(w.root.join(format!(".{}", crate::APP_CTX.app_name))).unwrap();
+        let probe = placement;
+        let logs = capture_warnings_async(move || async move {
+            assert_eq!(probe.role().await, Role::Alone);
+        });
+        assert_eq!(
+            warn_count(&logs, "cannot resolve the workspace sync id"),
+            1,
+            "a new cause must be logged: {logs:?}"
+        );
     }
 }

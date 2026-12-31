@@ -13,7 +13,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tracing::{error, warn};
@@ -135,7 +135,7 @@ impl Device {
 /// What the hub needs from a finished turn.
 struct TurnSummary {
     reply_samples: usize,
-    first_chunk_at: Option<DateTime<Utc>>,
+    first_chunk_at: Option<Timestamp>,
     end_requested: bool,
     /// The turn panicked, so it never sent its own `push_done`.
     panicked: bool,
@@ -218,10 +218,10 @@ impl ConverseHub {
             loop {
                 tokio::select! {
                     lu = live_rx.recv(), if live_open => match lu {
-                        Some(lu) => hub.live_at(Utc::now(), lu).await,
+                        Some(lu) => hub.live_at(Timestamp::now(), lu).await,
                         None => live_open = false,
                     },
-                    _ = tick.tick() => hub.tick_at(Utc::now()).await,
+                    _ = tick.tick() => hub.tick_at(Timestamp::now()).await,
                 }
             }
         });
@@ -264,7 +264,7 @@ impl ConverseHub {
                 return;
             };
             let events = if start {
-                tracker.on_device_start(Utc::now())
+                tracker.on_device_start(Timestamp::now())
             } else {
                 tracker.on_device_stop()
             };
@@ -299,7 +299,7 @@ impl ConverseHub {
                 if let Some(tracker) = dev.tracker.as_mut() {
                     // An interrupted push was cut off, not heard out: it
                     // opens no conversation.
-                    let events = tracker.on_turn_done(Utc::now(), false);
+                    let events = tracker.on_turn_done(Timestamp::now(), false);
                     dev.apply(events, None, &mut out);
                 }
             }
@@ -343,7 +343,7 @@ impl ConverseHub {
     }
 
     /// One live transcript from the ambient worker.
-    pub(crate) async fn live_at(&self, now: DateTime<Utc>, lu: LiveUtterance) {
+    pub(crate) async fn live_at(&self, now: Timestamp, lu: LiveUtterance) {
         let Some(converse) = self.converse_flag(&lu.device).await else {
             return;
         };
@@ -363,7 +363,7 @@ impl ConverseHub {
     }
 
     /// End conversations that went quiet.
-    pub(crate) async fn tick_at(&self, now: DateTime<Utc>) {
+    pub(crate) async fn tick_at(&self, now: Timestamp) {
         let ended: Vec<(String, Vec<VoicePushItem>)> = {
             let mut devices = self.devices.lock().unwrap();
             devices
@@ -564,7 +564,7 @@ impl ConverseHub {
                 // Only a push the device actually heard opens a
                 // conversation; one that failed or said nothing does not.
                 let spoken_push = running.was_push && summary.reply_samples > 0;
-                let mut events = tracker.on_turn_done(Utc::now(), spoken_push);
+                let mut events = tracker.on_turn_done(Timestamp::now(), spoken_push);
                 if summary.end_requested {
                     events.extend(tracker.on_end_tool());
                 }
@@ -582,15 +582,14 @@ mod tests {
     use super::*;
     use crate::ambient::converse::tracker::{SpeakerLabel, Utterance};
     use crate::ambient::router::DeviceState;
-    use chrono::TimeZone;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration as StdDuration;
     use tokio::sync::Semaphore;
 
     const DEV: &str = "desk-1";
 
-    fn t0() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 12, 28, 9, 0, 0).unwrap()
+    fn t0() -> Timestamp {
+        "2026-12-28T09:00:00Z".parse().unwrap()
     }
 
     /// What a turn was asked to answer.
@@ -974,7 +973,7 @@ mod tests {
     fn spoke() -> DeviceTurnOutcome {
         DeviceTurnOutcome {
             reply_samples: 16_000,
-            first_chunk_at: Some(Utc::now()),
+            first_chunk_at: Some(Timestamp::now()),
             end_requested: false,
         }
     }
@@ -1289,9 +1288,13 @@ mod tests {
         let h = harness();
         let mut rx = h.subscribe(true);
         h.hear("サフィーナ").await;
-        h.hub.tick_at(t0() + chrono::Duration::seconds(19)).await;
+        h.hub
+            .tick_at(t0() + jiff::SignedDuration::from_secs(19))
+            .await;
         assert_eq!(names(&mut rx), vec!["conversation_started", "wake"]);
-        h.hub.tick_at(t0() + chrono::Duration::seconds(20)).await;
+        h.hub
+            .tick_at(t0() + jiff::SignedDuration::from_secs(20))
+            .await;
         assert_eq!(names(&mut rx), vec!["conversation_ended"]);
     }
 }

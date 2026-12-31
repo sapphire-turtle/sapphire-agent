@@ -15,7 +15,7 @@
 //!
 //! There is no token on this path. The IPC endpoint admits only the OS user
 //! that runs the server, and the room profile a token would have picked is
-//! named by `[cli].room_profile` instead.
+//! named by `[cli].profile` instead.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -52,6 +52,8 @@ pub struct ChatTunnel {
     avatar: Arc<OnceLock<Arc<AvatarStore>>>,
     /// Installs the default avatar; filled once the agent is built.
     default_avatar: Arc<OnceLock<Arc<DefaultInstaller>>>,
+    /// Why there is no agent, on a server that came up without one.
+    agentless: crate::serve::agentless::Agentless,
 }
 
 #[derive(Deserialize)]
@@ -146,7 +148,7 @@ fn failed(message: impl Into<String>) -> RpcError {
 
 /// Where uploads wait until they are verified: outside the workspace, so a
 /// half-written file never syncs.
-fn avatar_staging_dir() -> PathBuf {
+pub(in crate::serve) fn avatar_staging_dir() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("sapphire-agent")
@@ -154,6 +156,14 @@ fn avatar_staging_dir() -> PathBuf {
 }
 
 impl ChatTunnel {
+    /// A tunnel for a server that came up without an agent, and why.
+    pub fn agentless(agentless: crate::serve::agentless::Agentless) -> Self {
+        Self {
+            agentless,
+            ..Self::default()
+        }
+    }
+
     /// Start answering, with the agent now built.
     pub fn attach(&self, state: Arc<ServeState>) {
         let store = AvatarStore::new(state.workspace.dir().join("avatar"), avatar_staging_dir());
@@ -186,6 +196,7 @@ impl ChatTunnel {
             router,
             Arc::clone(&self.avatar),
             Arc::clone(&self.default_avatar),
+            self.agentless.clone(),
         );
         router
             .method(OPEN, move |ctx| {
@@ -206,28 +217,27 @@ impl ChatTunnel {
             })
     }
 
+    /// The application's rows for `status`: the agent's absence, when there
+    /// is one to record.
+    pub fn status_rows(&self) -> Vec<sapphire_framework_server_api::StatusRow> {
+        self.agentless.status_rows()
+    }
+
     fn agent(&self) -> std::result::Result<Arc<ServeState>, RpcError> {
-        self.state.get().cloned().ok_or_else(|| {
-            failed(
-                "the agent is still starting; try again once `sapphire-agent status` shows it \
-                 serving",
-            )
-        })
+        self.state
+            .get()
+            .cloned()
+            .ok_or_else(|| self.agentless.unavailable())
     }
 
     async fn open(&self, ctx: RequestCtx) -> std::result::Result<Value, RpcError> {
         let state = self.agent()?;
         let params: OpenParams = serde_json::from_value(ctx.params)
             .map_err(|e| invalid(format!("bad {OPEN} parameters: {e}")))?;
-        let Some(profile) = state
-            .config
-            .cli
-            .as_ref()
-            .and_then(|c| c.room_profile.clone())
-        else {
+        let Some(profile) = state.config.cli.as_ref().and_then(|c| c.profile.clone()) else {
             return Err(failed(
                 "local chat clients (`sapphire-agent chat`, sapphire-agent-desktop) need a room \
-                 profile: set [cli].room_profile in this host's config.toml",
+                 profile: set [cli].profile in this host's config.toml",
             ));
         };
         let opened = open_session(&state, None, params.session.as_deref(), profile, None)
@@ -240,7 +250,7 @@ impl ChatTunnel {
         info!(
             "chat: session {} opened for room profile '{}' (pid {})",
             opened.public_id.as_deref().unwrap_or(&opened.session_id),
-            opened.room_profile,
+            opened.session_profile,
             ctx.peer.client().pid
         );
         Ok(opened.to_json())
@@ -255,7 +265,7 @@ impl ChatTunnel {
         // Only a session `open` pinned to a room profile: a stale id (from
         // before a restart, say) would otherwise run under no profile.
         if !state
-            .session_room_profiles
+            .session_profiles
             .lock()
             .await
             .contains_key(&params.session_id)
@@ -465,7 +475,7 @@ pub(super) mod tests {
         }
     }
 
-    /// open → send → history → sessions, over IPC, under `[cli].room_profile`.
+    /// open → send → history → sessions, over IPC, under `[cli].profile`.
     #[tokio::test]
     async fn a_turn_round_trips_over_ipc() {
         let tunnel = ChatTunnel::default();
@@ -482,13 +492,13 @@ pub(super) mod tests {
         );
         assert_eq!(
             state
-                .session_room_profiles
+                .session_profiles
                 .lock()
                 .await
                 .get(&opened.session_id)
                 .map(String::as_str),
             Some("developer"),
-            "the session runs under [cli].room_profile"
+            "the session runs under [cli].profile"
         );
 
         let reply = chat
@@ -794,5 +804,18 @@ pub(super) mod tests {
         let chat = connected(&ChatTunnel::default()).await;
         let err = chat.open(None).await.unwrap_err();
         assert!(format!("{err:#}").contains("still starting"), "{err:#}");
+    }
+
+    /// The reason an agentless server recorded reaches the chat client.
+    #[tokio::test]
+    async fn an_agentless_server_names_the_config_that_failed() {
+        let tunnel = ChatTunnel::agentless(crate::serve::agentless::Agentless::without_agent(
+            "the server could not use its config (/nope/config.toml: No such file or directory)",
+        ));
+        let chat = connected(&tunnel).await;
+        let err = chat.open(None).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("/nope/config.toml"), "got {err}");
+        assert!(!err.contains("still starting"), "got {err}");
     }
 }

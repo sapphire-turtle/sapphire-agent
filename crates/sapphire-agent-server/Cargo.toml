@@ -3,7 +3,7 @@ name = "sapphire-agent-server"
 # Released together with the editions that run it (release-plz.toml). The
 # server binary was published under this name up to 0.8.0, so it resumes at
 # 0.12.0.
-version = "0.13.1"
+version = "0.16.1"
 edition.workspace = true
 description = "sapphire-agent's app server: the agent itself, with its channels, tools, memory and IPC, which `sapphire-agent serve` runs"
 license.workspace = true
@@ -39,12 +39,12 @@ tokio = { workspace = true, features = [
 # HTTP client (Anthropic API + tool HTTP calls)
 reqwest = { workspace = true, features = ["blocking"] }
 # Only to install the process-wide crypto provider (see `main`): matrix-sdk
-# 0.19 brings rustls's aws-lc-rs backend beside the ring one everything else
+# (0.19 on) brings rustls's aws-lc-rs backend beside the ring one everything else
 # uses, and with two compiled in rustls has no default of its own.
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
 # Matrix client + E2EE
-matrix-sdk = { version = "0.19", default-features = false, features = [
+matrix-sdk = { version = "0.20", default-features = false, features = [
     "e2e-encryption",
     "rustls-aws-lc-rs",
     "sqlite",
@@ -100,7 +100,11 @@ shellexpand = "3.1"
 same-file = "1.0"
 
 # Date/time with serde support (human-readable ISO 8601 timestamps)
-chrono = { version = "0.4", features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] } # only where a dependency takes it: `cron` schedules (heartbeat_config.rs), A2A timestamps (serve/a2a.rs)
+jiff = { version = "1", features = ["serde"] }
+
+# `random_pick`: coin flips, dice and card draws.
+rand = "0.9"
 
 # Time-ordered unique IDs for session files
 uuid = { version = "1", features = ["v7", "serde"] }
@@ -112,19 +116,17 @@ uuid = { version = "1", features = ["v7", "serde"] }
 # redb-store) from bypassing the feature flags below.
 # `keys` provides the key profiles and `keys::Verifier`; `server` the
 # `api_keys::WorkspaceKeyVerifier`, which checks a bearer token against the
-# served workspace's API keys.
-sapphire-framework = { version = "0.28.0", default-features = false, features = ["workspace", "keys", "frontmatter", "server", "ipc"] }
-# The bridge's client, which the facade does not re-export: `placement`
-# asks the running bridge about the workgroup's devices.
-# Same release as `sapphire-framework`, so both resolve to one copy.
-sapphire-framework-bridge-client = "0.28.0"
+# served workspace's API keys. `p2p` syncs over the app's own endpoint;
+# `embed` embeds the workspace for `workspace_search`'s semantic mode (candle,
+# not `ort`: see CLAUDE.md).
+sapphire-framework = { version = "0.31.0", default-features = false, features = ["workspace", "keys", "frontmatter", "server", "p2p", "embed", "ipc"] }
 # The app server's API version, which `sapphire-agent acp` names in its
 # IPC handshake. The facade does not re-export it either.
-sapphire-framework-server-api = "6.0.0"
+sapphire-framework-server-api = "10.0.0"
 
-# Human-readable ids: session ids, and the workgroup's device ids (and so the
+# Human-readable ids: session ids, and the workspace's device ids (and so the
 # ids of API keys imported from its external devices). Must match the version
-# sapphire-framework uses — the bridge client's device ids are `GrainId`s,
+# sapphire-framework uses — its device ids are `GrainId`s,
 # and two semver-incompatible grain-id versions in one graph are two
 # different types.
 grain-id = { version = "0.17", features = ["serde"] }
@@ -169,6 +171,15 @@ serenity = { version = "0.12", default-features = false, features = [
     "gateway",
     "model",
     "rustls_backend",
+] }
+
+# Telegram bot (long polling + Bot API methods). Upstream requires `serde` or
+# `deser`; `serde` also provides the Bot API types' serde representation used
+# by offline channel fixtures. rustls matches the other channel HTTP clients
+# without pulling in native-tls.
+telers = { version = "=1.0.0-beta.13", default-features = false, features = [
+    "rustls-tls",
+    "serde",
 ] }
 
 # Local STT + TTS via the official sherpa-onnx Rust crate (k2-fsa).
@@ -216,7 +227,7 @@ agent-client-protocol = { version = "5.1", features = ["unstable_mcp_over_acp"] 
 
 # The local chat protocol (method names, APP_API) and its client, shared
 # with sapphire-agent-desktop.
-sapphire-agent-core = { path = "../sapphire-agent-core", version = "0.12.0" }
+sapphire-agent-core = { path = "../sapphire-agent-core", version = "0.13.0" }
 
 # `killpg` for background shell commands' process groups.
 [target.'cfg(unix)'.dependencies]
@@ -226,8 +237,12 @@ libc = "0.2"
 # `start_paused` for tests that wait out a timeout without the wall clock.
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
-filetime = "0.2"
+# placement's role tests (#479): the loopback transport and `sync::testing`.
+# Version-matched to what sapphire-framework 0.30 resolves, so the graph keeps
+# one copy of the net crate.
+sapphire-framework-net = { version = "0.31", features = ["test-util"] }
 tokio-tungstenite = "0.30.0"
+tracing-subscriber.workspace = true
 
 # `ServiceExt::oneshot` to drive an axum `Router` directly in tests,
 # without binding a real listener.

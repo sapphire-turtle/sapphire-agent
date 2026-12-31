@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use tokio::sync::mpsc;
 use tracing::{error, warn};
 
@@ -49,9 +49,8 @@ pub(crate) enum TurnInput {
         /// Echoed in the `Start` event so the device can label it.
         task_name: Option<String>,
         user_text: String,
-        /// Reserved for a per-task profile; no caller names one yet and
-        /// the turn runs on the device session's own profile.
-        #[allow(dead_code)]
+        /// The session profile the task declares: the turn runs under it,
+        /// unattended. `None` runs on the device session's own profile.
         task_profile: Option<String>,
     },
 }
@@ -62,7 +61,7 @@ pub(crate) struct DeviceTurnOutcome {
     /// Samples of reply audio sent to the device.
     pub reply_samples: usize,
     /// When the first `AudioChunk` was sent; `None` with no audio.
-    pub first_chunk_at: Option<DateTime<Utc>>,
+    pub first_chunk_at: Option<Timestamp>,
     /// The agent called `end_conversation`.
     pub end_requested: bool,
 }
@@ -136,6 +135,8 @@ impl AvatarSink for DeviceAvatarSink {
 struct DeviceHost {
     avatar: Option<Arc<AvatarTurn>>,
     device_turn: Option<Arc<DeviceTurn>>,
+    /// The profile a pushed task declares, which the turn runs under.
+    task_profile: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -143,6 +144,19 @@ impl TurnHost for DeviceHost {
     async fn tool_start(&self, _id: &str, _name: &str, _input: &serde_json::Value) {}
     async fn tool_end(&self, _id: &str, _name: &str) {}
     async fn turn_error(&self, _message: &str) {}
+
+    fn origin(&self) -> crate::tools::policy::Origin {
+        crate::tools::policy::Origin::Unattended {
+            session_profile: self
+                .task_profile
+                .clone()
+                .unwrap_or_else(|| "default".into()),
+        }
+    }
+
+    fn session_profile_override(&self) -> Option<String> {
+        self.task_profile.clone()
+    }
 
     fn avatar(&self) -> Option<Arc<AvatarTurn>> {
         self.avatar.clone()
@@ -163,7 +177,7 @@ async fn fail(tx: &mpsc::Sender<VoicePushItem>, msg: String) -> VoicePushError {
 /// Run one turn for `device_id` against its device-default session and
 /// speak the reply down its `voice/subscribe` stream.
 ///
-/// The device supplied its `room_profile` when it subscribed; that value
+/// The device supplied its `session_profile` when it subscribed; that value
 /// is the authoritative reverse index, so the caller never duplicates it.
 pub(crate) async fn run_device_turn(
     state: Arc<ServeState>,
@@ -172,11 +186,11 @@ pub(crate) async fn run_device_turn(
 ) -> Result<DeviceTurnOutcome, VoicePushError> {
     // Look up the subscription up front — if the device is offline,
     // surface that without burning an LLM call.
-    let (room_profile, push_tx, converse, caps) = {
+    let (session_profile, push_tx, converse, caps) = {
         let subs = state.voice_subscribers.lock().await;
         match subs.get(&device_id) {
             Some(sub) => (
-                sub.room_profile.clone(),
+                sub.session_profile.clone(),
                 sub.tx.clone(),
                 sub.converse,
                 sub.avatar.clone(),
@@ -184,32 +198,30 @@ pub(crate) async fn run_device_turn(
             None => return Err(VoicePushError::Offline),
         }
     };
-    if state.config.room_profile(&room_profile).is_none() {
+    if state.config.session_profile(&session_profile).is_none() {
         return Err(VoicePushError::NotConfigured);
     }
 
     // Resolve / lazily-create the device-default session for this
-    // `(device_id, room_profile)` pair under that profile's memory
-    // namespace, then pin the room_profile so `resolve_voice_pipeline`
+    // `(device_id, session_profile)` pair under that profile's memory
+    // namespace, then pin the session_profile so `resolve_voice_pipeline`
     // and `run_llm_turn` find the right config. See #122.
     let namespace = state
         .config
-        .namespace_for_room_profile(&room_profile)
+        .namespace_for_session_profile(&session_profile)
         .to_string();
     let session_id = state
         .device_default_session_store
         .find_or_create_for_device(
             &device_id,
-            &room_profile,
+            &session_profile,
             &namespace,
             state.config.day_boundary_hour,
         )
         .map_err(|e| VoicePushError::Other(format!("device-default lookup: {e}")))?;
     state
-        .session_room_profiles
-        .lock()
-        .await
-        .insert(session_id.clone(), room_profile.clone());
+        .pin_session_profile(&session_id, Some(&session_profile), "")
+        .await;
 
     let pipeline = match resolve_voice_pipeline(&state, &session_id).await {
         Ok(p) => p,
@@ -225,11 +237,11 @@ pub(crate) async fn run_device_turn(
     })?;
 
     let is_push = matches!(input, TurnInput::Push { .. });
-    let (user_msg, device_turn) = match input {
+    let (user_msg, device_turn, task_profile) = match input {
         TurnInput::Push {
             task_name,
             user_text,
-            task_profile: _,
+            task_profile,
         } => {
             // Notify the device that a push is starting so it can mute
             // the mic before the first audio chunk lands.
@@ -242,7 +254,7 @@ pub(crate) async fn run_device_turn(
                 input_kind: None,
                 user_id: None,
             };
-            (msg, None)
+            (msg, None, task_profile)
         }
         TurnInput::Utterance { segments, start } => {
             let body = utterance_body(&segments, start);
@@ -252,7 +264,7 @@ pub(crate) async fn run_device_turn(
                 input_kind: Some(UserInputKind::Voice),
                 user_id: None,
             };
-            (msg, converse.then(DeviceTurn::new))
+            (msg, converse.then(DeviceTurn::new), None)
         }
     };
     let _ = push_tx.send(VoicePushItem::Thinking).await;
@@ -274,6 +286,7 @@ pub(crate) async fn run_device_turn(
     let host: Arc<dyn TurnHost> = Arc::new(DeviceHost {
         avatar,
         device_turn: device_turn.clone(),
+        task_profile,
     });
 
     let outcome = run_llm_turn(
@@ -323,7 +336,7 @@ pub(crate) async fn run_device_turn(
             synth_handle.abort();
             return Err(VoicePushError::Offline);
         }
-        first_chunk_at.get_or_insert_with(Utc::now);
+        first_chunk_at.get_or_insert_with(Timestamp::now);
         reply_samples += samples;
     }
     match synth_handle.await {
@@ -438,7 +451,7 @@ pub(super) mod tests {
                     },
                 );
                 config
-                    .room_profiles
+                    .session_profiles
                     .get_mut("developer")
                     .unwrap()
                     .voice_pipeline = Some("mock".into());
@@ -457,6 +470,7 @@ pub(super) mod tests {
                 Box::new(crate::tools::device_tools::EndConversationTool),
             ],
             Vec::new(),
+            &s.config,
         ));
         (state, log)
     }
@@ -470,7 +484,7 @@ pub(super) mod tests {
         state.voice_subscribers.lock().await.insert(
             DEVICE.into(),
             VoiceSubscriber {
-                room_profile: "developer".into(),
+                session_profile: "developer".into(),
                 tx,
                 converse,
                 avatar,
@@ -545,6 +559,30 @@ pub(super) mod tests {
         }
     }
 
+    /// A pushed task that declares a profile runs under it, unattended;
+    /// everything else runs on the device session's own.
+    #[test]
+    fn a_push_runs_under_the_profile_its_task_declares() {
+        use crate::tools::policy::Origin;
+        let host = |task_profile: Option<&str>| DeviceHost {
+            avatar: None,
+            device_turn: None,
+            task_profile: task_profile.map(Into::into),
+        };
+        let declared = host(Some("night"));
+        assert_eq!(
+            declared.session_profile_override().as_deref(),
+            Some("night")
+        );
+        assert_eq!(
+            declared.origin(),
+            Origin::Unattended {
+                session_profile: "night".into()
+            }
+        );
+        assert_eq!(host(None).session_profile_override(), None);
+    }
+
     #[tokio::test]
     async fn an_offline_device_is_reported_without_calling_the_agent() {
         let (state, log) = voice_state(vec![reply("hi")]);
@@ -606,6 +644,7 @@ pub(super) mod tests {
                 DEVICE.into(),
                 None,
                 "timer fired".into(),
+                None,
             )
             .await
             .is_ok()

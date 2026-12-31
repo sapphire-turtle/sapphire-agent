@@ -11,6 +11,9 @@ members = [
     "crates/sapphire-agent-gui",
     "crates/sapphire-agent-server",
 ]
+# The ESP32-S3 recorder firmware is its own nested workspace (own lockfile and
+# target dir); keep it out of this one.
+exclude = ["firmware"]
 # Keep the bare `cargo build` at the repo root scoped to the `sapphire-agent`
 # binary (the headless edition), as it was when it was the root package.
 # Without this a virtual workspace defaults to all members, dragging in the
@@ -52,3 +55,12 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# gemm (candle's matrix kernels, behind the framework's `embed`) calls fp16 instructions
+# from inline asm that only builds on aarch64 once it is inlined into its `fullfp16`
+# functions, which opt-level 0 does not do.
+[profile.dev.package.gemm-f16]
+opt-level = 1
+
+[profile.dev.package.gemm-common]
+opt-level = 1

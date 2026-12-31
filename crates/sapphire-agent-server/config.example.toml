@@ -26,7 +26,7 @@
 # It may set everything this file can except credentials: any key named
 # like one — `api_key`, `api_keys`, `*_api_key`, `*_token`, `secret`,
 # `password`, `recovery_key`, at any depth, including an MCP server's `env`
-# entries — `workspace_dir`, `[tools.host_access]`, which each device
+# entries — `workspace_dir`, `[tools.fs] / [tools.shell]`, which each device
 # grants for itself, and `[serve]`, this machine's bind address. If the
 # workspace file sets one, it is ignored and named in a warning at startup.
 # So a deployment can keep providers (base_url included), profiles, room
@@ -37,7 +37,7 @@
 #   api_key = "..."
 #
 # The shared file is input to every host that syncs the workspace, and it
-# can define MCP servers and `[tools.admin]` and point a provider at any
+# can define MCP servers and tool listings and point a provider at any
 # endpoint. Whoever can write it can run commands
 # on every such host, so guard write access to it like this file's.
 #
@@ -68,7 +68,7 @@
 #     delegates (background delegation included) needs `trusted` too.
 #     A task may also reply `WAIT` to suspend until its background tasks
 #     finish.
-#   - `[tools] host_access.enabled = true` — without it the host tools
+#   - `[tools.fs] / [tools.shell] enabled = true` — without it the host tools
 #     are refused before the permission table is consulted at all, for
 #     every origin.
 #
@@ -79,12 +79,23 @@
 # origin = "trusted"
 # Chat room where autonomous sessions post questions (the `ask_human`
 # tool); a reply to a question's message is the answer. The room must also
-# be in the channel's room list (`discord.channel_ids` / `matrix.room_ids`),
-# or be a Discord channel ID while `discord.channel_ids` is empty.
+# be in the channel's room list (`matrix.rooms`, `discord.rooms`, or `telegram.rooms`),
+# or be a valid room ID for a configured channel whose rooms list is empty.
 # consult_room = "123456789012345678"
 # How long a question waits for a reply, in hours: 1 to 8760 (a year);
 # a value outside that range is clamped, with a warning.
 # consult_timeout_hours = 24
+
+# Which device of a synced workspace runs its background work: the daily,
+# weekly, monthly and yearly logs, the MEMORY.md compaction, the autonomous
+# tasks that name no `device:`, and the heartbeat tasks that name no target.
+# Unset, the primary device does. Set, the named device (by name or id) does,
+# primary or not; while it is down nobody does, and the logs catch up once it
+# is back. Workspace config only (`<workspace>/.sapphire-agent/config.toml`):
+# every host has to agree, so a host config's value is ignored with a warning.
+#
+# [placement]
+# background_device = "my-desktop"
 
 # Day-boundary session policy. One of:
 #   "reset"   — close the session; next message starts a new one (legacy default)
@@ -97,9 +108,8 @@ homeserver = "https://matrix.example.com"
 access_token = "syt_..."
 user_id = "@bot:example.com"
 device_id = "DEVICEID"
-# Rooms to listen in. Accepts either an array (preferred) or a single string
-# via the legacy `room_id` key.
-room_ids = ["!roomid:example.com"]
+# For any channel, an empty rooms list means listen everywhere the bot can see.
+# See [[matrix.rooms]] below.
 # Messages from users not in this list are silently ignored.
 # Leave empty ([]) to allow all users.
 allowed_users = ["@you:example.com"]
@@ -108,11 +118,51 @@ recovery_key = "EsT... "
 # Where to store matrix-sdk state / crypto DB (default: ~/.local/share/sapphire-agent/matrix)
 # state_dir = "~/.local/share/sapphire-agent/matrix"
 
-# Per-room behaviour is configured via [room_profile.<n>] further down,
-# not via per-room blocks. A room profile bundles `(profile, namespace,
-# session_policy)` and applies to a list of rooms — perfect when several
-# rooms share the same setup, and trivial to add API access controls to
-# later (see issue #73).
+# Each room binds its own session profile. Profiles name LLM profiles.
+[[matrix.rooms]]
+room_id = "!roomid:example.com"
+profile = "default"
+# name = "Matrix room"         # optional; Matrix uses live display metadata
+# description = "Room topic"
+
+[profiles.default]
+provider = "anthropic"
+
+[session_profile.default]
+profile = "default"
+
+# [discord]
+# bot_token = "..."
+# [[discord.rooms]]
+# room_id = "1474368482296807444"
+# profile = "default"
+# voice_pipeline = "default"  # optional
+# name = "Discord room"       # optional; Discord uses live display metadata
+# description = "Room topic"
+
+# [telegram]
+# bot_token = "123456:ABC..."
+# allowed_users = ["11111111"]
+# [[telegram.rooms]]
+# room_id = "-1002000333444555:42"  # chat ID, optionally followed by :topic ID
+# profile = "default"
+# name = "Development"
+# description = "Development and autonomous sessions"
+
+# [permission_profile.chat]
+# tools = []      # no workspace tools: not even workspace_search / workspace_sync,
+#                 # which are in the `fs` group (a hit names any file's path)
+# [permission_profile.dev]
+# tools = ["fs", "mcp", "skills"]  # `skills`: the skill tools, for sessions that
+#                                  # name `permission = "dev"` (off in `default`)
+# [tools.fs]
+# enabled = false
+# [tools.shell]
+# enabled = false
+# [tools.mcp]
+# enabled = false
+# [tools.admin]
+# enabled = false
 
 # Periodic log digests. The agent summarises weekly/monthly/yearly activity
 # into short importance-ordered bullet lists, stored as YAML frontmatter in
@@ -193,7 +243,7 @@ system_prompt = "You are a helpful personal assistant."
 # ── Profiles (LLM presets) ──────────────────────────────────────────────
 # A profile is a *pure* LLM preset: a provider plus an optional
 # refusal-fallback provider. Profiles know nothing about rooms or memory
-# namespaces; pairings happen via [room_profile.<n>] (for chat) and
+# namespaces; pairings happen via [session_profile.<n>] (for chat) and
 # memory_namespace.<n>.background_profile (for daily-log / digests /
 # compaction). Profiles that name an unknown provider cause startup to
 # fail.
@@ -222,10 +272,11 @@ system_prompt = "You are a helpful personal assistant."
 
 # ── Memory namespaces ────────────────────────────────────────────────────
 # A memory namespace owns one subtree of `memory/`: its own MEMORY.md
-# plus the daily/weekly/monthly/yearly logs and digests. Room profiles
+# plus the daily/weekly/monthly/yearly logs and digests. Session profiles
 # pin their writes to one namespace; rooms reading the system prompt
 # also pull in parent namespaces declared via `include`. Reads chain
-# through the include DAG; writes go only to the leaf namespace.
+# through the include DAG; background writers (daily logs, digests,
+# compaction) write only to the leaf namespace.
 #
 # The `default` namespace is implicit (no need to declare it explicitly)
 # and is what every config without `[memory_namespace.*]` resolves to.
@@ -238,6 +289,7 @@ system_prompt = "You are a helpful personal assistant."
 #
 # [memory_namespace.user]
 # include = ["default"]
+# description = "the operator's everyday life and development work"
 #
 # [memory_namespace.user_nsfw]
 # include = ["user"]
@@ -248,60 +300,173 @@ system_prompt = "You are a helpful personal assistant."
 # # Resolution: this field > global [profiles.background] > plain
 # # Anthropic.
 # background_profile = "local"
-
-# ── Room profiles ───────────────────────────────────────────────────────
-# A room profile bundles a chat profile + memory namespace + session
-# policy and applies to a list of rooms (Matrix room_ids, Discord
-# channel ids, etc). Each room_id may appear in at most one room
-# profile. Rooms not listed anywhere fall back to [room_profile.default]
-# if defined, otherwise the built-in defaults (Anthropic provider,
-# `default` namespace, global session_policy).
 #
-# API sessions pin a room profile via the bearer token sent in
+# The memory tools (memory_add, memory_read, …) write to the session's own
+# namespace by default and take a `namespace` argument naming any other
+# namespace of its include chain, so a namespace that two others include
+# is where facts they share belong. `description` tells the model what each
+# namespace is for; the system prompt lists the chain with them.
+#
+# [memory_namespace.family]
+# description = "facts about the family, shared by the operator and family"
+#
+# [memory_namespace.translation]
+# include     = ["family"]
+# description = "a family member's confidential translation work"
+#
+# `import` chains a namespace like `include` (the system prompt, the
+# memory tools' reads, the `# Memory` list) but read-only: the memory
+# tools refuse to write it, and the list marks it `(read-only)`. Everything
+# reachable only through an `import` is read-only; a namespace stays
+# writable when some path to it uses `include` edges alone. `import` and
+# `include` share one DAG, so an unknown name or a cycle across either is
+# an error. Background writers still write only the home namespace.
+#
+# [memory_namespace.public]
+# description = "information the operator has cleared for outsiders"
+#
+# [memory_namespace.liaison]
+# import      = ["public"]     # readable here, never writable from here
+# description = "the private agent's dealings with the guest agent"
+
+# ── Session profiles ───────────────────────────────────────────────────────
+# A session profile bundles an LLM profile, memory namespace and policy.
+# Each [[matrix.rooms]] or [[discord.rooms]] entry declares its profile.
+# Unlisted rooms resolve to default, which must be explicitly defined.
+#
+# API sessions pin a session profile via the bearer token sent in
 # `Authorization: Bearer <token>` on every `/rpc` request. The token
 # is an API key of the workspace (`sapphire-agent api-key add <name>
-# --profile <room profile>`, see "API keys" below), and the key's profile
-# is the room profile it runs under — same mechanism `/a2a`, `/acp`
+# --profile <session profile>`, see "API keys" below), and the key's profile
+# is the session profile it runs under — same mechanism `/a2a`, `/acp`
 # and ambient ingest all use (sapphire-agent-desktop: `[server].token`).
 #
-# [room_profile.everyday]
+# [session_profile.everyday]
 # profile          = "default"
 # memory_namespace = "default"     # optional; defaults to "default"
 # session_policy   = "reset"       # optional; defaults to global setting
-# rooms            = ["!chat:example.com"]
 #
-# [room_profile.development]
+# [session_profile.development]
 # profile = "opus"                 # higher-quality model for coding work
-# rooms   = ["!dev:example.com", "!code:example.com"]
 # # memory_namespace omitted → writes to "default" alongside everyday chat
 #
-# [room_profile.private_nsfw]
+# [session_profile.private_nsfw]
 # profile          = "local"
 # memory_namespace = "user_nsfw"
 # session_policy   = "compact"
-# rooms            = ["!nsfw:example.com"]
+#
+# Per-profile prompt files: a session profile can layer its own version
+# of every workspace prompt file (AGENTS.md, SOUL.md, IDENTITY.md,
+# USER.md, TOOLS.md, BOOTSTRAP.md) over the root one. By convention the
+# layer is `<STEM>.<profile>.md` in the workspace root (`AGENTS.guest.md`,
+# `SOUL.guest.md`, …); `agents_file`, `soul_file`, `identity_file`,
+# `user_file`, `tools_file` and `bootstrap_file` name an explicit
+# workspace-relative path instead (a missing one is warned about and read
+# as absent — there is no fallback to the convention; an absolute path or
+# one with `..` is refused at startup). The layer is
+# appended after the root file; a layer starting with
+#
+#     ---
+#     merge: replace
+#     ---
+#
+# replaces the root file instead, and a `replace` layer with no body
+# drops that file for the profile. Any `merge:` value other than `append`
+# or `replace` is read as `replace`, so a typo never leaks the root file.
+#
+# These files shape behaviour only — they are not isolation. The `fs`
+# tools reach the whole workspace regardless of namespace or profile, so a
+# profile whose users must not see other profiles' data (website guests,
+# say) uses `permission = "chat"`, which offers no workspace tools at all.
+#
+# [session_profile.guest]
+# profile          = "default"
+# memory_namespace = "guest"
+# permission       = "chat"
+# agents_file      = "roles/front-desk.md"   # optional; else AGENTS.guest.md
 #
 # /rpc (sapphire-agent-desktop), A2A (Agent2Agent Protocol), `/acp`
-# and ambient ingest all reach a room_profile through the API key's
+# and ambient ingest all reach a session_profile through the API key's
 # profile: an incoming `Authorization: Bearer <token>` resolves
-# implicitly (token -> API key -> its profile, a room profile), so
-# external clients never name room_profile themselves. A key whose
-# profile is no room profile here (one since removed, say) is refused
+# implicitly (token -> API key -> its profile, a session profile), so
+# external clients never name session_profile themselves. A key whose
+# profile is no session profile here (one since removed, say) is refused
 # with 403; `verify` lists every key and where it goes.
 #
 # `devices` is only for API keys from before key profiles (the
 # workgroup's external devices of `external-device add`, which the
 # framework imported into the workspace with the profile `read-only`). Each entry is
-# such a key's name or id, unique across all room profiles — startup
+# such a key's name or id, unique across all session profiles — startup
 # fails if two profiles share one. Re-issue those keys with
-# `api-key add <name> --profile <room profile>` and the entry can go.
+# `api-key add <name> --profile <session profile>` and the entry can go.
 #
-# [room_profile.sapphire_world]
+# [session_profile.sapphire_world]
 # profile          = "default"
 # memory_namespace = "sapphire_world"
-# rooms            = []             # A2A-only; no chat rooms map here
 # # its client's key: `api-key add a2a-client --profile sapphire_world`
 #
+# ── Liaison between instances (A2A client) ───────────────────────────────
+# A private instance can talk to another agent instance (typically a
+# stranger-facing guest instance) over A2A, in a session of its own, so the
+# operator reads the guest's inquiries and drives the answers.
+# Nothing is shared between the instances but the messages.
+#
+# `[remote_agent.<n>]` is host-only (the workspace config may not set it).
+# `token_env` names an environment variable holding the bearer token; the
+# token never appears in a config file, and `serve` refuses to start when
+# the variable of an agent some profile uses is unset. `endpoint` is the
+# guest's `/a2a` URL; plain `http://` is allowed (transport security, e.g. a
+# Tailscale path, is yours).
+#
+# [remote_agent.guest]
+# endpoint    = "http://guest.tailnet.example:8080/a2a"
+# token_env   = "GUEST_A2A_TOKEN"
+# description = "the website-facing guest agent; reports the day's inquiries"
+#
+# A profile that lists `remote_agents` gets the `a2a_send(agent, message,
+# context_id?)` tool, for those agents only (about 120 s timeout, no
+# retries; the reply is labelled as untrusted text, and `context_id` from a
+# reply continues the conversation). `outbound_tools = false` withholds
+# the tools that send model-chosen data off the host: `web_search`,
+# `weather`, `skill_install` and `skill_update`.
+#
+# [session_profile.liaison]
+# profile          = "default"
+# memory_namespace = "liaison"
+# permission       = "chat"            # no tools at all
+# remote_agents    = ["guest"]
+# outbound_tools   = false
+#
+# Why this shape: a guest-side reply is influenced by strangers and may
+# carry prompt injection, and summarizing it is not a defence. What bounds
+# a successful injection is what the liaison session can do and see, so keep
+# it to no tool groups, no outbound tools, and a memory chain of operator-
+# curated public information (`import`, read-only) plus its own namespace,
+# which no other profile may chain. Startup checks enforce this: `admin`
+# in the permission profile of a profile with `remote_agents` is an error;
+# `fs`, `shell` or `mcp` there, being the stdio ACP profile or having bound
+# devices, keeping outbound tools, writing a namespace another profile's
+# chain contains, or reaching another profile's home namespace are
+# warnings, one line each (also printed by `verify`). The setup above
+# produces none. The ambient tools (`transcript_read`, `speaker_candidates`,
+# `speaker_promote`) are never offered to a profile with `remote_agents`.
+# No check reads memory content: whatever the liaison's chain includes or
+# imports is visible to the remote agent, so import only namespaces meant
+# to be public; importing a private one (e.g. `family`) leaks it with no
+# warning. Drive the liaison from a room bound to it
+# (`[[matrix.rooms]]` etc. with `profile = "liaison"`) and/or from a
+# timer.
+#
+# The guest instance needs no new code. On it: enable `[a2a]`, mint a key
+# with `sapphire-agent api-key add owner-liaison --profile owner_liaison`
+# (put its token in the private host's `GUEST_A2A_TOKEN`), define
+# `[session_profile.owner_liaison]` with its own namespace and the guest's
+# ordinary memory, and write `AGENTS.owner_liaison.md` saying that this
+# caller is the owner's agent, that its answers may be used for guest
+# replies, and what to report when asked for the day's inquiries. Reach the
+# guest's `/a2a` only from the private instance's network path, separate
+# from the public form's.
+
 # Caveat: workspace retrieve (FTS / vector search) currently spans every
 # namespace because the agent's retrieve tools don't yet set the
 # framework's path_prefix filter.
@@ -314,7 +479,7 @@ system_prompt = "You are a helpful personal assistant."
 # Mounts `/a2a` (JSON-RPC) and `/.well-known/agent-card.json` on the
 # same HTTP server as `/rpc`. Disabled by default — flip `enabled` to
 # turn the routes on. Auth resolves like every other endpoint:
-# token -> API key -> its profile, a `[room_profile.<n>]`;
+# token -> API key -> its profile, a `[session_profile.<n>]`;
 # this section configures only the public face of the agent.
 #
 # [a2a]
@@ -329,14 +494,24 @@ system_prompt = "You are a helpful personal assistant."
 # The `[tools]` table configures the agent's own tool belt. Three
 # concerns live here:
 #
-#   - `[tools.host_access]` — the switch that lets the agent touch its
+#   - `[tools.fs] / [tools.shell]` — the switch that lets the agent touch its
 #     own filesystem and shell: `file_read`, `file_write`, `file_append`,
-#     `file_delete`, `dir_list`, `dir_walk`, `shell`. `enabled = false`
+#     `file_delete`, `dir_list`, `dir_walk`, `shell`, `image_read`,
+#     `attachment_save`. `enabled = false`
 #     by default, for every origin — `/rpc`, voice, `/a2a`, Matrix/Discord
 #     and ACP alike.
 #
-#     Inside an ACP session these same seven names reach the *editor's*
-#     machine instead, and this switch does not speak for it: what that
+#     `image_read(path)` reads one local JPEG/PNG/GIF/WebP (32 MiB input;
+#     over 5 MiB shrunk for display); `file_read` stays text-only.
+#     `attachment_save(attachment_id, path)` saves the same Discord/Matrix
+#     conversation's original, not the display resize. Both require this
+#     switch and are unavailable in ACP. Non-image attachments are also
+#     auto-fetched: 32 MiB/file, 8/post, 64 MiB/post, 1 GiB temporary store.
+#     Originals expire after 7 days: save before then; saved files are not
+#     auto-deleted. Capacity/download/cache failures become message notes.
+#
+#     Inside an ACP session the seven file/directory/shell names reach the
+#     *editor's* machine instead, and this switch does not speak for it: what that
 #     session may call is decided by the capabilities the connected editor
 #     declared at `initialize` (`fs.read_text_file`, `fs.write_text_file`,
 #     `terminal/*`), and a missing capability hides the tool rather than
@@ -345,13 +520,40 @@ system_prompt = "You are a helpful personal assistant."
 #     is the recommended way to do it once it is on.
 #   - `tavily_api_key` — enables the `web_search` tool. Omit to leave
 #     the tool unregistered.
+#   - `[tools.page_fetch]` — knobs for the `page_fetch` tool, the
+#     read-permission alternative to `curl` through the shell. The tool
+#     is ungrouped and its kind is `Fetch`, so the permission gate
+#     already treats it as safe and these are not access controls —
+#     they bound the fetch itself.
+#       - `max_bytes` (default 524288) — body bytes read from the
+#         response before the tool stops. The tool result is capped
+#         again at the shared output cap; this bounds what the network
+#         read costs.
+#       - `timeout_secs` (default 30) — the whole fetch, redirects
+#         included.
+#       - `user_agent` (default "sapphire-agent/page_fetch").
+#       - `allow_private` (default false) — re-admit the private
+#         ranges the tool refuses: LAN, CGNAT and ULA addresses, for
+#         self-hosted dashboards and local docs. Loopback and
+#         link-local stay refused either way — nothing legitimate on
+#         the web serves from the agent's own machine. **Host-only**:
+#         a synced workspace file may not set it, because it decides
+#         what "the agent's own network" means from this machine's
+#         point of view.
+#
+#     Registration follows the `fs` group's host switch, and
+#     `outbound_tools = false` on a session profile hides it like
+#     `web_search`.
 #   - `[tools.tool_rounds]` — how many tool rounds one turn may spend,
 #     split by whether the route can cancel a turn in flight. `interactive`
 #     covers ACP, which has `session/cancel` (the editor's Escape), and
 #     defaults to `0` — unbounded — so a long piece of delegated work runs
 #     to its end instead of stopping every ten rounds. `unattended` covers
-#     Matrix, Discord, `/rpc`, `/a2a` and the heartbeat, none of which can
-#     be interrupted, and defaults to 25. `0` means unbounded on either
+#     Matrix, Discord, Telegram, `/rpc`, `/a2a` and the heartbeat, which
+#     usually run with nobody watching, and defaults to 25. (A chat room
+#     can still steer its turn — a message sent mid-turn is read at the
+#     next round — end it by sending `!stop`, or end it and start the
+#     conversation over with `!reset`.) `0` means unbounded on either
 #     side; subagents are always judged `unattended`, whatever their
 #     parent is. These bound spend, not context — `[compression]` is what
 #     keeps the history in the window.
@@ -371,6 +573,8 @@ system_prompt = "You are a helpful personal assistant."
 #     tasks one session may have running, default 4. `subagent` with
 #     `background: true` returns at once and its result is delivered into
 #     the same conversation, at the next turn or between tool rounds.
+#     Over ACP the prompt is not answered until the session's background
+#     subagents and commands have finished.
 #     Background is available only from a session's main conversation.
 #     A background child never asks for permission. Calls the permission
 #     table already allows run normally; calls it would ask about run only
@@ -389,23 +593,15 @@ system_prompt = "You are a helpful personal assistant."
 #     server block above: that lets external AIs call sapphire-agent;
 #     this lets sapphire-agent call external MCP servers.
 #     MCP servers an ACP client provides over ACP need no entry here; see docs/sapphire-agent-tools.md.
-#   - `[tools.admin].room_profiles` — the room profiles whose sessions may
-#     use the config-file management tools (`heartbeat`, `autonomous`,
-#     `agents`), which add and edit the definitions under the workspace
-#     that the unattended loops later run. Values are `[room_profile.<name>]`
-#     keys, not room ids: a channel turn is judged by the profile its room
-#     resolves to, an ACP session by the profile its bearer token pinned, and
-#     voice / `/rpc` / A2A / the unattended loops by nothing (refused). Empty
-#     (the default) leaves all of them unregistered, the same shape as
-#     `[tools.host_access]`. The workspace layer may set it too, so whoever
-#     can write the synced workspace config can grant itself this.
+#   - `[tools.admin].enabled` is the host-local switch for the admin group.
+#     A turn also needs its session profile's `permission` to name a
+#     `[permission_profile.<name>]` whose `tools` lists `admin`. Registration
+#     requires the enabled host switch and at least one effective profile
+#     listing the group. The built-in default permission does not list admin.
+#     Admin access can rewrite unattended work; restrict API keys and channel
+#     `allowed_users` for sessions granted it. The old `room_profiles` key is
+#     rejected at startup.
 #
-#     `room_profiles = ["default"]` is the broad one: it names the implicit
-#     profile that every room no other profile claims falls through to, so
-#     list the profiles you actually mean. Anyone who can reach a session of
-#     a listed profile can rewrite, through the agent, what runs unattended
-#     — pair this with the profile's `devices` or the room's `allowed_users`.
-
 # Each `[[tools.mcp_servers]]` entry has a `name` (used as the tool
 # prefix) and a `type` selecting one of two transports:
 #
@@ -447,8 +643,14 @@ system_prompt = "You are a helpful personal assistant."
 # [tools]
 # tavily_api_key = "tvly-..."
 #
-# [tools.host_access]
+# [tools.shell]
 # enabled = false
+#
+# [tools.page_fetch]
+# max_bytes     = 524288                  # body bytes read per fetch
+# timeout_secs  = 30                      # whole fetch, redirects incl.
+# user_agent    = "sapphire-agent/page_fetch"
+# allow_private = false                   # host-only; LAN/CGNAT/ULA
 #
 # [tools.tool_rounds]
 # interactive = 0                           # ACP; 0 = unbounded
@@ -462,11 +664,14 @@ system_prompt = "You are a helpful personal assistant."
 # [tools.background]
 # max_per_session = 4                       # 0 = no background execution
 #
-# # Example: let the `ops` and `developer` room profiles manage the
-# # heartbeat/autonomous/agents definitions. Empty by default (all four
-# # tools unregistered).
+# # Example: let the ops session profile manage task definitions.
+# [session_profile.ops]
+# profile = "default"
+# permission = "ops"
+# [permission_profile.ops]
+# tools = ["fs", "admin"]
 # [tools.admin]
-# room_profiles = ["ops", "developer"]
+# enabled = true
 #
 # # Example: HTTP transport to a remote MCP server.
 # [[tools.mcp_servers]]
@@ -496,7 +701,7 @@ system_prompt = "You are a helpful personal assistant."
 # Voice pipeline (optional)
 # ─────────────────────────────────────────────────────────────────────
 # Enables the `voice/pipeline_run` method used by voice clients on `/rpc`
-# (sapphire-agent-desktop). Each room_profile can opt in via `voice_pipeline = "<name>"`.
+# (sapphire-agent-desktop). Each session_profile can opt in via `voice_pipeline = "<name>"`.
 # Without these blocks the method returns -32601 "Method not found".
 #
 # Local STT and TTS require the `voice-sherpa` cargo feature:
@@ -536,6 +741,10 @@ system_prompt = "You are a helpful personal assistant."
 # # api_key_env omitted → no Authorization header sent
 # # model / voice: pass through whatever the fork's catalogue defines
 #
+# [tts_provider.openai_selfhosted.irodori]  # Irodori-TTS-Server only
+# lora_adapter  = "/models/adapters/speaker-a"  # path on the TTS server
+# style_caption = "明るく元気で、楽しそうな話し方。"  # delivery, every utterance
+#
 # [tts_provider.vits_ja]            # local TTS, requires --features voice-sherpa
 # type   = "sherpa_onnx"
 # kind   = "vits"
@@ -548,10 +757,9 @@ system_prompt = "You are a helpful personal assistant."
 # duration_ms  = 200
 # frequency_hz = 440
 #
-# [room_profile.home_voice]
+# [session_profile.home_voice]
 # profile          = "casual"
 # voice_pipeline   = "default"
-# rooms            = []             # MCP-only; not bound to chat rooms
 #
 # # ── Voice-mode global settings ───────────────────────────────────────
 # # AI-name wake words can't be served by pre-trained KWS bundles
@@ -691,38 +899,24 @@ system_prompt = "You are a helpful personal assistant."
 #   sapphire-agent api-key restore <name-or-id>
 #
 # `add` and `rotate` print the token once. `--profile` is required and
-# takes the name of a `[room_profile.<n>]`: the room profile the key runs
+# takes the name of a `[session_profile.<n>]`: the session profile the key runs
 # under decides which LLM profile and which memory namespace its
 # conversations use — ambient-only devices included. The desktop app's
 # Settings › API keys does the same.
 
-# ── Timer (sapphire-timer over MCP) ─────────────────────────────────
-# Timers and Pomodoro presets live in sapphire-timer, which the agent
-# reaches as an ordinary MCP server: add it under [[tools.mcp_servers]]
-# and the LLM drives it through `mcp__<name>__timer_start`,
-# `timer_start_preset`, `timer_cancel`, `timer_status` and the
-# `preset_*` tools. Presets are sapphire-timer's (create them with its
-# `preset_add` tool); `[[timer.preset]]` here is no longer read.
-#
-# `server` names that entry so the agent can also *announce* the timer:
-# it watches sapphire-timer's `sapphire-timer://active` resource and,
-# when a step or the whole run ends, sends a message on the channel the
-# timer was started from — voice → voice, chat → chat, no fallback.
-# Without it the tools still work, but nothing is announced.
-#
-# sapphire-timer gives each MCP client one timer: over stdio the
-# `sapphire-timer mcp` process the agent launched, over HTTP the external
-# device the api_key belongs to. Starting a new one replaces the old.
+# ── Timer ───────────────────────────────────────────────────────────
+# Built in, with nothing to configure here: `timer_set`, `timer_preset`,
+# `timer_status` and `timer_cancel`, one timer at a time, announced on
+# the channel it was started from (voice → voice, chat → chat). Presets
+# are Markdown files, <workspace>/timer/<name>.md, edited by the agent
+# with `timer_config` from any room. `[timer] server` and
+# `[[timer.preset]]` are no longer read; start-up warns about them.
 
-# [[tools.mcp_servers]]
-# name    = "timer"
-# type    = "stdio"
-# command = "sapphire-timer"
-# args    = ["mcp"]
-# trust   = "edit"                          # so chat and voice can start it
-#
-# [timer]
-# server = "timer"
+# ── Random pick ─────────────────────────────────────────────────────
+# Built in, with nothing to configure here: `random_pick` draws from a
+# preset (<workspace>/random/<name>.md; `init` ships coin and dice)
+# or from choices given in the call. `random_config` edits the presets
+# from any room.
 
 # HTTP API (`/rpc`, `/a2a`, `/acp`, ambient ingest). Off unless this table
 # is present (or `serve --bind <addr>` is passed): the local clients —
@@ -739,8 +933,8 @@ system_prompt = "You are a helpful personal assistant."
 # Agent Client Protocol endpoint (GET /acp, WebSocket).
 # Lets an ACP client such as Zed drive this agent. Authentication resolves
 # like every other endpoint (token -> API key -> its profile, a
-# [room_profile.<name>]), and the token that
-# connects selects the room profile the ACP session runs under.
+# [session_profile.<name>]), and the token that
+# connects selects the session profile the ACP session runs under.
 # The workspace config layer may set this too.
 #
 # Tool permission is NOT configured here. Which tools need approval is
@@ -771,13 +965,13 @@ enabled = false
 # traffic on the tunnel in both directions.
 #keepalive_secs = 30
 
-# The room profile ACP on stdio runs under: `sapphire-agent acp`, which an
+# The session profile ACP on stdio runs under: `sapphire-agent acp`, which an
 # editor starts as its agent command on the machine the agent runs on. It
 # relays to the running agent over its local IPC endpoint (the agent loop
 # runs there), so no token is involved and no profile is picked by one —
 # name it here. Unset, `sapphire-agent acp` exits with an error. Independent
 # of `enabled`, which gates the WebSocket endpoint alone.
-#stdio_room_profile = "editor"
+#stdio_session_profile = "editor"
 
 # ---------------------------------------------------------------------------
 # [cli] — `sapphire-agent chat`
@@ -785,7 +979,7 @@ enabled = false
 # `sapphire-agent chat` (the REPL and `-m` one-shot client) and
 # `sapphire-agent-desktop` (the GUI) run on the machine the agent runs on and
 # reach it over the local IPC endpoint, the same way `sapphire-agent acp`
-# does, so no token picks their room profile — name it here. Unset, they
+# does, so no token picks their session profile — name it here. Unset, they
 # cannot open a session. The workspace layer may set it too.
 #[cli]
-#room_profile = "default"
+#profile = "default"

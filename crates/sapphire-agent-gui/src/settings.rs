@@ -8,7 +8,7 @@
 //! so a change made on another device restyles the companion too.
 //!
 //! The look last applied is kept on the device by corundum's store
-//! ([`attach_look_store`]), so the window opens in it before the bridge
+//! ([`attach_look_store`]), so the window opens in it before the server
 //! answers, or without one.
 
 use bevy::prelude::*;
@@ -117,7 +117,7 @@ impl Layout {
 }
 
 /// Keeps the look in corundum's store and puts back the one saved there,
-/// so the window opens in the last look before the bridge answers. A
+/// so the window opens in the last look before the server answers. A
 /// one-shot on the first `EguiPrimaryContextPass`, as the fonts are.
 pub(crate) fn attach_look_store(mut contexts: EguiContexts, mut done: Local<bool>) {
     if *done {

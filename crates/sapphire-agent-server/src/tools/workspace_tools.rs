@@ -1,11 +1,12 @@
+use crate::config::NamespaceAccess;
 use crate::provider::ToolSpec;
 use crate::tools::{Tool, ToolKind};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sapphire_framework::workspace::{FtsQuery, VectorQuery, WorkspaceState};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -31,17 +32,35 @@ fn lock(state: &WorkspaceState) -> &WorkspaceState {
 // caller that forgets to scope.
 
 tokio::task_local! {
-    static MEMORY_NAMESPACE_TL: String;
+    static MEMORY_NAMESPACE_TL: Vec<NamespaceAccess>;
 }
 
-/// Run `fut` with `MEMORY_NAMESPACE_TL` set to `namespace`. Used by the
-/// agent / API serve loops to scope per-turn tool executions to the
-/// caller's namespace.
+/// Run `fut` with `MEMORY_NAMESPACE_TL` set to `chain`: the caller's
+/// namespace first, then every namespace it reaches through `include`
+/// (`Config::resolve_namespace_access`). Used by the agent / API serve
+/// loops to scope per-turn tool executions. The memory tools default to
+/// the first entry and may be pointed at any other.
 pub fn scope_memory_namespace<F: std::future::Future>(
-    namespace: String,
+    chain: Vec<NamespaceAccess>,
     fut: F,
 ) -> impl std::future::Future<Output = F::Output> {
-    MEMORY_NAMESPACE_TL.scope(namespace, fut)
+    MEMORY_NAMESPACE_TL.scope(chain, fut)
+}
+
+/// The namespaces this turn's memory tools may use, own first, with whether
+/// each is writable. Falls back to `[default, writable]` outside a
+/// `scope_memory_namespace` (or for an empty scope).
+pub(crate) fn current_memory_chain() -> Vec<NamespaceAccess> {
+    MEMORY_NAMESPACE_TL
+        .try_with(|chain| chain.clone())
+        .ok()
+        .filter(|chain| !chain.is_empty())
+        .unwrap_or_else(|| {
+            vec![NamespaceAccess {
+                name: crate::config::DEFAULT_NAMESPACE_NAME.to_string(),
+                writable: true,
+            }]
+        })
 }
 
 /// The namespace this turn's tool calls should read/write under. Falls
@@ -52,9 +71,7 @@ pub fn scope_memory_namespace<F: std::future::Future>(
 /// conversation that delegated to it, the same way `scope_memory_namespace`
 /// already scopes every other tool call in a turn.
 pub(crate) fn current_memory_namespace() -> String {
-    MEMORY_NAMESPACE_TL
-        .try_with(|s| s.clone())
-        .unwrap_or_else(|_| crate::config::DEFAULT_NAMESPACE_NAME.to_string())
+    current_memory_chain().swap_remove(0).name
 }
 
 // ---------------------------------------------------------------------------
@@ -85,28 +102,76 @@ const MEMORY_CATEGORY_GUIDE: &str = "Category is mandatory and free-form, but pr
      'knowledge' (longer-form facts, procedures, decisions, learnings — default when unsure). \
      Other categories (e.g. 'recipe', 'project') may be introduced freely.";
 
+/// The optional `namespace` argument: absent or `null` means this
+/// conversation's own namespace; anything but a string is an error rather
+/// than a silent fall-back to the own namespace.
+fn namespace_arg(input: &Value) -> Result<Option<&str>> {
+    match input.get("namespace") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(ns)) => Ok(Some(ns)),
+        Some(other) => anyhow::bail!("namespace must be a string, got {other}"),
+    }
+}
+
+/// `memory/<namespace>/<category>/<slug>.md`, relative and absolute.
+/// `namespace` absent means this turn's own; present, it must be one of
+/// `current_memory_chain()`, and with `write` set it must be writable.
 fn memory_entry_path(
     state: &WorkspaceState,
+    namespace: Option<&str>,
     category: &str,
     slug: &str,
+    write: bool,
 ) -> Result<(String, std::path::PathBuf)> {
+    memory_entry_target(state, namespace, category, slug, write).map(|(rel, abs, _)| (rel, abs))
+}
+
+/// `memory_entry_path`, plus whether the resolved namespace is writable
+/// here (always true when `write` is set, or the call fails).
+fn memory_entry_target(
+    state: &WorkspaceState,
+    namespace: Option<&str>,
+    category: &str,
+    slug: &str,
+    write: bool,
+) -> Result<(String, std::path::PathBuf, bool)> {
     validate_segment("category", category)?;
     validate_segment("slug", slug)?;
-    let namespace = current_memory_namespace();
+    let chain = current_memory_chain();
+    let (namespace, writable) = match namespace {
+        None => (chain[0].name.clone(), chain[0].writable),
+        Some(ns) => {
+            validate_segment("namespace", ns)?;
+            let Some(entry) = chain.iter().find(|c| c.name == ns) else {
+                anyhow::bail!(
+                    "namespace '{ns}' is not available here; choose one of: {}",
+                    chain
+                        .iter()
+                        .map(|c| c.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            };
+            (ns.to_string(), entry.writable)
+        }
+    };
+    if write && !writable {
+        anyhow::bail!("namespace '{namespace}' is read-only here");
+    }
     let rel = format!("memory/{namespace}/{category}/{slug}.md");
     let abs = lock(state).workspace.root.join(&rel);
-    Ok((rel, abs))
+    Ok((rel, abs, writable))
 }
 
 /// YAML frontmatter tracked on each memory entry file.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct MemoryMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    created_at: Option<DateTime<Utc>>,
+    created_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    updated_at: Option<DateTime<Utc>>,
+    updated_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_read_at: Option<DateTime<Utc>>,
+    last_read_at: Option<Timestamp>,
     #[serde(default)]
     read_count: u64,
 }
@@ -148,6 +213,13 @@ fn memory_entry_schema(include_content: bool) -> serde_json::Value {
             "description": "File stem (without .md), e.g. \"sapphire-agent-memory-design\" or \"2026-04-10\"."
         }),
     );
+    props.insert(
+        "namespace".into(),
+        json!({
+            "type": "string",
+            "description": "Memory namespace to use, from the list under # Memory. Omit for this conversation's own namespace. Namespaces marked (read-only) there can be read but not written."
+        }),
+    );
     let mut required = vec!["category", "slug"];
     if include_content {
         props.insert(
@@ -179,11 +251,13 @@ impl MemoryAddTool {
         let description = format!(
             "Create a new memory entry at memory/<category>/<slug>.md. \
              Fails if the file already exists (use memory_update to overwrite). \
-             Each file holds one self-contained entry retrievable via workspace_search. {MEMORY_CATEGORY_GUIDE}"
+             Each file holds one self-contained entry retrievable via workspace_search (when file tools are available). {MEMORY_CATEGORY_GUIDE}"
         );
         Self {
             state,
             spec: ToolSpec {
+                kind: ToolKind::Edit,
+                group: None,
                 name: "memory_add".into(),
                 description: description.into(),
                 input_schema: memory_entry_schema(true),
@@ -194,10 +268,6 @@ impl MemoryAddTool {
 
 #[async_trait]
 impl Tool for MemoryAddTool {
-    fn kind(&self) -> ToolKind {
-        ToolKind::Edit
-    }
-
     fn spec(&self) -> &ToolSpec {
         &self.spec
     }
@@ -206,11 +276,12 @@ impl Tool for MemoryAddTool {
         let category = input["category"].as_str().context("missing 'category'")?;
         let slug = input["slug"].as_str().context("missing 'slug'")?;
         let content = input["content"].as_str().context("missing 'content'")?;
-        let (rel, abs) = memory_entry_path(&self.state, category, slug)?;
+        let (rel, abs) =
+            memory_entry_path(&self.state, namespace_arg(input)?, category, slug, true)?;
         if abs.exists() {
             anyhow::bail!("{rel} already exists; use memory_update to overwrite");
         }
-        let now = Utc::now();
+        let now = Timestamp::now();
         let meta = MemoryMeta {
             created_at: Some(now),
             updated_at: Some(now),
@@ -238,6 +309,8 @@ impl MemoryUpdateTool {
         Self {
             state,
             spec: ToolSpec {
+                kind: ToolKind::Edit,
+                group: None,
                 name: "memory_update".into(),
                 description: "Overwrite an existing memory entry at \
                     memory/<category>/<slug>.md. Fails if the file does not exist \
@@ -251,10 +324,6 @@ impl MemoryUpdateTool {
 
 #[async_trait]
 impl Tool for MemoryUpdateTool {
-    fn kind(&self) -> ToolKind {
-        ToolKind::Edit
-    }
-
     fn spec(&self) -> &ToolSpec {
         &self.spec
     }
@@ -263,13 +332,14 @@ impl Tool for MemoryUpdateTool {
         let category = input["category"].as_str().context("missing 'category'")?;
         let slug = input["slug"].as_str().context("missing 'slug'")?;
         let content = input["content"].as_str().context("missing 'content'")?;
-        let (rel, abs) = memory_entry_path(&self.state, category, slug)?;
+        let (rel, abs) =
+            memory_entry_path(&self.state, namespace_arg(input)?, category, slug, true)?;
         if !abs.exists() {
             anyhow::bail!("{rel} does not exist; use memory_add to create it");
         }
         let raw = std::fs::read_to_string(&abs).with_context(|| format!("Failed to read {rel}"))?;
         let (mut meta, _old_body) = parse_memory_file(&raw);
-        let now = Utc::now();
+        let now = Timestamp::now();
         meta.updated_at = Some(now);
         if meta.created_at.is_none() {
             meta.created_at = Some(now);
@@ -295,6 +365,8 @@ impl MemoryAppendTool {
         Self {
             state,
             spec: ToolSpec {
+                kind: ToolKind::Edit,
+                group: None,
                 name: "memory_append".into(),
                 description: "Append content to the end of a memory entry at \
                     memory/<category>/<slug>.md, creating the file if it does \
@@ -313,10 +385,6 @@ impl MemoryAppendTool {
 
 #[async_trait]
 impl Tool for MemoryAppendTool {
-    fn kind(&self) -> ToolKind {
-        ToolKind::Edit
-    }
-
     fn spec(&self) -> &ToolSpec {
         &self.spec
     }
@@ -325,8 +393,9 @@ impl Tool for MemoryAppendTool {
         let category = input["category"].as_str().context("missing 'category'")?;
         let slug = input["slug"].as_str().context("missing 'slug'")?;
         let content = input["content"].as_str().context("missing 'content'")?;
-        let (rel, abs) = memory_entry_path(&self.state, category, slug)?;
-        let now = Utc::now();
+        let (rel, abs) =
+            memory_entry_path(&self.state, namespace_arg(input)?, category, slug, true)?;
+        let now = Timestamp::now();
 
         let (meta, new_body, created) = if abs.exists() {
             let raw =
@@ -378,11 +447,14 @@ impl MemoryReadTool {
         Self {
             state,
             spec: ToolSpec {
+                kind: ToolKind::Read,
+                group: None,
                 name: "memory_read".into(),
                 description: "Read a memory entry at memory/<category>/<slug>.md \
                     and return its body. Side effect: updates the file's \
                     frontmatter (last_read_at = now, read_count += 1) so that \
-                    recency and frequency can inform future weighting. \
+                    recency and frequency can inform future weighting, \
+                    except in a namespace that is read-only here. \
                     Use file_read instead for a non-tracking read."
                     .into(),
                 input_schema: memory_entry_schema(false),
@@ -393,10 +465,6 @@ impl MemoryReadTool {
 
 #[async_trait]
 impl Tool for MemoryReadTool {
-    fn kind(&self) -> ToolKind {
-        ToolKind::Read
-    }
-
     fn spec(&self) -> &ToolSpec {
         &self.spec
     }
@@ -404,13 +472,19 @@ impl Tool for MemoryReadTool {
     async fn execute(&self, input: &serde_json::Value) -> Result<String> {
         let category = input["category"].as_str().context("missing 'category'")?;
         let slug = input["slug"].as_str().context("missing 'slug'")?;
-        let (rel, abs) = memory_entry_path(&self.state, category, slug)?;
+        let (rel, abs, writable) =
+            memory_entry_target(&self.state, namespace_arg(input)?, category, slug, false)?;
         if !abs.exists() {
             anyhow::bail!("{rel} does not exist");
         }
         let raw = std::fs::read_to_string(&abs).with_context(|| format!("Failed to read {rel}"))?;
         let (mut meta, body) = parse_memory_file(&raw);
-        meta.last_read_at = Some(Utc::now());
+        // A namespace this turn may only read is never rewritten, not even
+        // for the read counters.
+        if !writable {
+            return Ok(body);
+        }
+        meta.last_read_at = Some(Timestamp::now());
         meta.read_count = meta.read_count.saturating_add(1);
         let serialized = serialize_memory_file(&meta, &body)?;
         if let Err(e) = lock(&self.state).write_file(Path::new(&rel), &serialized) {
@@ -433,6 +507,8 @@ impl MemoryRemoveTool {
         Self {
             state,
             spec: ToolSpec {
+                kind: ToolKind::Delete,
+                group: None,
                 name: "memory_remove".into(),
                 description: "Delete a memory entry at memory/<category>/<slug>.md.".into(),
                 input_schema: memory_entry_schema(false),
@@ -443,10 +519,6 @@ impl MemoryRemoveTool {
 
 #[async_trait]
 impl Tool for MemoryRemoveTool {
-    fn kind(&self) -> ToolKind {
-        ToolKind::Delete
-    }
-
     fn spec(&self) -> &ToolSpec {
         &self.spec
     }
@@ -454,7 +526,8 @@ impl Tool for MemoryRemoveTool {
     async fn execute(&self, input: &serde_json::Value) -> Result<String> {
         let category = input["category"].as_str().context("missing 'category'")?;
         let slug = input["slug"].as_str().context("missing 'slug'")?;
-        let (rel, abs) = memory_entry_path(&self.state, category, slug)?;
+        let (rel, abs) =
+            memory_entry_path(&self.state, namespace_arg(input)?, category, slug, true)?;
         if !abs.exists() {
             anyhow::bail!("{rel} does not exist");
         }
@@ -478,6 +551,8 @@ impl WorkspaceSearchTool {
         Self {
             state,
             spec: ToolSpec {
+                kind: ToolKind::Search,
+                group: Some(crate::config::ToolGroup::Fs),
                 name: "workspace_search".into(),
                 description: "Search across all indexed files in the workspace. \
                     Two modes are available: \
@@ -512,10 +587,6 @@ impl WorkspaceSearchTool {
 
 #[async_trait]
 impl Tool for WorkspaceSearchTool {
-    fn kind(&self) -> ToolKind {
-        ToolKind::Search
-    }
-
     fn spec(&self) -> &ToolSpec {
         &self.spec
     }
@@ -583,6 +654,8 @@ impl WorkspaceSyncTool {
         Self {
             state,
             spec: ToolSpec {
+                kind: ToolKind::Other,
+                group: Some(crate::config::ToolGroup::Fs),
                 name: "workspace_sync".into(),
                 description: "Re-index the workspace so files changed outside \
                     the agent become searchable. Does not touch git."
@@ -611,5 +684,235 @@ impl Tool for WorkspaceSyncTool {
         Ok(format!(
             "Synced: {upserted} files indexed, {removed} removed."
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::test_cache_dir;
+    use sapphire_framework::workspace::{AppContext, Workspace};
+
+    static TEST_CTX: AppContext = AppContext::new("sapphire-agent").allow_external_paths();
+
+    fn test_state() -> Arc<WorkspaceState> {
+        // Every call site goes through `test_cache_dir`, so the cache dir
+        // is per user and per test process. `set_cache_dir` is
+        // first-writer-wins (a `OnceCell`), so every test in this module
+        // shares the one path.
+        TEST_CTX.set_cache_dir(test_cache_dir("sapphire-agent-tools-test-cache"));
+        // Each invocation gets its own root, leaked with the state: the
+        // state's background workers outlive the test fn, and reusing one
+        // root would let a leaked state's index see another test's files.
+        let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        std::fs::create_dir_all(dir.path().join(".sapphire-agent")).unwrap();
+        let ws = Workspace::from_root(&TEST_CTX, dir.path()).unwrap();
+        Arc::new(WorkspaceState::open(ws).unwrap())
+    }
+
+    fn chain(names: &[&str]) -> Vec<NamespaceAccess> {
+        names
+            .iter()
+            .map(|s| NamespaceAccess {
+                name: s.to_string(),
+                writable: true,
+            })
+            .collect()
+    }
+
+    /// `mom` writable, `public` read-only.
+    fn read_only_chain() -> Vec<NamespaceAccess> {
+        let mut c = chain(&["mom", "public"]);
+        c[1].writable = false;
+        c
+    }
+
+    #[tokio::test]
+    async fn non_string_namespace_is_refused() {
+        let state = test_state();
+        let tool = MemoryAddTool::new(Arc::clone(&state));
+        let input = json!({"namespace": 7, "category": "knowledge", "slug": "x", "content": "hi"});
+        let err = scope_memory_namespace(chain(&["mom", "family"]), tool.execute(&input))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("namespace"), "{err}");
+        assert!(!root(&state).join("memory/mom/knowledge/x.md").exists());
+    }
+
+    #[test]
+    fn null_namespace_means_own() {
+        assert_eq!(namespace_arg(&json!({"namespace": null})).unwrap(), None);
+        assert_eq!(namespace_arg(&json!({})).unwrap(), None);
+        assert_eq!(
+            namespace_arg(&json!({"namespace": "family"})).unwrap(),
+            Some("family")
+        );
+    }
+
+    fn root(state: &WorkspaceState) -> std::path::PathBuf {
+        lock(state).workspace.root.clone()
+    }
+
+    #[tokio::test]
+    async fn memory_add_defaults_to_own_namespace() {
+        let state = test_state();
+        let tool = MemoryAddTool::new(Arc::clone(&state));
+        let input = json!({"category": "knowledge", "slug": "x", "content": "hi"});
+        scope_memory_namespace(chain(&["mom", "family"]), tool.execute(&input))
+            .await
+            .unwrap();
+        assert!(root(&state).join("memory/mom/knowledge/x.md").is_file());
+    }
+
+    #[tokio::test]
+    async fn memory_add_writes_to_included_namespace() {
+        let state = test_state();
+        let tool = MemoryAddTool::new(Arc::clone(&state));
+        let input =
+            json!({"namespace": "family", "category": "knowledge", "slug": "x", "content": "hi"});
+        let out = scope_memory_namespace(chain(&["mom", "family"]), tool.execute(&input))
+            .await
+            .unwrap();
+        assert!(out.contains("memory/family/"), "{out}");
+        assert!(root(&state).join("memory/family/knowledge/x.md").is_file());
+        assert!(!root(&state).join("memory/mom/knowledge/x.md").exists());
+    }
+
+    #[tokio::test]
+    async fn memory_read_reads_included_namespace() {
+        let state = test_state();
+        let path = root(&state).join("memory/family/knowledge/x.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "shared fact").unwrap();
+        let tool = MemoryReadTool::new(Arc::clone(&state));
+        let input = json!({"namespace": "family", "category": "knowledge", "slug": "x"});
+        let out = scope_memory_namespace(chain(&["mom", "family"]), tool.execute(&input))
+            .await
+            .unwrap();
+        assert!(out.contains("shared fact"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn out_of_chain_namespace_is_refused() {
+        let state = test_state();
+        let tool = MemoryAddTool::new(Arc::clone(&state));
+        let input =
+            json!({"namespace": "admin", "category": "knowledge", "slug": "x", "content": "hi"});
+        let err = scope_memory_namespace(chain(&["mom", "family"]), tool.execute(&input))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mom, family"), "{err}");
+        assert!(!root(&state).join("memory/admin").exists());
+    }
+
+    #[tokio::test]
+    async fn invalid_namespace_segment_is_refused() {
+        let state = test_state();
+        let tool = MemoryAddTool::new(Arc::clone(&state));
+        for bad in ["", "../default", "a/b"] {
+            let input =
+                json!({"namespace": bad, "category": "knowledge", "slug": "x", "content": "hi"});
+            let res = scope_memory_namespace(chain(&["mom", "family"]), tool.execute(&input)).await;
+            assert!(res.is_err(), "{bad:?}");
+        }
+        assert!(!root(&state).join("memory").exists());
+    }
+
+    #[tokio::test]
+    async fn transitive_include_is_reachable() {
+        let cfg = crate::config::Config::parse_for_test(
+            "[memory_namespace.mom]\ninclude = [\"family\"]\n\
+             [memory_namespace.family]\ninclude = [\"household\"]\n\
+             [memory_namespace.household]\n",
+        );
+        let state = test_state();
+        let tool = MemoryAddTool::new(Arc::clone(&state));
+        let input = json!({"namespace": "household", "category": "knowledge", "slug": "x", "content": "hi"});
+        scope_memory_namespace(cfg.resolve_namespace_access("mom"), tool.execute(&input))
+            .await
+            .unwrap();
+        assert!(
+            root(&state)
+                .join("memory/household/knowledge/x.md")
+                .is_file()
+        );
+    }
+
+    #[tokio::test]
+    async fn current_memory_chain_defaults_outside_scope() {
+        assert_eq!(current_memory_chain(), chain(&["default"]));
+        let inner = scope_memory_namespace(chain(&["mom", "family"]), async {
+            (current_memory_namespace(), current_memory_chain())
+        })
+        .await;
+        assert_eq!(inner, ("mom".to_string(), chain(&["mom", "family"])));
+    }
+
+    #[tokio::test]
+    async fn memory_writes_refuse_read_only_namespace() {
+        let state = test_state();
+        let path = root(&state).join("memory/public/knowledge/x.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "original").unwrap();
+        let base =
+            json!({"namespace": "public", "category": "knowledge", "slug": "x", "content": "new"});
+        let tools: Vec<Box<dyn Tool>> = vec![
+            Box::new(MemoryAddTool::new(Arc::clone(&state))),
+            Box::new(MemoryUpdateTool::new(Arc::clone(&state))),
+            Box::new(MemoryAppendTool::new(Arc::clone(&state))),
+            Box::new(MemoryRemoveTool::new(Arc::clone(&state))),
+        ];
+        for tool in &tools {
+            let mut input = base.clone();
+            if tool.spec().name == "memory_add" {
+                input["slug"] = json!("fresh");
+            }
+            let err = scope_memory_namespace(read_only_chain(), tool.execute(&input))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("read-only"), "{}: {err}", tool.spec().name);
+        }
+        assert!(
+            !root(&state)
+                .join("memory/public/knowledge/fresh.md")
+                .exists()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+    }
+
+    #[tokio::test]
+    async fn memory_read_reads_read_only_namespace() {
+        let state = test_state();
+        let path = root(&state).join("memory/public/knowledge/x.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "public fact").unwrap();
+        let tool = MemoryReadTool::new(Arc::clone(&state));
+        let input = json!({"namespace": "public", "category": "knowledge", "slug": "x"});
+        let out = scope_memory_namespace(read_only_chain(), tool.execute(&input))
+            .await
+            .unwrap();
+        assert!(out.contains("public fact"), "{out}");
+        // A read-only namespace is not rewritten to bump the read counters.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "public fact");
+    }
+
+    #[tokio::test]
+    async fn memory_read_bumps_counters_in_writable_namespace() {
+        let state = test_state();
+        let path = root(&state).join("memory/mom/knowledge/x.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "own fact").unwrap();
+        let tool = MemoryReadTool::new(Arc::clone(&state));
+        let input = json!({"category": "knowledge", "slug": "x"});
+        let out = scope_memory_namespace(read_only_chain(), tool.execute(&input))
+            .await
+            .unwrap();
+        assert!(out.contains("own fact"), "{out}");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("read_count: 1"), "{raw}");
+        assert!(raw.contains("last_read_at:"), "{raw}");
     }
 }

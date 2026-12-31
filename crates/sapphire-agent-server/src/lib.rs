@@ -18,6 +18,7 @@ mod agent;
 mod agents;
 mod ambient;
 mod app_server;
+mod attachment_store;
 mod autonomous;
 mod autonomous_config;
 mod avatar_store;
@@ -39,13 +40,17 @@ mod memory_compaction;
 mod periodic_log;
 mod placement;
 mod provider;
+mod random_config;
 mod serve;
 mod session;
 mod session_log;
 mod session_storage;
 mod skills;
 mod subagent_cache;
+#[cfg(test)]
+mod test_support;
 mod timer;
+mod timer_config;
 mod tool_payload_cache;
 mod tools;
 mod voice;
@@ -55,6 +60,7 @@ use agent::Agent;
 use anyhow::{Context, Result};
 use channel::discord::DiscordChannel;
 use channel::matrix::MatrixChannel;
+use channel::telegram::TelegramChannel;
 use config::{Config, LoadedConfig};
 use heartbeat::Heartbeat;
 use periodic_log::{
@@ -84,6 +90,15 @@ pub use device_auth::configured_key_profiles;
 /// both present. ring keeps every connection on the provider it used before.
 pub fn install_crypto_provider() {
     // Err only when one is already installed, which is what we want anyway.
+    //
+    // rustls 0.23.48 deprecated the ring default provider (its
+    // `default_provider()` carries a "no support for post-quantum
+    // algorithms" note); the workspace builds with `-D warnings`, so the
+    // deprecation is acknowledged here rather than allowed crate-wide.
+    // Deliberately not switched to aws-lc-rs: matrix-sdk's backend is a
+    // process-wide singleton too, and ring keeps every connection on the
+    // provider it used before.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
@@ -118,7 +133,7 @@ pub fn init_app_ctx() {
     );
 }
 use session::SessionStore;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_util::sync::CancellationToken;
@@ -131,7 +146,7 @@ use workspace::Workspace;
 /// falling back to the default namespace for old files that predate
 /// the field. Every other channel (Matrix/Discord `"channel"`
 /// sessions) has no such field and resolves via
-/// `Config::namespace_for_room` instead.
+/// `Config::namespace_for_session` instead.
 ///
 /// Extracted to a named function (rather than inlined as a closure)
 /// so it can be unit-tested directly.
@@ -146,7 +161,7 @@ fn daily_log_catchup_predicate(
             .unwrap_or(config::DEFAULT_NAMESPACE_NAME)
             == namespace
     } else {
-        config.namespace_for_room(&meta.room_id) == namespace
+        config.namespace_for_session(&meta.room_id) == namespace
     }
 }
 
@@ -199,19 +214,12 @@ fn consult_room_warnings(config: &config::Config) -> Vec<String> {
         return Vec::new();
     };
     let mut lines = Vec::new();
-    let listed = config
-        .discord
-        .as_ref()
-        .is_some_and(|d| d.channel_ids.iter().any(|c| c == room))
-        || config
-            .matrix
-            .as_ref()
-            .is_some_and(|m| m.room_ids.iter().any(|r| r == room))
-        || discord_listens_to_room(config, room);
+    let listed = config.channels().any(|(_, r)| r.room_id == room)
+        || wildcard_channel_for_room(config, room).is_some();
     if !listed {
         lines.push(format!(
-            "  Consult room      : {room} is in neither discord.channel_ids nor \
-             matrix.room_ids: ask_human will refuse"
+            "  Consult room      : {room} is not in matrix.rooms, discord.rooms, or \
+             telegram.rooms: ask_human will refuse"
         ));
     }
     if !config.autonomous.enabled {
@@ -223,14 +231,43 @@ fn consult_room_warnings(config: &config::Config) -> Vec<String> {
     lines
 }
 
-/// Whether Discord listens in `room` without listing it: an empty
-/// `channel_ids` means every channel, and a Discord channel ID is numeric.
-fn discord_listens_to_room(config: &config::Config, room: &str) -> bool {
-    config
-        .discord
-        .as_ref()
-        .is_some_and(|d| d.channel_ids.is_empty())
+/// Infer a route for an unlisted consult room when its channel listens everywhere.
+fn wildcard_channel_for_room(config: &config::Config, room: &str) -> Option<&'static str> {
+    if config.matrix.as_ref().is_some_and(|m| m.rooms.is_empty())
+        && matrix_sdk::ruma::RoomId::parse(room).is_ok()
+    {
+        Some("matrix")
+    } else if config.discord.as_ref().is_some_and(|d| d.rooms.is_empty())
         && room.parse::<u64>().is_ok()
+    {
+        Some("discord")
+    } else if config.telegram.as_ref().is_some_and(|t| t.rooms.is_empty())
+        && channel::telegram::split_room_id(room).is_ok()
+    {
+        Some("telegram")
+    } else {
+        None
+    }
+}
+
+/// Prefer the first configured Matrix room, then Discord, then Telegram.
+fn default_heartbeat_room(config: &config::Config) -> Option<&str> {
+    config
+        .matrix
+        .as_ref()
+        .and_then(config::MatrixConfig::primary_room_id)
+        .or_else(|| {
+            config
+                .discord
+                .as_ref()
+                .and_then(config::DiscordConfig::primary_room_id)
+        })
+        .or_else(|| {
+            config
+                .telegram
+                .as_ref()
+                .and_then(config::TelegramConfig::primary_room_id)
+        })
 }
 
 /// `consult_timeout_hours` as a duration, clamped to
@@ -247,17 +284,21 @@ fn consult_timeout(hours: u64) -> std::time::Duration {
 
 /// `verify`'s API key section: the keys of the workspace the agent serves
 /// and the room profile each runs under, so a key that would be refused
-/// shows up before a request is. Also the `[room_profile.<n>].devices`
+/// shows up before a request is. Also the `[session_profile.<n>].devices`
 /// fallback for keys from before profiles, and any entry of it naming no
 /// key. Reads the key files without changing them.
-fn verify_api_keys(auth: &device_auth::DeviceAuth, root: Option<&std::path::Path>) {
+fn verify_api_keys(
+    auth: &device_auth::DeviceAuth,
+    root: Option<&std::path::Path>,
+    config: &config::Config,
+) {
     use sapphire_framework::keys::{KeyStore, MIGRATED, store_dir};
 
     let bindings = auth.bindings();
     if !bindings.is_empty() {
         println!("  Device bindings   : (for API keys from before key profiles)");
         for (selector, rp) in &bindings {
-            println!("    {selector:<20} -> room_profile '{rp}'");
+            println!("    {selector:<20} -> session_profile '{rp}'");
         }
     }
     let Some(root) = root else {
@@ -284,17 +325,21 @@ fn verify_api_keys(auth: &device_auth::DeviceAuth, root: Option<&std::path::Path
     };
     let live: Vec<_> = store.list().iter().filter(|k| !k.is_retired()).collect();
     println!("  API keys          : {} in {}", live.len(), dir.display());
+    let remote = config.remote_agent_profile_names();
     for key in &live {
         let profile = key.profile.as_str();
-        if auth.is_room_profile(profile) {
+        // The session profile this key's token drives, if any.
+        let bound = if auth.is_session_profile(profile) {
             println!(
-                "    {:<20} {} -> room_profile '{profile}'",
+                "    {:<20} {} -> session_profile '{profile}'",
                 key.name, key.id
             );
+            Some(profile)
         } else if profile == MIGRATED {
-            match auth.legacy_binding(key.id.as_str(), &key.name) {
+            let rp = auth.legacy_binding(key.id.as_str(), &key.name);
+            match rp {
                 Some(rp) => println!(
-                    "    {:<20} {} -> room_profile '{rp}' (by `devices`; re-issue it with \
+                    "    {:<20} {} -> session_profile '{rp}' (by `devices`; re-issue it with \
                      `--profile {rp}`)",
                     key.name, key.id
                 ),
@@ -304,10 +349,20 @@ fn verify_api_keys(auth: &device_auth::DeviceAuth, root: Option<&std::path::Path
                     key.name, key.id
                 ),
             }
+            rp
         } else {
             println!(
                 "    {:<20} {} -> profile '{profile}' is no room profile: its token is refused (403)",
                 key.name, key.id
+            );
+            None
+        };
+        if let Some(p) = bound
+            && remote.iter().any(|r| r == p)
+        {
+            println!(
+                "    warning: key '{}' drives session_profile '{p}', which talks to remote agents",
+                key.name
             );
         }
     }
@@ -325,6 +380,63 @@ fn verify_api_keys(auth: &device_auth::DeviceAuth, root: Option<&std::path::Path
             println!("    {selector:<20} names no API key");
         }
     }
+}
+
+/// Path of the config a Linux-shaped install would use, given a home:
+/// `<home>/.config/sapphire-agent/config.toml`.
+///
+/// `ProjectDirs` already puts the default there on Linux, so this only differs
+/// from [`Config::default_path`] on hosts whose default lives elsewhere —
+/// macOS (`~/Library/Application Support`) above all.
+fn linux_style_config_path(home: Option<&Path>) -> Option<PathBuf> {
+    let home = home.filter(|h| !h.as_os_str().is_empty())?;
+    Some(
+        home.join(".config")
+            .join("sapphire-agent")
+            .join("config.toml"),
+    )
+}
+
+/// The path to warn about, or `None` when there is nothing to say.
+///
+/// `config_path` is the config in use and `home` its home directory. A warning
+/// is owed when a config sits at the Linux-shaped path, that path is not the
+/// one in use, and the two are not the same file.
+///
+/// Same-file is checked by canonicalising both, because the same file spelled
+/// differently — a `./` in the middle, a symlinked home, a relative path — is
+/// not a stray, and saying so would be wrong.
+fn stray_config_path(config_path: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let stray = linux_style_config_path(home)?;
+    if !stray.is_file() {
+        return None;
+    }
+    let same = std::fs::canonicalize(&stray)
+        .ok()
+        .zip(std::fs::canonicalize(config_path).ok())
+        .is_some_and(|(a, b)| a == b);
+    (!same).then_some(stray)
+}
+
+/// Warn when a config is sitting where this host does not read it.
+///
+/// A config at a path nothing reads is the quiet kind of mistake: the server
+/// comes up, answers, and simply runs on different settings than the file the
+/// operator edited. Saying so at load time costs one line and names both
+/// paths. It is a warning, never an error — the config in use is the one that
+/// was asked for, and the other one may be intentional.
+fn warn_if_stray_config(config_path: &Path, home: Option<&Path>) {
+    let Some(stray) = stray_config_path(config_path, home) else {
+        return;
+    };
+    tracing::warn!(
+        "Config in use is {}, but a config also exists at {} which is not the one this host \
+         reads. Pass it explicitly (`sapphire-agent --config {} serve`) or move it to the path \
+         in use.",
+        config_path.display(),
+        stray.display(),
+        stray.display()
+    );
 }
 
 /// Load the layered config, refusing one that uses removed settings.
@@ -395,6 +507,10 @@ pub async fn acp_stdio() -> Result<()> {
 
 async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
     let config_path = config.unwrap_or_else(Config::default_path);
+    warn_if_stray_config(
+        &config_path,
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+    );
     // The framework's selected workspace decides which workspace the agent
     // serves; `workspace_dir` is only where a first start migrates it from.
     let selection = app_server::selection()?;
@@ -404,6 +520,43 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
         // config it would refuse is one it serves without below.
         .and_then(|loaded| {
             if serving {
+                let errors = loaded.config.validate_task_profiles(
+                    &heartbeat_config::load_heartbeat_dir(&loaded.workspace_dir.join("heartbeat")),
+                    &autonomous_config::load_autonomous_dir(
+                        &loaded.workspace_dir.join("autonomous"),
+                    ),
+                );
+                if !errors.is_empty() {
+                    anyhow::bail!(
+                        "invalid task session profile references:\n  - {}",
+                        errors.join("\n  - ")
+                    );
+                }
+                let errors = loaded.config.validate_session_profiles();
+                if !errors.is_empty() {
+                    anyhow::bail!(
+                        "invalid session profile references:\n  - {}",
+                        errors.join("\n  - ")
+                    );
+                }
+                let tokens = loaded
+                    .config
+                    .missing_remote_agent_tokens(&|v| std::env::var(v).ok());
+                if !tokens.is_empty() {
+                    anyhow::bail!(
+                        "remote agent tokens missing:\n  - {}",
+                        tokens.join("\n  - ")
+                    );
+                }
+                for line in loaded.config.remote_agent_warnings() {
+                    tracing::warn!("{line}");
+                }
+                for line in loaded
+                    .config
+                    .missing_prompt_file_overrides(&loaded.workspace_dir)
+                {
+                    tracing::warn!("{line}; the root file is used alone");
+                }
                 ProviderRegistry::from_config(&loaded.config)
                     .context("Failed to build provider registry")?;
             }
@@ -473,9 +626,15 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
 
     if config.timer.retired_presets.is_some() {
         tracing::warn!(
-            "Ignoring [[timer.preset]] in the config: timer presets moved to sapphire-timer, \
-             which the agent reaches through `[timer] server`. Recreate them there (its \
-             `preset_add` tool) and remove them from this file."
+            "Ignoring [[timer.preset]] in the config: timer presets are Markdown files now. \
+             Move each to <workspace>/timer/<name>.md (frontmatter `cycles` and `steps`) and \
+             remove it from this file."
+        );
+    }
+    if config.timer.server.is_some() {
+        tracing::warn!(
+            "Ignoring [timer] server in the config: the agent runs timers itself again, so \
+             it no longer follows a sapphire-timer server. Remove the setting."
         );
     }
 
@@ -517,7 +676,7 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
             // ── Split sessions/<ns>/{api,rpc}/ into cross-device + legacy-voice ─
             // Quarantines pre-redesign voice files (their `voice-<hash>`
             // names can't be re-hydrated into the new
-            // `(device_id, room_profile)` keying) and moves remaining
+            // `(device_id, session_profile)` keying) and moves remaining
             // sessions into the new `cross-device/` directory, rewriting
             // stored `meta.channel = "api"` → `"rpc"` along the way.
             if let Err(e) = migrate_to_device_default_layout(&sessions_base_for_migration) {
@@ -542,13 +701,13 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
             let acp_tunnel = serve::acp_tunnel::AcpTunnel::default();
             let chat_tunnel = serve::chat_ipc::ChatTunnel::default();
             let server = app_server::build(edition)
-                .key_profiles(device_auth::room_key_profiles(&config.room_profiles))
+                .key_profiles(device_auth::room_key_profiles(&config.session_profiles))
                 .extend({
                     let acp = acp_tunnel.clone();
                     let chat = chat_tunnel.clone();
                     move |router| chat.router(acp.router(router))
                 });
-            let (server, sync_runtime) = app_server::with_sync(server)?;
+            let (server, sync_runtime) = app_server::with_sync(server);
             let host = Arc::clone(server.host());
             let server_task = {
                 let shutdown = shutdown.clone();
@@ -610,34 +769,37 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                 config.tools.tavily_api_key.clone(),
                 &config.tools.mcp_servers,
                 config.day_boundary_hour,
+                &config,
             )
             .await;
 
-            // ── Timer notifications (sapphire-timer over MCP) ───────────────
-            // The timer runs in the MCP server `[timer] server` names; the
-            // LLM drives it through that server's `mcp__<server>__timer_*`
-            // tools. The bridge records where each run was started from and
-            // announces its step / finish events there. The agent and
-            // serve_state refs are installed into the dispatcher below, once
-            // those exist (Weak both ways).
+            // ── Timer (single-slot, in memory) ──────────────────────────────
+            // Its tools are registered below; the agent and serve_state refs
+            // are installed into the dispatcher once those exist (Weak both
+            // ways).
             let timer_dispatch = timer::ChannelDispatch::new();
-            if let Some(server) = &config.timer.server {
-                match tool_set.mcp_client(server) {
-                    Some(client) => {
-                        timer::TimerBridge::new(Arc::clone(&timer_dispatch) as _).spawn(client)
-                    }
-                    None if config.tools.mcp_servers.iter().any(|s| &s.name == server) => {
-                        tracing::warn!(
-                            "[timer] server '{server}' did not connect at start-up; timer \
-                             notifications are off until the agent restarts"
-                        )
-                    }
-                    None => tracing::warn!(
-                        "[timer] server '{server}' names no entry in [[tools.mcp_servers]]; \
-                         timer notifications are off"
-                    ),
-                }
-            }
+            let timer_manager = timer::TimerManager::new(Arc::clone(&timer_dispatch) as _);
+            tools::timer_tools::register_timer_tools(
+                &tool_set,
+                Arc::clone(&timer_manager),
+                &workspace_dir,
+            )
+            .await;
+            tools::config_tools::register_timer_config(
+                &tool_set,
+                &workspace_dir,
+                config.clone(),
+                Arc::clone(&ws_state),
+            )
+            .await;
+            // ── Random pick (coin, dice, cards, …) ───────────────────────
+            tools::random_tools::register_random_tools(
+                &tool_set,
+                &workspace_dir,
+                config.clone(),
+                Arc::clone(&ws_state),
+            )
+            .await;
 
             // ── Subagents ─────────────────────────────────────────────────
             // Loaded from `<workspace>/agents/*.md` — same shape as
@@ -647,7 +809,7 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
             // `src/agent.rs`, stay untouched by this feature. Registered
             // when at least one definition loaded — a tool with nobody to
             // delegate to has no reason to be offered — and also when
-            // `[tools.admin].room_profiles` names a profile: `agent_config` can
+            // `admin` is registered: `agent_config` can
             // create a definition while the process is running.
             let agent_defs = agents::load_agents_dir(&workspace_dir.join("agents"));
             // Taken before `new` moves the list: an empty list is not an
@@ -661,7 +823,7 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                 );
             }
             // Registered when there is something to delegate to, and also
-            // when `[tools.admin].room_profiles` names a profile: `agent_config`
+            // when `admin` is registered: `agent_config`
             // can create a definition while the process is running. `Arc` rather
             // than a bare `Box` because `agent_config` holds a `Weak` to it —
             // same shape `SkillTool` uses.
@@ -669,7 +831,7 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                 agent_defs,
                 config.tools.background.max_per_session > 0,
             ));
-            if !no_agent_defs || config.config_tools_enabled() {
+            if !no_agent_defs || config.group_registered(config::ToolGroup::Admin) {
                 tool_set
                     .register_tool(Box::new(Arc::clone(&subagent)))
                     .await;
@@ -696,9 +858,10 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
 
             // ── Skills ────────────────────────────────────────────────────
             // Registered unconditionally: unlike subagents there is
-            // nothing to load at startup, because the directory lives
-            // on the editor's machine and is resolved per session.
-            // `visible_tool_predicate` plus the namespace switch decide
+            // nothing to load at startup, because the directory is
+            // resolved per call — on the editor's machine over ACP, or
+            // on this one for a turn with no editor.
+            // `visible_tool_predicate` plus the permission profile decide
             // whether it is ever offered.
             //
             // `skill_install`/`skill_update`/`skill_uninstall` share the
@@ -800,7 +963,7 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
             ));
 
             // ── Device-default session store (sessions/<ns>/device-default/) ─
-            // Lazy-created, daily-rotated per `(device_id, room_profile)` —
+            // Lazy-created, daily-rotated per `(device_id, session_profile)` —
             // the heartbeat target and the implicit session for a satellite
             // with nothing else selected. See #122.
             let device_default_session_store = Arc::new(SessionStore::with_workspace(
@@ -867,7 +1030,9 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
             // there is exactly one answer to "who is this token" in the
             // process. Tokens are checked against the served workspace's
             // API keys; a key's profile is its room profile.
-            let device_auth = Arc::new(device_auth::DeviceAuth::workspace(&config.room_profiles)?);
+            let device_auth = Arc::new(device_auth::DeviceAuth::workspace(
+                &config.session_profiles,
+            )?);
 
             // ── Ambient audio ingest (optional) ─────────────────────────────
             // Built here — after `voice_providers` exists, before it is
@@ -922,6 +1087,42 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
             } else {
                 None
             };
+
+            // Original attachments are independent of the image cache switch.
+            // Resolve, open and sweep on a blocking worker before any channel
+            // can insert entries or attachment_save can look them up.
+            let attachment_root = workspace_dir.clone();
+            let attachment_store =
+                match tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                    let dir = attachment_store::AttachmentStore::default_dir(&attachment_root)?;
+                    let store = attachment_store::AttachmentStore::open(dir)?;
+                    store.sweep(jiff::Timestamp::now().as_millisecond().max(0) as u64)?;
+                    Ok(store)
+                })
+                .await
+                {
+                    Ok(Ok(store)) => Some(store),
+                    Ok(Err(e)) => {
+                        tracing::warn!(
+                            "Attachment store startup failed ({e:#}); original caching disabled"
+                        );
+                        None
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Attachment store startup task failed ({e}); original caching disabled"
+                        );
+                        None
+                    }
+                };
+            if let Some(store) = attachment_store.clone() {
+                tool_set
+                    .register_tool(Box::new(tools::attachment_tools::AttachmentSaveTool::new(
+                        store,
+                        Arc::clone(&ws_state),
+                    )))
+                    .await;
+            }
 
             // Register `recall_image` once the image cache is resolved.
             // Without a cache there's nothing to recall, so skip the
@@ -1107,10 +1308,9 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
 
             // ── Config tools ────────────────────────────────────────────────
             // The agent's own heartbeat / autonomous / subagent definitions,
-            // editable from a chat room an operator names in
-            // `[tools.admin].room_profiles`. Registered here rather than in
+            // editable through the `admin` group. Registered here rather than in
             // `default_tool_set` because `task_test` needs `serve_state`,
-            // which is built above, and because a `room_profiles` that names
+            // which is built above, and because a `session_profiles` that names
             // nobody must register none of the four at all — see
             // `register_admin_tools`.
             tools::config_tools::register_admin_tools(
@@ -1129,20 +1329,36 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
             // cancelling any in-flight LLM call (#48).
             let mut agent_handle: Option<tokio::task::JoinHandle<()>> = None;
 
-            // ── Channel + Agent (Matrix and/or Discord, if configured) ──────
+            // ── Channel + Agent (if any channel is configured) ────────────
             let mut channel_agent: Option<Arc<Agent>> = None;
             let mut consult_built = false;
-            if config.matrix.is_some() || config.discord.is_some() {
+            if config.matrix.is_some() || config.discord.is_some() || config.telegram.is_some() {
                 let mut channel_list: Vec<(String, Arc<dyn channel::Channel>)> = Vec::new();
                 if let Some(m) = &config.matrix {
-                    channel_list.push(("matrix".to_string(), Arc::new(MatrixChannel::new(m))));
+                    channel_list.push((
+                        "matrix".to_string(),
+                        Arc::new(
+                            MatrixChannel::new(m).with_attachment_store(attachment_store.clone()),
+                        ),
+                    ));
                 }
                 if let Some(d) = &config.discord {
                     channel_list.push((
                         "discord".to_string(),
                         Arc::new(
                             DiscordChannel::new(d)
-                                .context("Failed to initialise Discord channel")?,
+                                .context("Failed to initialise Discord channel")?
+                                .with_attachment_store(attachment_store.clone()),
+                        ),
+                    ));
+                }
+                if let Some(t) = &config.telegram {
+                    channel_list.push((
+                        "telegram".to_string(),
+                        Arc::new(
+                            TelegramChannel::new(t)
+                                .context("Failed to initialise Telegram channel")?
+                                .with_attachment_store(attachment_store.clone()),
                         ),
                     ));
                 }
@@ -1167,8 +1383,10 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                 // always keeps the room's messages out of chat; `ask` checks
                 // `serves` again at call time.
                 if let Some(room) = config.autonomous.consult_room.clone() {
-                    if !channels.serves(&room).await && discord_listens_to_room(&config, &room) {
-                        channels.seed_room(&room, "discord").await;
+                    if !channels.serves(&room).await
+                        && let Some(kind) = wildcard_channel_for_room(&config, &room)
+                    {
+                        channels.seed_room(&room, kind).await;
                     }
                     if !channels.serves(&room).await {
                         tracing::warn!(
@@ -1258,7 +1476,8 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
 
             // ── Catch-up and heartbeat ──────────────────────────────────────
             // Outside the channel block: the logs and the compaction run on
-            // the primary device of a synced workspace (`placement`), which
+            // the background device of a synced workspace — its
+            // `placement.background_device`, else the primary (`placement`) — which
             // need not have a chat channel. The startup catch-up runs only if
             // this host already knows it is that device; the hourly
             // catch-up loop picks up what this skips.
@@ -1269,7 +1488,7 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                 // NSFW namespace can route to its local model up front
                 // instead of bouncing through Anthropic refusal-fallback.
                 let today_local = session::local_date_for_timestamp(
-                    chrono::Local::now(),
+                    jiff::ZonedDateTime::now(),
                     config.day_boundary_hour,
                 );
                 for ns in config.all_memory_namespaces() {
@@ -1331,16 +1550,7 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
             }
 
             if config.heartbeat_enabled {
-                let default_room_id = config
-                    .matrix
-                    .as_ref()
-                    .and_then(|m| m.primary_room_id().map(str::to_string))
-                    .or_else(|| {
-                        config
-                            .discord
-                            .as_ref()
-                            .and_then(|d| d.channel_ids.first().cloned())
-                    });
+                let default_room_id = default_heartbeat_room(&config).map(str::to_owned);
                 Heartbeat {
                     workspace_dir: workspace_dir.clone(),
                     ws_state: Arc::clone(&ws_state),
@@ -1354,14 +1564,7 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                     default_room_id,
                     placement: Arc::clone(&placement),
                     local_rooms: channel::seed_routing_from_config(&config),
-                    local_catch_all: config
-                        .matrix
-                        .as_ref()
-                        .is_some_and(|m| m.room_ids.is_empty())
-                        || config
-                            .discord
-                            .as_ref()
-                            .is_some_and(|d| d.channel_ids.is_empty()),
+                    local_catch_all: channel::has_room_wildcard(&config),
                     config: config.clone(),
                     serve_state: Some(Arc::clone(&serve_state)),
                 }
@@ -1403,6 +1606,33 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                 }
             }
 
+            // Start only once fallible startup has finished so every spawned
+            // sweep task reaches the explicit shutdown-and-join path below.
+            let attachment_sweep_handle = attachment_store.map(|store| {
+                let shutdown = shutdown.clone();
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+                    // Startup already swept; consume interval's immediate tick.
+                    interval.tick().await;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            () = shutdown.cancelled() => break,
+                            _ = interval.tick() => {
+                                let store = store.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    store.sweep(jiff::Timestamp::now().as_millisecond().max(0) as u64)
+                                }).await {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(e)) => tracing::warn!("Attachment sweep failed: {e:#}"),
+                                    Err(e) => tracing::warn!("Attachment sweep task failed: {e}"),
+                                }
+                            }
+                        }
+                    }
+                })
+            });
+
             let served = serve::run(
                 addr,
                 Arc::clone(&serve_state),
@@ -1413,6 +1643,13 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
             // However the HTTP server ended, everything else stops with it.
             shutdown.cancel();
             switch_watch.abort();
+            // This also waits for an in-flight blocking sweep to finish; do
+            // not leave cleanup to runtime destruction (or restart's exit).
+            if let Some(handle) = attachment_sweep_handle
+                && let Err(e) = handle.await
+            {
+                tracing::warn!("Attachment cleanup task did not finish cleanly: {e}");
+            }
 
             // Wait for the agent task's graceful shutdown to finish so its
             // flush_digests_on_shutdown LLM call isn't aborted by runtime drop.
@@ -1438,7 +1675,11 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
             server_task.await.context("the app server panicked")??;
         }
         Mode::Verify => {
-            let mut profile_errors = config.validate_profiles();
+            let mut profile_errors = config.validate_session_profiles();
+            profile_errors.extend(config.validate_task_profiles(
+                &heartbeat_config::load_heartbeat_dir(&workspace_dir.join("heartbeat")),
+                &autonomous_config::load_autonomous_dir(&workspace_dir.join("autonomous")),
+            ));
             // `serve` refuses to start on what only the registry can see —
             // a profile naming `anthropic` with no API key, or no key and no
             // `[profiles.default]` — so `verify` builds it too.
@@ -1466,11 +1707,29 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                     println!("    {key} (ignored)");
                 }
             }
+            let mut remote_agents: Vec<_> = config.remote_agents.iter().collect();
+            remote_agents.sort_by(|a, b| a.0.cmp(b.0));
+            for (name, agent) in remote_agents {
+                let state = if std::env::var(&agent.token_env).is_ok_and(|v| !v.is_empty()) {
+                    "set"
+                } else {
+                    "unset"
+                };
+                println!(
+                    "  remote_agent {name}: {} (token env {}: {state})",
+                    agent.endpoint, agent.token_env
+                );
+            }
+            for line in config.remote_agent_warnings() {
+                println!("  warning: {line}");
+            }
             // Where each API key goes — its profile, or for a key from
             // before profiles the hand-written `devices` — needs somewhere
             // to be checked.
-            match device_auth::DeviceAuth::workspace(&config.room_profiles) {
-                Ok(auth) => verify_api_keys(&auth, selection.as_ref().map(|s| s.root.as_path())),
+            match device_auth::DeviceAuth::workspace(&config.session_profiles) {
+                Ok(auth) => {
+                    verify_api_keys(&auth, selection.as_ref().map(|s| s.root.as_path()), &config)
+                }
                 Err(e) => println!("  Devices           : INVALID: {e:#}"),
             }
             match &workspace_path {
@@ -1487,13 +1746,31 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                 println!("  Channel           : matrix");
                 println!("  Matrix homeserver : {}", m.homeserver);
                 println!("  Matrix user_id    : {}", m.user_id);
-                println!("  Matrix rooms      : {:?}", m.room_ids);
-            } else if let Some(d) = &config.discord {
+                println!(
+                    "  Matrix rooms      : {:?}",
+                    m.rooms.iter().map(|r| &r.room_id).collect::<Vec<_>>()
+                );
+            }
+            if let Some(d) = &config.discord {
                 println!("  Channel           : discord");
-                println!("  Discord channels  : {:?}", d.channel_ids);
+                println!(
+                    "  Discord channels  : {:?}",
+                    d.rooms.iter().map(|r| &r.room_id).collect::<Vec<_>>()
+                );
                 println!("  Allowed users     : {:?}", d.allowed_users);
-            } else {
-                println!("  Channel           : NONE (add [discord] or [matrix] to config)");
+            }
+            if let Some(t) = &config.telegram {
+                println!("  Channel           : telegram");
+                println!(
+                    "  Telegram rooms    : {:?}",
+                    t.rooms.iter().map(|r| &r.room_id).collect::<Vec<_>>()
+                );
+                println!("  Allowed users     : {:?}", t.allowed_users);
+            }
+            if config.matrix.is_none() && config.discord.is_none() && config.telegram.is_none() {
+                println!(
+                    "  Channel           : NONE (add [matrix], [discord], or [telegram] to config)"
+                );
             }
             match &config.serve {
                 Some(s) => println!("  HTTP API          : http://{}:{}", s.host, s.port),
@@ -1562,7 +1839,6 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                 ("USER.md", vec!["USER.md"]),
                 ("TOOLS.md", vec!["TOOLS.md"]),
                 ("BOOTSTRAP.md", vec!["BOOTSTRAP.md"]),
-                ("MEMORY.md", vec!["MEMORY.md", "memory.md"]),
             ];
             for (label, candidates) in &workspace_files {
                 let found = candidates.iter().find_map(|f| {
@@ -1573,6 +1849,60 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                     Some(f) => println!("  {label:<28} found ({f})"),
                     None => println!("  {label:<28} -"),
                 }
+            }
+            // MEMORY.md lives under memory/<namespace>/, not at the workspace root.
+            // List every namespace that has one, rather than the pre-namespace
+            // top-level path that migrate_pre_namespace_layout moves away.
+            let memory_ns: Vec<String> = config
+                .all_memory_namespaces()
+                .into_iter()
+                .filter(|ns| {
+                    workspace_dir
+                        .join("memory")
+                        .join(ns)
+                        .join("MEMORY.md")
+                        .is_file()
+                })
+                .collect();
+            if memory_ns.is_empty() {
+                println!("  {:<28} -", "MEMORY.md");
+            } else {
+                println!("  {:<28} found ({})", "MEMORY.md", memory_ns.join(", "));
+            }
+            // A root-level MEMORY.md is not read any more, but it is not
+            // nothing either: migration refuses to move it when both
+            // layouts exist, and a user can drop one back. Say so rather
+            // than print "-" over a file that is sitting right there.
+            for stray in ["MEMORY.md", "memory.md"]
+                .into_iter()
+                .filter(|f| workspace_dir.join(f).is_file())
+            {
+                println!("  {:<28} found (workspace root, not read)", stray);
+            }
+            let mut profile_names: Vec<&String> = config.session_profiles.keys().collect();
+            profile_names.sort();
+            for name in profile_names {
+                let profile = workspace::PromptProfile {
+                    name,
+                    config: &config.session_profiles[name],
+                };
+                for kind in config::PromptFileKind::ALL {
+                    if let Some((path, mode)) =
+                        workspace::resolve_profile_layer(&workspace_dir, kind, profile)
+                    {
+                        let mode = match mode {
+                            workspace::MergeMode::Append => "append",
+                            workspace::MergeMode::Replace => "replace",
+                        };
+                        println!(
+                            "  {name}: {} ({mode})",
+                            workspace::slash_path(Path::new(&path))
+                        );
+                    }
+                }
+            }
+            for line in config.missing_prompt_file_overrides(&workspace_dir) {
+                println!("  warning: {line}");
             }
         }
     }
@@ -1671,7 +2001,7 @@ fn migrate_sessions_to_namespaced_layout(sessions_base: &std::path::Path) -> any
 /// `sessions/<ns>/{api,rpc}/` directory into the new layout.
 ///
 /// - Files whose name starts with `voice-` are pre-redesign voice
-///   sessions. Their `(device_id, room_profile)` was hashed into the
+///   sessions. Their `(device_id, session_profile)` was hashed into the
 ///   filename and is unrecoverable from disk, so we can't slot them
 ///   into the new device-default layout. They move to
 ///   `sessions/<ns>/legacy-voice/` instead — the daily-log archive
@@ -1957,7 +2287,66 @@ fn migrate_pre_namespace_layout(workspace_dir: &std::path::Path) -> anyhow::Resu
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
+
+    /// R1: a heartbeat/autonomous task names the profile that governs its run. An
+    /// unknown one is a startup error, same shape as a subagent definition's.
+    #[test]
+    fn a_task_frontmatter_names_its_session_profile() {
+        let raw = "---\nschedule: \"0 8 * * *\"\nroom_id: \"!a:srv\"\nprofile: \"ops\"\nenabled: true\n---\n\n# Morning Call\n";
+        let (_dir, root, _ws) = tools::config_tools::test_workspace();
+        std::fs::write(root.join("heartbeat/morning_call.md"), raw).unwrap();
+        let tasks = crate::heartbeat_config::load_heartbeat_dir(&root.join("heartbeat"));
+        assert_eq!(tasks[0].meta.profile.as_deref(), Some("ops"));
+        assert_eq!(
+            tasks[0].meta.room_id.as_deref(),
+            Some("!a:srv"),
+            "room_id keeps parsing: delivery-only"
+        );
+        let cfg = config::Config::parse_for_test("[anthropic]\napi_key = \"test\"\n");
+        let errors = cfg.validate_task_profiles(&tasks, &[]);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("'ops'") && e.contains("session_profile")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn task_profiles_validate_every_explicit_and_implicit_name() {
+        let (_dir, root, _ws) = tools::config_tools::test_workspace();
+        std::fs::write(
+            root.join("heartbeat/a.md"),
+            "---\nschedule: '0 8 * * *'\n---\nA\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("autonomous/b.md"), "---\nprofile: ops\n---\nB\n").unwrap();
+        std::fs::write(
+            root.join("autonomous/c.md"),
+            "---\nprofile: missing\n---\nC\n",
+        )
+        .unwrap();
+        let heartbeat = heartbeat_config::load_heartbeat_dir(&root.join("heartbeat"));
+        let autonomous = autonomous_config::load_autonomous_dir(&root.join("autonomous"));
+        assert_eq!(autonomous[0].profile.as_deref(), Some("ops"));
+        let cfg = config::Config::parse_for_test(
+            "[anthropic]\napi_key='test'\n[profiles.dev]\nprovider='anthropic'\n[session_profile.ops]\nprofile='dev'\n",
+        );
+        let errors = cfg.validate_task_profiles(&heartbeat, &autonomous);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("heartbeat") && e.contains("'default'"))
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("autonomous") && e.contains("'missing'"))
+        );
+    }
 
     fn consult_config(extra: &str) -> config::Config {
         config::Config::parse_for_test(&format!("[anthropic]\napi_key = \"t\"\n{extra}"))
@@ -1967,18 +2356,18 @@ mod tests {
     fn verify_warns_about_an_unlisted_consult_room() {
         let cfg = consult_config(
             "[autonomous]\nenabled = true\nconsult_room = \"c1\"\n\
-             [discord]\nbot_token = \"x\"\nchannel_ids = [\"other\"]\nallowed_users = []\n",
+             [discord]\nbot_token = \"x\"\n[[discord.rooms]]\nroom_id = \"other\"\n",
         );
         let lines = consult_room_warnings(&cfg);
         assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(lines[0].contains("neither discord.channel_ids nor matrix.room_ids"));
+        assert!(lines[0].contains("not in matrix.rooms, discord.rooms, or telegram.rooms"));
     }
 
     #[test]
     fn verify_accepts_a_listed_consult_room_and_warns_when_autonomous_is_off() {
         let cfg = consult_config(
             "[autonomous]\nconsult_room = \"c1\"\n\
-             [discord]\nbot_token = \"x\"\nchannel_ids = [\"c1\"]\nallowed_users = []\n",
+             [discord]\nbot_token = \"x\"\n[[discord.rooms]]\nroom_id = \"c1\"\n",
         );
         let lines = consult_room_warnings(&cfg);
         assert_eq!(lines.len(), 1, "{lines:?}");
@@ -1987,20 +2376,46 @@ mod tests {
     }
 
     #[test]
+    fn verify_accepts_a_listed_telegram_consult_room() {
+        let cfg = consult_config(
+            "[autonomous]\nenabled = true\nconsult_room = \"-1001:42\"\n\
+             [telegram]\nbot_token = \"123456:test\"\n[[telegram.rooms]]\nroom_id = \"-1001:42\"\n",
+        );
+        assert!(consult_room_warnings(&cfg).is_empty());
+    }
+
+    #[test]
     fn verify_accepts_a_numeric_room_when_discord_listens_everywhere() {
         let cfg = consult_config(
             "[autonomous]\nenabled = true\nconsult_room = \"123\"\n\
-             [discord]\nbot_token = \"x\"\nchannel_ids = []\nallowed_users = []\n",
+             [discord]\nbot_token = \"x\"\n",
         );
         assert!(consult_room_warnings(&cfg).is_empty());
-        assert!(discord_listens_to_room(&cfg, "123"));
+        assert_eq!(wildcard_channel_for_room(&cfg, "123"), Some("discord"));
         // A non-numeric room can't be a Discord channel.
         let cfg = consult_config(
             "[autonomous]\nenabled = true\nconsult_room = \"!r:x\"\n\
-             [discord]\nbot_token = \"x\"\nchannel_ids = []\nallowed_users = []\n",
+             [discord]\nbot_token = \"x\"\n",
         );
         assert_eq!(consult_room_warnings(&cfg).len(), 1);
-        assert!(!discord_listens_to_room(&cfg, "!r:x"));
+        assert_eq!(wildcard_channel_for_room(&cfg, "!r:x"), None);
+    }
+
+    #[test]
+    fn heartbeat_defaults_to_the_first_room_in_channel_preference_order() {
+        let mut cfg = consult_config(
+            "[matrix]\nhomeserver = \"h\"\naccess_token = \"t\"\nuser_id = \"@b:x\"\n\
+             device_id = \"d\"\n[[matrix.rooms]]\nroom_id = \"!z:x\"\n[[matrix.rooms]]\nroom_id = \"!a:x\"\n\
+             [discord]\nbot_token = \"x\"\n[[discord.rooms]]\nroom_id = \"9\"\n[[discord.rooms]]\nroom_id = \"7\"\n\
+             [telegram]\nbot_token = \"123456:test\"\n[[telegram.rooms]]\nroom_id = \"-1001:42\"\n[[telegram.rooms]]\nroom_id = \"-1001:11\"\n",
+        );
+        assert_eq!(default_heartbeat_room(&cfg), Some("!z:x"));
+        cfg.matrix.as_mut().unwrap().rooms.clear();
+        assert_eq!(default_heartbeat_room(&cfg), Some("9"));
+        cfg.discord.as_mut().unwrap().rooms.clear();
+        assert_eq!(default_heartbeat_room(&cfg), Some("-1001:42"));
+        cfg.telegram.as_mut().unwrap().rooms.clear();
+        assert_eq!(default_heartbeat_room(&cfg), None);
     }
 
     #[test]
@@ -2026,7 +2441,7 @@ mod tests {
             room_id: String::new(),
             thread_id: None,
             channel: "acp".to_string(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             public_id: None,
             namespace: Some(namespace.to_string()),
             device_id: None,
@@ -2042,7 +2457,7 @@ mod tests {
     fn unknown_keys_are_grouped_under_the_file_that_supplied_them() {
         let provenance = std::collections::BTreeMap::from([
             (
-                "room_profile.default.skills".to_string(),
+                "session_profile.default.skills".to_string(),
                 config_layer::Layer::Host,
             ),
             (
@@ -2052,7 +2467,7 @@ mod tests {
         ]);
         let unknown = vec![
             "memory_namespace.dev.skils".to_string(),
-            "room_profile.default.skills".to_string(),
+            "session_profile.default.skills".to_string(),
         ];
 
         let grouped = group_unknown_keys(
@@ -2067,7 +2482,7 @@ mod tests {
             vec![
                 (
                     "/etc/host.toml".to_string(),
-                    vec!["room_profile.default.skills"]
+                    vec!["session_profile.default.skills"]
                 ),
                 (
                     "/ws/.sapphire-agent/config.toml".to_string(),
@@ -2118,7 +2533,14 @@ mod tests {
     #[test]
     fn a_default_crypto_provider_is_installed() {
         install_crypto_provider();
-        let _ = rustls::ClientConfig::builder()
+        // 0.23.49 deprecated the no-provider `builder()` in favour of
+        // `builder_with_provider`; this test's point is that *some* provider
+        // is installed, so naming ring is what it means now.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
     }
@@ -2422,6 +2844,58 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(ns.join("cross-device/uuid-text.jsonl")).unwrap(),
             "pre-existing"
+        );
+    }
+
+    #[test]
+    fn a_stray_linux_shaped_config_is_named_when_the_default_lives_elsewhere() {
+        let home = tempfile::tempdir().unwrap();
+        let stray = home
+            .path()
+            .join(".config")
+            .join("sapphire-agent")
+            .join("config.toml");
+        std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+        std::fs::write(&stray, "").unwrap();
+
+        // The config in use, at a path this host would not default to.
+        let in_use = home.path().join("Library").join("config.toml");
+        std::fs::create_dir_all(in_use.parent().unwrap()).unwrap();
+        std::fs::write(&in_use, "").unwrap();
+
+        // The stray is named, and it is the Linux-shaped one.
+        assert_eq!(
+            stray_config_path(&in_use, Some(home.path())).as_deref(),
+            Some(stray.as_path())
+        );
+        // No home: nothing to compare against.
+        assert_eq!(stray_config_path(&in_use, None), None);
+    }
+
+    #[test]
+    fn the_config_in_use_is_never_its_own_stray() {
+        let home = tempfile::tempdir().unwrap();
+        let stray = home
+            .path()
+            .join(".config")
+            .join("sapphire-agent")
+            .join("config.toml");
+        std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+        std::fs::write(&stray, "").unwrap();
+
+        // Reading the Linux path is the normal case on Linux, not a stray one.
+        assert_eq!(stray_config_path(&stray, Some(home.path())), None);
+        // The same file spelled differently is the same file.
+        let spelled_differently = stray.parent().unwrap().join(".").join("config.toml");
+        assert_eq!(
+            stray_config_path(&spelled_differently, Some(home.path())),
+            None
+        );
+        // Nothing at the Linux path: nothing to warn about.
+        std::fs::remove_file(&stray).unwrap();
+        assert_eq!(
+            stray_config_path(&home.path().join("other.toml"), Some(home.path())),
+            None
         );
     }
 }
