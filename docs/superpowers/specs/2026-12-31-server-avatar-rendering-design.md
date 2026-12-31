@@ -27,21 +27,25 @@ desktop. Rendering moves to the server alone, and clients only show the pictures
 - Without a GPU or a desktop environment the headless server still starts normally; only
   rendering is unavailable.
 - Rendering runs in a separate process started from the same binary.
-- Between VRM and ayatsuri_2d, whichever Claude can author assets for more easily comes
-  first (VRM; the reasons are under "Approaches").
+- VRM and ayatsuri_2d are both implemented in the app before assets are made. The 3D model
+  will be AI-generated and may have no eyelids or mouth interior; blinking is required, so
+  2D may turn out to be the one that is used. Having both avoids going back later.
+- Publishing the app to crates.io may stop in favour of git dependencies.
 
 ## Goals
 
-1. A VRM character is drawn on the server and shown on the StackChan and the desktop.
+1. A VRM model or an ayatsuri_2d puppet is drawn on the server and shown on the StackChan
+   and the desktop, with the same features either way.
 2. Expressions, blinking, idle, actions, gaze (desktop) and lip-sync (StackChan) work.
 3. The existing PNG / WebP sprites reach both clients by the same path.
 4. With no GPU, a crashed render process, or a build without rendering, conversation,
    voice, chat and timers are unaffected.
-5. Another renderer (ayatsuri_2d) can be added without changing the clients or the protocol.
+5. The clients and the protocol do not know which renderer draws.
 
 ## Non-goals
 
-- Implementing ayatsuri_2d.
+- Editing puppets, or reading `.moc3` / `.cmo3` directly. The app reads ayatsuri_2d's own
+  `.aom`; its editor opens the others and saves `.aom`.
 - Rendering on the CPU alone.
 - Voice output and lip-sync on the desktop (it does not play TTS yet).
 - Per-vowel mouth shapes (TTS returns no phoneme timing, so volume drives the mouth).
@@ -64,16 +68,33 @@ desktop. Rendering moves to the server alone, and clients only show the pictures
   crash, and the process can stop while unused. It costs an inter-process protocol.
 - C. A dedicated render binary: one more file to ship, against one app, one binary.
 
-### The first renderer
+### Which renderers
 
-- **VRM (chosen).** Bone and expression names are standardised. Poses and motions can be
-  written as numbers and reused across models, and rigging can be scripted in Blender. The
-  dependencies are all on crates.io. The weak point is the face: an AI-generated
-  single-mesh model may have no eyelids or mouth interior, which leaves nothing to build a
-  blink or mouth shapes from.
-- ayatsuri_2d: a good-looking face is easier, but every model needs its own meshes and
-  deformations, made while looking at the art. Its render crate is GPL-3.0, so we would
-  write our own, and it is not on crates.io (requested: Ayatsuri2D/ayatsuri_2d#129).
+- VRM alone: bone and expression names are standardised, poses can be written as numbers
+  and reused across models, and rigging can be scripted. But an AI-generated single-mesh
+  model may leave nothing to build a blink or mouth shapes from.
+- ayatsuri_2d alone: faces are easier to get right, but every model needs its own meshes
+  and deformations, made while looking at the art.
+- **Both, before any assets (chosen by the user).** Whichever kind of asset works out, the
+  app is ready for it.
+
+### How ayatsuri_2d is drawn
+
+- Its own `ayatsuri-render`: GPL-3.0, which the MIT OR Apache-2.0 headless edition cannot
+  take in. Rejected.
+- **Its MIT runtime (`ayatsuri-core`, `ayatsuri-format`) for deformation, physics and draw
+  order, with our own drawing in the bevy app that also draws VRM (chosen).** One GPU path
+  and one frame path serve every renderer.
+
+### Depending on ayatsuri_2d
+
+It is not on crates.io (requested: Ayatsuri2D/ayatsuri_2d#129), and cargo refuses to publish
+a crate with a git-only dependency.
+
+- **A git dependency pinned to a release tag, and no more publishing of the app's crates to
+  crates.io (chosen).** GitHub releases already ship the binaries.
+- Vendoring the two crates: publishing goes on, but every update is copied by hand.
+- A cargo feature that crates.io builds lack: cargo refuses the manifest all the same.
 
 ### Aligning the StackChan's mouth
 
@@ -84,12 +105,12 @@ desktop. Rendering moves to the server alone, and clients only show the pictures
 ## Structure
 
 ```text
- avatar/ (VRM, VRMA, PNG)
+ avatar/ (VRM, VRMA, .aom, PNG)
         │ paths
         ▼
  ┌─ serve ─────────────────────┐  stdin/stdout  ┌─ render-worker ──────┐
  │ AvatarHub                   │ ── commands ─► │ bevy, no window      │
- │  views, start and restart   │ ◄─ frames ──── │ vrm / sprite         │
+ │  views, start and restart   │ ◄─ frames ──── │ vrm/ puppet/ sprite  │
  └──────┬───────────────┬──────┘    and status  └──────────────────────┘
         │ HTTP, JPEG    │ local socket, with alpha
         ▼               ▼
@@ -98,9 +119,9 @@ desktop. Rendering moves to the server alone, and clients only show the pictures
 
 ### Crates
 
-- New `crates/sapphire-agent-render/` (lib, MIT OR Apache-2.0, only dependencies that can
-  be published to crates.io). It holds bevy, bevy_vrm1, the `vrm` and `sprite` renderers
-  and the worker's body.
+- New `crates/sapphire-agent-render/` (lib, MIT OR Apache-2.0, `publish = false`). It holds
+  bevy, bevy_vrm1, the ayatsuri_2d runtime, the `vrm`, `puppet` and `sprite` renderers and
+  the worker's body.
 - `sapphire-agent-cli` calls it from a hidden subcommand, `render-worker`, dispatched
   before any config is read or workspace opened.
 - `sapphire-agent-server` does not depend on bevy. It starts `current_exe()` with
@@ -108,6 +129,13 @@ desktop. Rendering moves to the server alone, and clients only show the pictures
   `sapphire-agent-core`.
 - A `render` feature on `headless` and `cli`, on by default. A build without it behaves as
   "rendering unavailable".
+- `sapphire-agent-headless`, `-cli` and `-server` get `publish = false`, since the first two
+  now reach a git dependency and the third is of no use without them. `release-plz.toml`
+  gives them `git_only = true`, as the desktop has, so that versions, tags and GitHub
+  releases go on as before. `sapphire-agent-core` keeps being published. The READMEs replace
+  `cargo binstall sapphire-agent-headless` and `cargo install` with their `--git` forms. The
+  versions already on crates.io stay there.
+- `deny.toml` allows the `ayatsuri_2d` git source.
 - Commit scope `(render)`. It is an agent feature and belongs in the changelog, so
   `cliff.toml` does not change; add it to CLAUDE.md's table.
 
@@ -130,7 +158,11 @@ loads the model once.
   position keep their order.
 - For a sprite, `face` uses `[sprite] face = [x, y, width, height]` in `avatar.toml`
   (optional). Without it, a 4:3 area at the top centre of the image.
-- The existing rule (auto / 3D / 2D) picks the renderer. The StackChan uses auto.
+- The display mode picks the renderer: auto, 3D (`[vrm]`), or 2D. 2D is `[puppet]` when the
+  config has one, else `[sprite]`. Auto takes the top-level `prefer = "vrm" | "puppet" | "sprite"`
+  of `avatar.toml` when it is set and present, else the first of vrm, puppet, sprite. The StackChan uses auto.
+- For a puppet, `face` uses `[puppet] face = [x, y, width, height]` in canvas pixels, with
+  the same default as a sprite.
 
 ### The worker's life
 
@@ -167,6 +199,32 @@ worker.
 - Gaze follows the cursor on the desktop, whose client sends its position, and looks
   straight ahead on the StackChan.
 - The server draws the StackChan's listening and thinking looks from the conversation state.
+
+### The puppet
+
+```toml
+[puppet]
+model = "puppet/safina.aom"
+idle  = "idle"                 # an animation inside the .aom; optional
+
+[puppet.actions]
+wave = "wave"                  # action name = animation inside the .aom
+
+[puppet.expressions]           # optional: preset = expression inside the .aom
+happy = "smile"
+```
+
+- An `.aom` holds the rig, textures, animations, expressions and physics in one file.
+- Expressions: the six presets, taken from `[puppet.expressions]`, or from an expression in
+  the file with the preset's own name. Custom names are not declared.
+- Blinking drives `ParamEyeLOpen` and `ParamEyeROpen`, the mouth `ParamMouthOpenY`, and gaze
+  `ParamEyeBallX/Y` with a smaller turn of `ParamAngleX/Y`: Live2D's standard ids. A model
+  without one of them does not make that movement, and the log says so once.
+- Order each frame: animation, expression, blink, gaze and mouth, then physics.
+- Drawn as textured meshes in draw order, with multiply and screen colour, opacity, clipping
+  masks (inverted and inherited too), and normal, additive and multiplicative blending.
+  Models using moc3 5.3's other blend modes or offscreen parts draw those as normal, and the
+  log names them.
 
 ### Declaring tools
 
@@ -221,6 +279,8 @@ The simple face is eyes and a mouth drawn as shapes, with blinking and three-lev
 - `RendererError` and the placeholder stay, and show the server's `unavailable` reason.
 - When the socket closes, its view closes. The client opens a new one.
 
+The Character page gains a 2D puppet section (the `.aom`, idle, actions) beside the 3D one.
+
 Removed from the GUI: the drawing in `avatar/sprite` and `avatar/vrm`, the cache that syncs
 the images, the expression state, bevy's PBR, glTF and animation features, and `bevy_vrm1`.
 Kept: the Character settings page, uploads, installing the default avatar, gestures and the
@@ -233,7 +293,7 @@ A GUI change ships with a `desktop/` change in the same PR (CLAUDE.md's release 
 | What happens | Result |
 |---|---|
 | No GPU | `unavailable`; `serve` runs normally; logged once |
-| VRM 0.x or a broken file | that view is `unavailable` with the reason; the worker goes on |
+| VRM 0.x, a broken model, or an `.aom` that does not parse | that view is `unavailable` with the reason; the worker goes on |
 | `avatar/` changed | reload, and swap on success; on failure keep the old picture and report why |
 | `avatar/` empty | `unavailable` (not set up); the desktop goes on to install the default avatar |
 | The worker crashes | clients keep the last frame; `unavailable` if it is not back in 3 s |
@@ -255,11 +315,20 @@ Each stage gets its own implementation plan.
 
 0. Merge main (339 commits, 5 conflicting files) and settle duplicates such as the
    `stackchan` scope.
-1. **Spike** (throwaway): draw a VRM without a window, and measure 320×240 JPEG and
+1. **Spike** (throwaway): draw a VRM without a window, and a small puppet through the MIT
+   runtime, and measure 320×240 JPEG and
    600×900 with alpha, on the development machine and on the production virtual GPU. If
    320×240 does not reach 15 fps in production, talk to the user before going on.
-2. **The render crate and worker**: VRM, sprite, start and stop, `--snapshot`.
-3. **Delivery to the StackChan**: the stream, lip-sync, the declaration change. `curl` can
+   Development machine (Radeon 610M, integrated), 2026-12-31, the VRM consortium's Seed-san:
+   287 fps for the JPEG (12 KB a frame), 231 fps for the transparent picture (261 KB with
+   LZ4), 143 fps drawing both. A four-mesh puppet reached 602 fps. Production is not
+   measured yet.
+2. **The render crate and worker process**: VRM and sprite, `--snapshot`, and the end of
+   crates.io publishing.
+2b. **The puppet renderer**: ayatsuri_2d in the same worker. Assets of either kind can be
+   made and checked with `--snapshot` from here on, in parallel with the later stages.
+3. **Delivery to the StackChan**: `AvatarHub` (starting, stopping and restarting the
+   worker), the stream, lip-sync, the declaration change. `curl` can
    verify it.
 4. **The desktop**: views, the socket, removing the GUI's renderers, the 3D settings.
 5. **Firmware**: stages 2 and 3 of the original design, showing JPEGs instead of
@@ -269,8 +338,9 @@ Each stage gets its own implementation plan.
 
 ## Claude's calls (correct any of these)
 
-- VRM first, ayatsuri_2d later. Whether to stop publishing to crates.io is decided when
-  ayatsuri_2d goes in; everything needed now is on crates.io.
+- The app's crates stop being published to crates.io when the render crate goes in.
+- Only `.aom` is read, not `.moc3`.
+- The uncommon blend modes and offscreen parts are left out at first.
 - Software rendering is off by default.
 - Expression state is per client: smiling on the StackChan does not smile on the desktop.
 - The worker runs only while a client is watching.
