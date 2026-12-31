@@ -321,8 +321,11 @@ Each stage gets its own implementation plan.
    320×240 does not reach 15 fps in production, talk to the user before going on.
    Development machine (Radeon 610M, integrated), 2026-12-31, the VRM consortium's Seed-san:
    287 fps for the JPEG (12 KB a frame), 231 fps for the transparent picture (261 KB with
-   LZ4), 143 fps drawing both. A four-mesh puppet reached 602 fps. Production is not
-   measured yet.
+   LZ4), 143 fps drawing both. A four-mesh puppet reached 602 fps.
+   Production (Venus on a virtual GPU, Radeon Phoenix behind it), same day and model: 139 fps
+   for the JPEG, 66 fps for the transparent picture, 41 fps drawing both, 259 fps for the
+   puppet. Both the 15 fps and the 30 fps targets are met. Venus needs Linux 6.13 or later on
+   the VM host.
 2. **The render crate and worker process**: VRM and sprite, `--snapshot`, and the end of
    crates.io publishing.
 2b. **The puppet renderer**: ayatsuri_2d in the same worker. Assets of either kind can be
