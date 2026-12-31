@@ -267,3 +267,68 @@ fn face_uses_the_configured_crop() {
     assert_near(picture.at(96, 96), [0, 200, 0, 255]);
     assert_near(picture.at(10, 10), [200, 30, 40, 255]);
 }
+
+/// The last refusal of view 1 up to now.
+fn refusal(stage: &mut Stage) -> Option<String> {
+    let refusal = std::cell::RefCell::new(None);
+    // An answer goes ahead of what its tick finds out, so ask twice.
+    for ping in [8, 9] {
+        stage.worker.send(&ToWorker::Ping { n: ping });
+        stage.worker.wait(|m, _| match m {
+            FromWorker::ViewError { reason, .. } => {
+                *refusal.borrow_mut() = Some(reason.clone());
+                None
+            }
+            FromWorker::Pong { n } if *n == ping => Some(()),
+            _ => None,
+        });
+    }
+    refusal.into_inner()
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_view_is_resized_while_the_config_is_broken() {
+    let mut stage = show(&face(), "", full());
+    std::fs::write(stage._dir.path().join("avatar.toml"), "[puppet").unwrap();
+    stage.worker.send(&ToWorker::Reload);
+    assert!(refusal(&mut stage).is_some());
+    let spec = ViewSpec {
+        width: 200,
+        height: 200,
+        ..full()
+    };
+    stage.worker.send(&ToWorker::Update { view: 1, spec });
+    assert_eq!(refusal(&mut stage), None);
+    // Smaller frames of the old size would pass for the new one.
+    let small = stage.worker.picture(1, (200, 200));
+    assert_near(small.at(130, 70), [60, 40, 90, 255]);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_mode_the_avatar_lacks_is_refused_once_and_the_view_goes_on() {
+    let mut stage = show(&face(), "", full());
+    let spec = ViewSpec {
+        width: 200,
+        height: 200,
+        mode: DisplayMode::Vrm,
+        ..full()
+    };
+    stage.worker.send(&ToWorker::Update {
+        view: 1,
+        spec: spec.clone(),
+    });
+    assert!(refusal(&mut stage).is_some());
+    let small = stage.worker.picture(1, (200, 200));
+    assert_near(small.at(130, 70), [60, 40, 90, 255]);
+    let spec = ViewSpec {
+        width: 100,
+        height: 100,
+        ..spec
+    };
+    stage.worker.send(&ToWorker::Update { view: 1, spec });
+    assert_eq!(refusal(&mut stage), None);
+    let smaller = stage.worker.picture(1, (100, 100));
+    assert_near(smaller.at(65, 35), [60, 40, 90, 255]);
+}

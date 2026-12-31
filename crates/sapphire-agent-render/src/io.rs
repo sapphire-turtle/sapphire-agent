@@ -12,6 +12,9 @@ use sapphire_agent_core::render::{
 /// The most tagged frames that wait per view.
 const MAX_TAGGED: usize = 30;
 
+/// The most characters of a reason; it may quote a name of any length.
+const MAX_REASON: usize = 1000;
+
 /// One encoded picture.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrameBytes {
@@ -55,7 +58,14 @@ impl Outbox {
     }
 
     /// Queue a status message, which goes ahead of frames.
-    pub fn send(&self, message: FromWorker) {
+    pub fn send(&self, mut message: FromWorker) {
+        if let FromWorker::ViewError { reason, .. } | FromWorker::Unavailable { reason } =
+            &mut message
+            && let Some((end, _)) = reason.char_indices().nth(MAX_REASON)
+        {
+            reason.truncate(end);
+            reason.push('…');
+        }
         self.lock().status.push_back(message);
         self.ready.notify_one();
     }
@@ -148,7 +158,14 @@ fn pop(waiting: &mut Waiting) -> Option<Outgoing> {
 /// Write what the outbox gets until it is closed.
 pub(crate) fn write_loop(outbox: &Outbox, w: &mut impl Write) -> io::Result<()> {
     while let Some(out) = outbox.wait() {
-        write_message(w, &out.message, &out.payload)?;
+        match write_message(w, &out.message, &out.payload) {
+            // Nothing of it is written yet.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                tracing::error!("a message is left out: {e}");
+                continue;
+            }
+            written => written?,
+        }
         w.flush()?;
     }
     Ok(())
@@ -241,6 +258,32 @@ mod tests {
         outbox.push(1, None, frame(0));
         outbox.send(FromWorker::Pong { n: 1 });
         assert_eq!(outbox.next().unwrap().message, FromWorker::Pong { n: 1 });
+    }
+
+    /// A reason may quote a name out of a file, which can be of any length.
+    #[test]
+    fn a_long_reason_is_cut_and_never_stops_the_writer() {
+        let outbox = Outbox::default();
+        outbox.send(FromWorker::ViewError {
+            view: 1,
+            reason: "名".repeat(100_000),
+        });
+        // Too long all the same.
+        outbox.send(FromWorker::Ready {
+            adapter: "x".repeat(100_000),
+        });
+        outbox.send(FromWorker::Pong { n: 1 });
+        outbox.close();
+        let mut wire = Vec::new();
+        write_loop(&outbox, &mut wire).unwrap();
+        let mut r = wire.as_slice();
+        let (error, _) = read_message::<FromWorker>(&mut r).unwrap().unwrap();
+        let FromWorker::ViewError { view: 1, reason } = error else {
+            panic!("{error:?}");
+        };
+        assert!(reason.starts_with('名') && reason.ends_with('…'));
+        let (pong, _) = read_message::<FromWorker>(&mut r).unwrap().unwrap();
+        assert_eq!(pong, FromWorker::Pong { n: 1 });
     }
 
     #[test]

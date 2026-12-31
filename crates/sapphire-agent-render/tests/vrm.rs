@@ -237,3 +237,38 @@ fn an_action_plays_once_and_a_reload_reads_the_files_again() {
     let spread = reach(&worker.still((400, 400))[&1], 400);
     assert!(spread > 40, "{spread}");
 }
+
+/// The model with its first texture in a file that is not there.
+fn without_a_texture(model: &[u8]) -> Vec<u8> {
+    let word = |at: usize| u32::from_le_bytes(model[at..at + 4].try_into().unwrap()) as usize;
+    let end = 20 + word(12);
+    let mut json: serde_json::Value = serde_json::from_slice(&model[20..end]).unwrap();
+    json["images"][0] = serde_json::json!({ "uri": "missing.png" });
+    let mut json = serde_json::to_vec(&json).unwrap();
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let length = 20 + json.len() + model.len() - end;
+    let mut out = model[..8].to_vec();
+    out.extend((length as u32).to_le_bytes());
+    out.extend((json.len() as u32).to_le_bytes());
+    out.extend(b"JSON");
+    out.extend(json);
+    out.extend(&model[end..]);
+    out
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_model_without_its_texture_is_refused() {
+    let dir = avatar();
+    let file = dir.path().join("vrm/サフィーナ.vrm");
+    let model = std::fs::read(&file).unwrap();
+    std::fs::write(&file, without_a_texture(&model)).unwrap();
+    let mut worker = Worker::start(dir.path());
+    open(&mut worker, 1, face());
+    let reason = worker.wait(|m, _| match m {
+        FromWorker::Loaded { .. } => panic!("it loaded"),
+        FromWorker::ViewError { view: 1, reason } => Some(reason.clone()),
+        _ => None,
+    });
+    assert!(reason.contains("missing.png"), "{reason}");
+}

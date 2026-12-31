@@ -105,6 +105,8 @@ impl Worker {
     /// than a blink, and shorter than what lies between two.
     pub fn still(&self, size: (u32, u32)) -> HashMap<u32, Picture> {
         let mut shown: HashMap<u32, Picture> = HashMap::new();
+        // The pictures the next ones must differ from.
+        let mut seen: HashMap<u32, Picture> = HashMap::new();
         let end = Instant::now() + Duration::from_secs(20);
         let mut changed = Instant::now();
         while changed.elapsed() < Duration::from_millis(400) || shown.is_empty() {
@@ -116,10 +118,11 @@ impl Worker {
             };
             let picture = Picture::unpack(size.0, size.1, rect, &payload);
             let same = |old: &Picture| !old.differing(&picture).visible;
-            if !shown.get(&view).is_some_and(same) {
+            if !seen.get(&view).is_some_and(same) {
                 changed = Instant::now();
-                shown.insert(view, picture);
+                seen.insert(view, picture.clone());
             }
+            shown.insert(view, picture);
         }
         shown
     }

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
-use bevy::app::AppExit;
+use bevy::app::{AppExit, NoopPluginGroup, PluginGroupBuilder};
 use bevy::camera::RenderTarget;
 use bevy::camera::visibility::RenderLayers;
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
@@ -37,6 +37,9 @@ const MAX_SIDE: u32 = 4096;
 const MAX_FPS: u32 = 60;
 /// How often the app runs while a frame is on its way back or a model loads.
 const POLL: Duration = Duration::from_millis(4);
+/// The most frames of a view that are on their way back at once. A GPU that
+/// cannot keep up draws fewer instead of ever later ones.
+const MAX_WAITING: usize = 3;
 /// A frame not back by now will not come (its view's image was not ready).
 const LOST: Duration = Duration::from_secs(2);
 
@@ -232,46 +235,73 @@ pub(crate) fn action_length(app: &mut App, view: u32, action: &str) -> Duration 
         .unwrap_or_default()
 }
 
+/// What drawing takes of bevy. Not `DefaultPlugins`: in the desktop app's
+/// binary, whose window is bevy's as well, those come with winit, which panics
+/// where there is no display.
+fn plugins() -> PluginGroupBuilder {
+    PluginGroupBuilder::start::<NoopPluginGroup>()
+        .add(bevy::app::PanicHandlerPlugin)
+        .add(bevy::app::TaskPoolPlugin::default())
+        .add(bevy::diagnostic::FrameCountPlugin)
+        .add(bevy::time::TimePlugin)
+        .add(TransformPlugin)
+        .add(bevy::diagnostic::DiagnosticsPlugin)
+        .add(bevy::input::InputPlugin)
+        // The renderer looks for windows, of which there are none.
+        .add(WindowPlugin {
+            primary_window: None,
+            exit_condition: ExitCondition::DontExit,
+            ..default()
+        })
+        .add(bevy::a11y::AccessibilityPlugin)
+        .add(AssetPlugin::default())
+        .add(bevy::world_serialization::WorldSerializationPlugin)
+        .add(RenderPlugin {
+            // Never a frame without a part whose shader is not ready.
+            synchronous_pipeline_compilation: true,
+            ..default()
+        })
+        .add(ImagePlugin::default())
+        .add(bevy::mesh::MeshPlugin)
+        .add(bevy::camera::CameraPlugin)
+        .add(bevy::light::LightPlugin)
+        .add(bevy::render::pipelined_rendering::PipelinedRenderingPlugin)
+        .add(bevy::core_pipeline::CorePipelinePlugin)
+        .add(bevy::sprite::SpritePlugin)
+        .add(bevy::sprite_render::SpriteRenderPlugin)
+        .add(bevy::gltf::GltfPlugin::default())
+        .add(bevy::pbr::PbrPlugin::default())
+        .add(bevy::animation::AnimationPlugin)
+}
+
 /// The app, not started yet.
 pub(crate) fn build(options: &Options, outbox: Arc<Outbox>) -> App {
     let mut app = App::new();
     crate::assets::register(&mut app, options.avatar_dir.clone());
-    app.add_plugins(
-        DefaultPlugins
-            .set(RenderPlugin {
-                // Never a frame without a part whose shader is not ready.
-                synchronous_pipeline_compilation: true,
-                ..default()
-            })
-            .set(WindowPlugin {
-                primary_window: None,
-                exit_condition: ExitCondition::DontExit,
-                ..default()
-            }),
-    )
-    .add_plugins((
-        crate::vrm::VrmRenderer,
-        crate::puppet::PuppetRenderer,
-        crate::sprite::SpriteRenderer,
-    ))
-    .insert_resource(ClearColor(Color::NONE))
-    .insert_resource(Avatar::read(options.avatar_dir.clone(), 0))
-    .insert_resource(Out(outbox))
-    .init_resource::<Inbox>()
-    .init_resource::<Cast>()
-    .configure_sets(
-        Update,
-        (Tick::Receive, Tick::Behave, Tick::Draw, Tick::Shoot).chain(),
-    )
-    .add_systems(
-        Update,
-        (
-            receive.in_set(Tick::Receive),
-            behave.in_set(Tick::Behave),
-            (settle, shoot).chain().in_set(Tick::Shoot),
-        ),
-    )
-    .add_observer(developed);
+    app.add_plugins(plugins())
+        .add_plugins((
+            crate::vrm::VrmRenderer,
+            crate::puppet::PuppetRenderer,
+            crate::sprite::SpriteRenderer,
+        ))
+        .insert_resource(ClearColor(Color::NONE))
+        .insert_resource(Avatar::read(options.avatar_dir.clone(), 0))
+        .insert_resource(Out(outbox))
+        .init_resource::<Inbox>()
+        .init_resource::<Cast>()
+        .configure_sets(
+            Update,
+            (Tick::Receive, Tick::Behave, Tick::Draw, Tick::Shoot).chain(),
+        )
+        .add_systems(
+            Update,
+            (
+                receive.in_set(Tick::Receive),
+                behave.in_set(Tick::Behave),
+                (settle, shoot).chain().in_set(Tick::Shoot),
+            ),
+        )
+        .add_observer(developed);
     app
 }
 
@@ -504,43 +534,62 @@ fn update(world: &mut World, view: u32, spec: ViewSpec) {
     if let Some(behaviour) = world.resource_mut::<Cast>().views.get_mut(&view) {
         behaviour.set_revert(revert(&spec));
     }
-    let renderer = world.resource::<Avatar>().renderer(&spec).ok();
-    if world.get::<ViewState>(entity).map(|s| s.renderer) != Some(renderer) {
-        return replace(world, entity, view, spec);
+    // What is on show takes the new spec whatever the avatar has for it.
+    refit(world, entity, &spec);
+    let shown = world.get::<ViewState>(entity).and_then(|s| s.renderer);
+    let next = world
+        .query::<(Entity, &Replaces, &ViewState)>()
+        .iter(world)
+        .find(|(_, replaces, _)| replaces.0 == entity)
+        .map(|(next, _, state)| (next, state.renderer));
+    if let Some((next, _)) = next {
+        refit(world, next, &spec);
     }
-    // A view still loading beside this one takes the new spec as well.
-    let mut entities = vec![entity];
-    entities.extend(
+    let wanted = match world.resource::<Avatar>().renderer(&spec) {
+        Ok(renderer) => Some(renderer),
+        // A resize is no news about the avatar.
+        Err(_) if spec.mode == old.mode => return,
+        Err(reason) => return report(world, view, reason),
+    };
+    match next {
+        // Already on its way.
+        Some((_, renderer)) if renderer == wanted => {}
+        // Changed back before the other was ready.
+        Some((next, _)) if shown == wanted => {
+            world.despawn(next);
+        }
+        None if shown == wanted => {}
+        _ => replace(world, entity, view, spec),
+    }
+}
+
+/// Give a view another size, background or pace.
+fn refit(world: &mut World, entity: Entity, spec: &ViewSpec) {
+    let Some(mut state) = world.get_mut::<ViewState>(entity) else {
+        return;
+    };
+    let old = std::mem::replace(&mut state.spec, spec.clone());
+    if (spec.width, spec.height) != (old.width, old.height) {
+        let image = target(&mut world.resource_mut::<Assets<Image>>(), spec);
         world
-            .query::<(Entity, &Replaces)>()
-            .iter(world)
-            .filter(|(_, replaces)| replaces.0 == entity)
-            .map(|(entity, _)| entity),
-    );
-    for entity in entities {
-        if (spec.width, spec.height) != (old.width, old.height) {
-            let image = target(&mut world.resource_mut::<Assets<Image>>(), &spec);
-            world
-                .entity_mut(entity)
-                .insert(RenderTarget::Image(image.clone().into()));
-            if let Some(mut canvas) = world.get_mut::<Canvas>(entity) {
-                canvas.image = image;
-                canvas.sent = None;
-            }
+            .entity_mut(entity)
+            .insert(RenderTarget::Image(image.clone().into()));
+        if let Some(mut canvas) = world.get_mut::<Canvas>(entity) {
+            canvas.image = image;
+            canvas.sent = None;
         }
-        if let Some(mut camera) = world.get_mut::<Camera>(entity) {
-            camera.clear_color = clear_color(&spec);
-        }
-        if let Some(mut state) = world.get_mut::<ViewState>(entity) {
-            state.spec = spec.clone();
-        }
+    }
+    if let Some(mut camera) = world.get_mut::<Camera>(entity) {
+        camera.clear_color = clear_color(spec);
     }
 }
 
 /// Pick the views to draw this tick, and move their characters on.
 fn behave(
     mut cast: ResMut<Cast>,
+    shots: Query<&Shot>,
     mut views: Query<(
+        Entity,
         &ViewId,
         &mut ViewState,
         &mut Canvas,
@@ -551,8 +600,12 @@ fn behave(
 ) {
     let now = Instant::now();
     let cast = &mut *cast;
-    for (id, mut state, mut canvas, mut camera, load, replaces) in &mut views {
-        let due = !replaces && now >= canvas.due;
+    for (view, id, mut state, mut canvas, mut camera, load, replaces) in &mut views {
+        let mut due = !replaces && now >= canvas.due;
+        if due && shots.iter().filter(|shot| shot.view == view).count() >= MAX_WAITING {
+            due = false;
+            canvas.due = now + POLL;
+        }
         canvas.drawing = due;
         if camera.is_active != due {
             camera.is_active = due;
@@ -692,6 +745,7 @@ fn developed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::ecs::system::RunSystemOnce as _;
 
     #[test]
     fn a_config_path_stays_in_the_folder() {
@@ -699,6 +753,81 @@ mod tests {
         for path in ["../a.vrm", "vrm/../../a.vrm", "/etc/a.vrm"] {
             assert!(!is_inside(path), "{path}");
         }
+    }
+
+    /// Whether a view that is due is drawn with this many of its frames still
+    /// on their way back, and when it is due next.
+    fn drawn_with(waiting: usize) -> (bool, Instant) {
+        let mut world = World::new();
+        world.init_resource::<Cast>();
+        let spec = ViewSpec {
+            width: 1,
+            height: 1,
+            framing: sapphire_agent_core::render::Framing::Face,
+            mode: sapphire_agent_core::render::DisplayMode::Auto,
+            background: None,
+            max_fps: 60,
+            format: sapphire_agent_core::render::FrameFormat::Jpeg,
+            revert_secs: 0,
+        };
+        let state = ViewState {
+            spec,
+            renderer: None,
+            cues: Cues::default(),
+        };
+        let canvas = Canvas {
+            image: Handle::default(),
+            due: Instant::now(),
+            drawing: true,
+            sent: None,
+        };
+        let load = Load::Failed(String::new());
+        let view = world
+            .spawn((ViewId(1), state, canvas, Camera::default(), load))
+            .id();
+        // Another view's do not count.
+        let other = world.spawn_empty().id();
+        for view in std::iter::repeat_n(view, waiting).chain([other; 9]) {
+            world.spawn(Shot {
+                view,
+                size: UVec2::ONE,
+                tag: None,
+                taken: Instant::now(),
+            });
+        }
+        world.run_system_once(behave).unwrap();
+        let canvas = world.get::<Canvas>(view).unwrap();
+        assert_eq!(world.get::<Camera>(view).unwrap().is_active, canvas.drawing);
+        (canvas.drawing, canvas.due)
+    }
+
+    /// Or a GPU that cannot keep up gets ever further behind.
+    #[test]
+    fn a_view_waits_for_its_frames_to_come_back() {
+        assert!(drawn_with(0).0);
+        assert!(drawn_with(2).0);
+        let start = Instant::now();
+        let (drawn, due) = drawn_with(3);
+        assert!(!drawn);
+        // Soon, but the app may sleep until then.
+        assert!(due > start && due < Instant::now() + Duration::from_millis(100));
+    }
+
+    /// In the desktop app's binary bevy comes with winit, which panics without
+    /// a display. It shows when that crate is tested together with this one.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn nothing_asks_for_a_display() {
+        let options = Options {
+            avatar_dir: std::env::temp_dir(),
+            allow_software: true,
+        };
+        let app = build(&options, Arc::default());
+        let components = app.world().components();
+        let mut names = components
+            .iter_registered()
+            .map(|(_, c)| c.name().to_string());
+        assert_eq!(names.find(|name| name.contains("winit")), None);
     }
 
     #[test]

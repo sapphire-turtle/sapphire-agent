@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 use bevy::animation::RepeatAnimation;
-use bevy::asset::LoadState;
+use bevy::asset::{LoadState, RecursiveDependencyLoadState};
 use bevy::camera::primitives::Aabb;
 use bevy::camera::visibility::RenderLayers;
 use bevy::gltf::Gltf;
@@ -95,6 +95,7 @@ struct Preparing {
     standing: Handle<VrmaAsset>,
     idle: Option<Handle<VrmaAsset>>,
     actions: BTreeMap<String, Handle<VrmaAsset>>,
+    since: Instant,
 }
 
 /// A view whose model stands before it.
@@ -119,6 +120,23 @@ struct Stage {
 struct Body {
     head: Vec3,
     height: f32,
+}
+
+impl Body {
+    fn new(head: Vec3, top: f32) -> Result<Self, String> {
+        // The cameras are placed by it, from the ground up.
+        if !head.is_finite() || head.y <= 0.0 {
+            return Err(format!(
+                "the model's head is at a height of {}, not above the ground",
+                head.y
+            ));
+        }
+        Ok(Self {
+            head,
+            // A stray mesh must not send the camera away.
+            height: top.clamp(head.y * 1.1, head.y * 1.8),
+        })
+    }
 }
 
 /// On a clip that is fitted to its model.
@@ -213,7 +231,19 @@ fn read(config: &VrmConfig, avatar: &Avatar, server: &AssetServer) -> Result<Pre
             .iter()
             .filter_map(|(name, file)| Some((name.clone(), clip(file)?)))
             .collect(),
+        since: Instant::now(),
     })
+}
+
+/// Why an asset, or one that it needs, cannot be read.
+fn broken<A: Asset>(server: &AssetServer, asset: &Handle<A>) -> Option<String> {
+    if let LoadState::Failed(e) = server.load_state(asset) {
+        return Some(e.to_string());
+    }
+    match server.recursive_dependency_load_state(asset) {
+        RecursiveDependencyLoadState::Failed(e) => Some(e.to_string()),
+        _ => None,
+    }
 }
 
 /// Put the models whose files are all read, or found broken, on stage.
@@ -223,14 +253,16 @@ fn enter(
     mut views: Query<(Entity, &mut Preparing, &RenderLayers, &mut Load)>,
 ) {
     for (view, mut preparing, layers, mut load) in &mut views {
-        if let LoadState::Failed(e) = server.load_state(&preparing.model) {
-            *load = Load::Failed(e.to_string());
+        let late = || "the model's files take too long to read".to_owned();
+        let late = (preparing.since.elapsed() > TIMEOUT).then(late);
+        if let Some(reason) = broken(&server, &preparing.model).or(late) {
+            *load = Load::Failed(reason);
             commands.entity(view).remove::<Preparing>();
             continue;
         }
         let clips = preparing.actions.values().chain(&preparing.idle);
         let read = |clip: &Handle<VrmaAsset>| {
-            server.is_loaded_with_dependencies(clip) || server.load_state(clip).is_failed()
+            server.is_loaded_with_dependencies(clip) || broken(&server, clip).is_some()
         };
         if !server.is_loaded_with_dependencies(&preparing.model)
             || !clips.chain([&preparing.standing]).all(read)
@@ -238,11 +270,11 @@ fn enter(
             continue;
         }
         let good = |clip: &Handle<VrmaAsset>| {
-            if let LoadState::Failed(e) = server.load_state(clip) {
-                warn!("an animation is left out: {e}");
-                return false;
+            let reason = broken(&server, clip);
+            if let Some(reason) = &reason {
+                warn!("an animation is left out: {reason}");
             }
-            true
+            reason.is_none()
         };
         let idle = preparing.idle.take().filter(good);
         let idle = idle.unwrap_or_else(|| preparing.standing.clone());
@@ -331,11 +363,13 @@ fn settle(
                         at.transform_point(top.into()).y
                     })
                     .fold(0.0, f32::max);
-                stage.body = Some(Body {
-                    head,
-                    // A stray mesh must not send the camera away.
-                    height: top.clamp(head.y * 1.1, head.y * 1.8),
-                });
+                match Body::new(head, top) {
+                    Ok(body) => stage.body = Some(body),
+                    Err(reason) => {
+                        *load = Load::Failed(reason);
+                        continue;
+                    }
+                }
                 let length = |clip: &Entity| durations.get(*clip).map_or(Duration::ZERO, |d| d.0);
                 let lengths = stage.actions.iter();
                 let lengths = lengths.map(|(name, clip)| (name.clone(), length(clip)));
@@ -443,6 +477,16 @@ mod tests {
 
     fn strings(of: &[&str]) -> Vec<String> {
         of.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_model_with_its_head_in_the_ground_is_refused() {
+        let body = Body::new(Vec3::new(0.0, 1.4, 0.0), 9.0).ok().unwrap();
+        assert_eq!(body.height, 1.4 * 1.8);
+        for y in [-0.1, 0.0, f32::NAN, f32::INFINITY] {
+            let refused = Body::new(Vec3::new(0.0, y, 0.0), 1.6);
+            assert!(refused.err().is_some_and(|e| e.contains("head")), "{y}");
+        }
     }
 
     #[test]
