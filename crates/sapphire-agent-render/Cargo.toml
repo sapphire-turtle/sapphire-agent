@@ -28,6 +28,8 @@ bevy = { version = "0.20", default-features = false, features = [
 # Asks for a GPU before bevy does, which panics without one. The version bevy
 # is built on.
 wgpu = "30"
+# Irregular blinks.
+fastrand = "2"
 pollster = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 lz4_flex = "0.14"

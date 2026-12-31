@@ -35,6 +35,23 @@ fn the_worker_answers_ready_and_sends_a_frame() {
         assert!(got.abs_diff(want) < 6, "{:?}", picture.get_pixel(160, 120));
     }
 
+    // The mouth's place in the reply comes back on a frame, even one that
+    // looks like the last.
+    let tag = AudioTag {
+        reply: 3,
+        sample: 960,
+    };
+    worker.send(&ToWorker::Mouth {
+        view: 4,
+        open: 0.5,
+        tag,
+    });
+    worker.wait(|m, _| match m {
+        FromWorker::Frame { tag: Some(t), .. } => Some(assert_eq!(*t, tag)),
+        _ => None,
+    });
+    worker.send(&ToWorker::MouthEnd { view: 4 });
+
     // Resized and see-through.
     worker.send(&ToWorker::Update {
         view: 4,

@@ -6,7 +6,7 @@
 //! for the views whose [`ViewState::renderer`] is its own, and answers in
 //! their [`Load`].
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Component as PathPart, Path, PathBuf};
 use std::sync::Arc;
@@ -27,6 +27,7 @@ use sapphire_agent_core::{AvatarCaps, AvatarConfig};
 use tracing::{error, warn};
 
 use crate::Options;
+use crate::cues::{Behaviour, Cues};
 use crate::encode::{encode, unpad};
 use crate::io::{FrameBytes, Outbox};
 
@@ -52,12 +53,6 @@ pub(crate) struct ViewState {
     pub cues: Cues,
 }
 
-/// What the character does this frame.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Cues {
-    pub tag: Option<AudioTag>,
-}
-
 /// How far a view's renderer has got.
 #[derive(Component, Clone, Debug, PartialEq)]
 pub(crate) enum Load {
@@ -71,6 +66,8 @@ pub(crate) enum Load {
 struct Canvas {
     image: Handle<Image>,
     due: Instant,
+    /// Whether this tick draws it.
+    drawing: bool,
     /// The last frame sent, to skip a repeat.
     sent: Option<u64>,
 }
@@ -93,6 +90,8 @@ struct Shot {
 pub(crate) enum Tick {
     /// Commands change views.
     Receive,
+    /// Due views get the cues of their next frame.
+    Behave,
     /// Renderers load and pose their models.
     Draw,
     /// Loaded views are announced, and due ones photographed.
@@ -101,6 +100,23 @@ pub(crate) enum Tick {
 
 #[derive(Resource, Default)]
 struct Inbox(VecDeque<ToWorker>);
+
+/// How the character of each view behaves. Kept apart from the views'
+/// entities, which a reload replaces.
+#[derive(Resource)]
+struct Cast {
+    start: Instant,
+    views: HashMap<u32, Behaviour>,
+}
+
+impl Default for Cast {
+    fn default() -> Self {
+        Self {
+            start: Instant::now(),
+            views: HashMap::new(),
+        }
+    }
+}
 
 #[derive(Resource, Clone)]
 struct Out(Arc<Outbox>);
@@ -185,11 +201,16 @@ pub(crate) fn run(options: &Options, commands: Receiver<ToWorker>, outbox: Arc<O
     .insert_resource(Avatar::read(options.avatar_dir.clone()))
     .insert_resource(Out(outbox))
     .init_resource::<Inbox>()
-    .configure_sets(Update, (Tick::Receive, Tick::Draw, Tick::Shoot).chain())
+    .init_resource::<Cast>()
+    .configure_sets(
+        Update,
+        (Tick::Receive, Tick::Behave, Tick::Draw, Tick::Shoot).chain(),
+    )
     .add_systems(
         Update,
         (
             receive.in_set(Tick::Receive),
+            behave.in_set(Tick::Behave),
             (settle, shoot).chain().in_set(Tick::Shoot),
         ),
     )
@@ -270,6 +291,8 @@ fn receive(world: &mut World) {
         match message {
             ToWorker::Open { view, spec } => {
                 close(world, view);
+                let behaviour = Behaviour::new(revert(&spec), fastrand::Rng::new());
+                world.resource_mut::<Cast>().views.insert(view, behaviour);
                 open(world, view, spec, None);
             }
             ToWorker::Update { view, spec } => update(world, view, spec),
@@ -282,9 +305,29 @@ fn receive(world: &mut World) {
                 }
             }
             ToWorker::Ping { n } => world.resource::<Out>().0.send(FromWorker::Pong { n }),
-            _ => {}
+            ToWorker::Expression { view, .. }
+            | ToWorker::Pose { view, .. }
+            | ToWorker::Action { view, .. }
+            | ToWorker::TurnStarted { view }
+            | ToWorker::TurnFinished { view }
+            | ToWorker::Neutral { view }
+            | ToWorker::Mood { view, .. }
+            | ToWorker::Mouth { view, .. }
+            | ToWorker::MouthEnd { view }
+            | ToWorker::Look { view, .. } => {
+                let cast = &mut *world.resource_mut::<Cast>();
+                let now = cast.start.elapsed();
+                // A view that was just closed is not worth a word.
+                if let Some(behaviour) = cast.views.get_mut(&view) {
+                    behaviour.apply(now, &message);
+                }
+            }
         }
     }
+}
+
+fn revert(spec: &ViewSpec) -> Duration {
+    Duration::from_secs(spec.revert_secs.into())
 }
 
 /// The views on show: entity, number and spec.
@@ -315,6 +358,7 @@ fn close(world: &mut World, view: u32) {
     for entity in entities {
         world.despawn(entity);
     }
+    world.resource_mut::<Cast>().views.remove(&view);
     world.resource::<Out>().0.forget(view);
 }
 
@@ -368,6 +412,7 @@ fn open(world: &mut World, view: u32, spec: ViewSpec, replaces: Option<Entity>) 
         Canvas {
             image,
             due: Instant::now(),
+            drawing: false,
             sent: None,
         },
         load,
@@ -393,6 +438,9 @@ fn update(world: &mut World, view: u32, spec: ViewSpec) {
     let Some((entity, _, old)) = live(world).into_iter().find(|(_, id, _)| *id == view) else {
         return report(world, view, "the view is not open".into());
     };
+    if let Some(behaviour) = world.resource_mut::<Cast>().views.get_mut(&view) {
+        behaviour.set_revert(revert(&spec));
+    }
     let renderer = world.resource::<Avatar>().renderer(&spec).ok();
     if world.get::<ViewState>(entity).map(|s| s.renderer) != Some(renderer) {
         return replace(world, entity, view, spec);
@@ -422,6 +470,41 @@ fn update(world: &mut World, view: u32, spec: ViewSpec) {
         }
         if let Some(mut state) = world.get_mut::<ViewState>(entity) {
             state.spec = spec.clone();
+        }
+    }
+}
+
+/// Pick the views to draw this tick, and move their characters on.
+fn behave(
+    mut cast: ResMut<Cast>,
+    mut views: Query<(
+        &ViewId,
+        &mut ViewState,
+        &mut Canvas,
+        &mut Camera,
+        &Load,
+        Has<Replaces>,
+    )>,
+) {
+    let now = Instant::now();
+    let cast = &mut *cast;
+    for (id, mut state, mut canvas, mut camera, load, replaces) in &mut views {
+        let due = !replaces && now >= canvas.due;
+        canvas.drawing = due;
+        if camera.is_active != due {
+            camera.is_active = due;
+        }
+        if !due {
+            continue;
+        }
+        let period = Duration::from_secs(1) / state.spec.max_fps.clamp(1, MAX_FPS);
+        // Keep the beat, but do not catch up on frames that were missed.
+        canvas.due = (canvas.due + period).max(now);
+        // What is asked of a model while it loads waits for it.
+        if *load != Load::Loading
+            && let Some(behaviour) = cast.views.get_mut(&id.0)
+        {
+            state.cues = behaviour.step(now.duration_since(cast.start));
         }
     }
 }
@@ -462,33 +545,25 @@ fn settle(
     }
 }
 
-/// Draw the views that are due, and ask for their pictures.
+/// Ask for the pictures of the views drawn this tick.
 fn shoot(
     mut commands: Commands,
-    mut views: Query<(Entity, &ViewState, &mut Canvas, &mut Camera, Has<Replaces>)>,
+    views: Query<(Entity, &ViewState, &Canvas)>,
     lost: Query<(Entity, &Shot)>,
 ) {
     let now = Instant::now();
-    for (entity, state, mut canvas, mut camera, replaces) in &mut views {
-        let due = !replaces && now >= canvas.due;
-        if camera.is_active != due {
-            camera.is_active = due;
+    for (entity, state, canvas) in &views {
+        if canvas.drawing {
+            commands.spawn((
+                ReadbackOnce::texture(canvas.image.clone()),
+                Shot {
+                    view: entity,
+                    size: UVec2::new(state.spec.width, state.spec.height),
+                    tag: state.cues.tag,
+                    taken: now,
+                },
+            ));
         }
-        if !due {
-            continue;
-        }
-        let period = Duration::from_secs(1) / state.spec.max_fps.clamp(1, MAX_FPS);
-        // Keep the beat, but do not catch up on frames that were missed.
-        canvas.due = (canvas.due + period).max(now);
-        commands.spawn((
-            ReadbackOnce::texture(canvas.image.clone()),
-            Shot {
-                view: entity,
-                size: UVec2::new(state.spec.width, state.spec.height),
-                tag: state.cues.tag,
-                taken: now,
-            },
-        ));
     }
     for (entity, shot) in &lost {
         if now.duration_since(shot.taken) > LOST {

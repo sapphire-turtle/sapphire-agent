@@ -6,7 +6,9 @@
 //! stderr.
 
 mod app;
+mod cues;
 mod encode;
+mod framing;
 pub mod io;
 pub mod probe;
 
