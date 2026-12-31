@@ -180,12 +180,30 @@ pub fn load_random_dir(dir: &Path) -> Vec<RandomPreset> {
 
 /// The preset named `name` (ignoring case), read from disk now, so an
 /// edit takes effect on the next pick.
+///
+/// Two files whose stems differ only by case are both loaded and both
+/// listed in the tool's description, while a draw silently resolves to
+/// whichever sorts first. That is warned about here, at the moment the
+/// ambiguity is resolved, so the log says which name won.
 pub fn find_preset(dir: &Path, name: &str) -> Result<RandomPreset> {
     let presets = load_random_dir(dir);
     let known: Vec<String> = presets.iter().map(|p| p.name.clone()).collect();
-    presets
+    let matches: Vec<&RandomPreset> = presets
+        .iter()
+        .filter(|p| p.name.eq_ignore_ascii_case(name))
+        .collect();
+    if matches.len() > 1 {
+        let stems: Vec<&str> = matches.iter().map(|p| p.name.as_str()).collect();
+        warn!(
+            "random preset '{name}' matches {} files that differ only by case: {stems:?}; drawing from '{}'",
+            stems.len(),
+            stems[0]
+        );
+    }
+    matches
         .into_iter()
-        .find(|p| p.name.eq_ignore_ascii_case(name))
+        .next()
+        .cloned()
         .ok_or_else(|| anyhow!("unknown random preset '{name}'. Known presets: {known:?}"))
 }
 
@@ -297,6 +315,63 @@ mod tests {
         assert!(draw(&mut rng, &pool, MAX_COUNT + 1).is_err());
     }
 
+    /// The bound no other test reaches: a pool larger than `MAX_CHOICES` is
+    /// refused, and the refusal names both numbers. Without this the branch
+    /// in `check_pool` is dead as far as the tests are concerned, and a
+    /// future change to the bound would land silently.
+    #[test]
+    fn a_pool_over_max_choices_is_refused() {
+        let pool = RandomPool {
+            unique: false,
+            choices: (0..=MAX_CHOICES).map(|i| format!("n{i}")).collect(),
+        };
+        // The bound itself, so the test still bites when the constant moves.
+        assert_eq!(pool.choices.len(), MAX_CHOICES + 1);
+        let err = check_pool(&pool).unwrap_err();
+        assert!(
+            err.contains(&format!(
+                "{} choices: at most {MAX_CHOICES}",
+                MAX_CHOICES + 1
+            )),
+            "{err}"
+        );
+
+        // The count in the message is the pool's own, not the bound's: an
+        // over-large pool that is also mislabelled must still report the
+        // count, or the message stops being a diagnosis.
+        let over = RandomPool {
+            unique: false,
+            choices: std::iter::once("".to_string())
+                .chain((0..MAX_CHOICES).map(|i| format!("n{i}")))
+                .collect(),
+        };
+        let err = check_pool(&over).unwrap_err();
+        assert!(
+            err.contains(&format!("{} choices:", over.choices.len())),
+            "{err}"
+        );
+
+        // One under the bound is accepted, so the refusal is the bound and
+        // not something else about the pool.
+        let at_bound = RandomPool {
+            unique: false,
+            choices: (0..MAX_CHOICES).map(|i| format!("n{i}")).collect(),
+        };
+        check_pool(&at_bound).unwrap();
+
+        // A preset file is held to the same bound, not just a call's own
+        // choices: `parse_definition` runs `check_pool` before it returns.
+        let raw = format!(
+            "---\nchoices: [{}]\n---\n",
+            (0..=MAX_CHOICES)
+                .map(|i| format!("n{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let err = parse_definition("huge", &raw).unwrap_err();
+        assert!(err.contains(&format!("at most {MAX_CHOICES}")), "{err}");
+    }
+
     #[test]
     fn the_loader_skips_bad_files_and_sorts() {
         let d = tempfile::tempdir().unwrap();
@@ -309,6 +384,44 @@ mod tests {
             .map(|p| p.name)
             .collect();
         assert_eq!(names, vec!["coin", "hand"]);
+    }
+
+    /// `coin.md` and `Coin.md` are two presets to the loader and one to a
+    /// draw. The draw keeps resolving to the first by sort order; the warning
+    /// is what makes that visible instead of silent.
+    ///
+    /// Skipped on macOS and Windows, where the two names are the same file:
+    /// the second `write` would overwrite the first and the loader would see
+    /// one preset, so the collision cannot exist there to warn about.
+    #[test]
+    fn two_presets_differing_only_by_case_are_warned_about() {
+        if cfg!(any(target_os = "macos", windows)) {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), "coin.md", "---\nchoices: [Heads, Tails]\n---\n");
+        write(d.path(), "Coin.md", "---\nchoices: [Yes, No]\n---\n");
+        let names: Vec<String> = load_random_dir(d.path())
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(names, vec!["Coin", "coin"]);
+
+        let warnings = crate::test_support::capture_warnings(|| {
+            find_preset(d.path(), "COIN").unwrap();
+        });
+        // The count is what the test is for: exactly one warning for the
+        // collision, naming both files, and not one per file.
+        let matching: Vec<&String> = warnings
+            .iter()
+            .filter(|l| l.contains("differ only by case"))
+            .collect();
+        assert_eq!(matching.len(), 1, "{warnings:?}");
+        let line = matching[0];
+        assert!(line.contains("Coin") && line.contains("coin"), "{line:?}");
+        // The winner is the first by sort order, which is what the old
+        // `.find()` resolved to as well.
+        assert_eq!(find_preset(d.path(), "COIN").unwrap().name, "Coin");
     }
 
     #[test]
