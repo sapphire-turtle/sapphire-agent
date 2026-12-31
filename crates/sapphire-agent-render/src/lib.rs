@@ -6,11 +6,14 @@
 //! stderr.
 
 mod app;
+mod assets;
 mod cues;
 mod encode;
 mod framing;
+mod glb;
 pub mod io;
 pub mod probe;
+mod vrm;
 
 use std::io::{BufReader, BufWriter, ErrorKind};
 use std::path::PathBuf;

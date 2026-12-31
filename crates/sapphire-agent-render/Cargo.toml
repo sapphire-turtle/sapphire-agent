@@ -13,6 +13,7 @@ publish = false
 # The messages the worker speaks, and the avatar's config.
 sapphire-agent-core = { path = "../sapphire-agent-core", version = "0.13.0" }
 anyhow.workspace = true
+serde_json.workspace = true
 toml = "1.0"
 tracing = "0.1"
 # No window: neither `bevy_winit`, `x11` nor `wayland` belongs here.
@@ -21,10 +22,17 @@ bevy = { version = "0.20", default-features = false, features = [
     "bevy_window",
     "bevy_core_pipeline",
     "bevy_image",
+    "bevy_pbr",
+    "bevy_gltf",
+    "bevy_animation",
+    "png",
+    "jpeg",
     "multi_threaded",
     # Without it a VRM scene panics on a type nothing registered.
     "reflect_auto_register",
 ] }
+# VRM models and their VRMA clips.
+bevy_vrm1 = "0.11"
 # Asks for a GPU before bevy does, which panics without one. The version bevy
 # is built on.
 wgpu = "30"

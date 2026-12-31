@@ -14,11 +14,11 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 use bevy::app::AppExit;
-use bevy::asset::UnapprovedPathMode;
 use bevy::camera::RenderTarget;
 use bevy::camera::visibility::RenderLayers;
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::prelude::*;
+use bevy::render::RenderPlugin;
 use bevy::render::gpu_readback::{ReadbackComplete, ReadbackOnce};
 use bevy::render::render_resource::{TextureFormat, TextureUsages};
 use bevy::window::ExitCondition;
@@ -60,6 +60,15 @@ pub(crate) enum Load {
     Loaded(AvatarCaps),
     Failed(String),
 }
+
+/// On what a renderer spawned for a view, which goes when the view does.
+#[derive(Component)]
+#[relationship(relationship_target = Props)]
+pub(crate) struct PropOf(pub Entity);
+
+#[derive(Component)]
+#[relationship_target(relationship = PropOf, linked_spawn)]
+pub(crate) struct Props(Vec<Entity>);
 
 /// The picture a view is drawn into, and when it is next due.
 #[derive(Component)]
@@ -126,12 +135,18 @@ struct Out(Arc<Outbox>);
 pub(crate) struct Avatar {
     pub dir: PathBuf,
     pub config: Result<AvatarConfig, String>,
+    /// How often it was read again; see [`crate::assets`].
+    pub generation: u32,
 }
 
 impl Avatar {
-    fn read(dir: PathBuf) -> Self {
+    fn read(dir: PathBuf, generation: u32) -> Self {
         let config = read_config(&dir);
-        Self { dir, config }
+        Self {
+            dir,
+            config,
+            generation,
+        }
     }
 
     /// The renderer for a view, or why it has none.
@@ -183,12 +198,12 @@ fn check_spec(spec: &ViewSpec) -> Result<(), String> {
 /// Draw until the commands end.
 pub(crate) fn run(options: &Options, commands: Receiver<ToWorker>, outbox: Arc<Outbox>) -> AppExit {
     let mut app = App::new();
+    crate::assets::register(&mut app, options.avatar_dir.clone());
     app.add_plugins(
         DefaultPlugins
-            .set(AssetPlugin {
-                file_path: options.avatar_dir.to_string_lossy().into_owned(),
-                // The folder is absolute, outside the binary's own assets.
-                unapproved_path_mode: UnapprovedPathMode::Allow,
+            .set(RenderPlugin {
+                // Never a frame without a part whose shader is not ready.
+                synchronous_pipeline_compilation: true,
                 ..default()
             })
             .set(WindowPlugin {
@@ -197,8 +212,9 @@ pub(crate) fn run(options: &Options, commands: Receiver<ToWorker>, outbox: Arc<O
                 ..default()
             }),
     )
+    .add_plugins(crate::vrm::VrmRenderer)
     .insert_resource(ClearColor(Color::NONE))
-    .insert_resource(Avatar::read(options.avatar_dir.clone()))
+    .insert_resource(Avatar::read(options.avatar_dir.clone(), 0))
     .insert_resource(Out(outbox))
     .init_resource::<Inbox>()
     .init_resource::<Cast>()
@@ -298,8 +314,9 @@ fn receive(world: &mut World) {
             ToWorker::Update { view, spec } => update(world, view, spec),
             ToWorker::Close { view } => close(world, view),
             ToWorker::Reload => {
-                let dir = world.resource::<Avatar>().dir.clone();
-                world.insert_resource(Avatar::read(dir));
+                let avatar = world.resource::<Avatar>();
+                let avatar = Avatar::read(avatar.dir.clone(), avatar.generation.wrapping_add(1));
+                world.insert_resource(avatar);
                 for (entity, view, spec) in live(world) {
                     replace(world, entity, view, spec);
                 }
