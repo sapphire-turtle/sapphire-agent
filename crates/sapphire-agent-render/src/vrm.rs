@@ -19,7 +19,7 @@ use sapphire_agent_core::render::{Framing, Renderer};
 use sapphire_agent_core::{AvatarCaps, SPRITE_EXPRESSIONS, VrmConfig};
 use tracing::warn;
 
-use crate::app::{Avatar, Load, PropOf, Tick, ViewState};
+use crate::app::{ActionLengths, Avatar, Load, PropOf, Tick, ViewState};
 use crate::{assets, framing, glb};
 
 /// The camera's vertical field of view, in radians.
@@ -290,14 +290,15 @@ fn play(clip: Entity, repeat: RepeatAnimation, transition: Duration) -> PlayVrma
 /// stands in it.
 fn settle(
     mut commands: Commands,
-    mut views: Query<(&mut Stage, &mut Load, &mut ViewState)>,
+    mut views: Query<(Entity, &mut Stage, &mut Load, &mut ViewState)>,
+    durations: Query<&VrmaDuration>,
     fitted: Query<(), With<Fitted>>,
     models: Query<&HeadBoneEntity>,
     rests: Query<&RestGlobalTransform>,
     children: Query<&Children>,
     bounds: Query<(&Aabb, &GlobalTransform)>,
 ) {
-    for (mut stage, mut load, mut state) in &mut views {
+    for (view, mut stage, mut load, mut state) in &mut views {
         if *load != Load::Loading {
             continue;
         }
@@ -335,6 +336,12 @@ fn settle(
                     // A stray mesh must not send the camera away.
                     height: top.clamp(head.y * 1.1, head.y * 1.8),
                 });
+                let length = |clip: &Entity| durations.get(*clip).map_or(Duration::ZERO, |d| d.0);
+                let lengths = stage.actions.iter();
+                let lengths = lengths.map(|(name, clip)| (name.clone(), length(clip)));
+                commands
+                    .entity(view)
+                    .insert(ActionLengths(lengths.collect()));
                 let actions: Vec<String> = stage.actions.keys().cloned().collect();
                 *load = Load::Loaded(declared(&stage.abilities.presets, &actions));
                 // Have the camera placed.

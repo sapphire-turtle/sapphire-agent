@@ -18,7 +18,7 @@ pub struct Worker {
 
 /// The `worker` example. Only a plain `cargo test -p sapphire-agent-render`
 /// builds it beside the tests; one that picks a target (`--test`) does not.
-fn exe() -> PathBuf {
+pub fn exe() -> PathBuf {
     let test = std::env::current_exe().unwrap();
     let dir = test.ancestors().nth(2).unwrap().join("examples");
     dir.join(format!("worker{}", std::env::consts::EXE_SUFFIX))

@@ -13,7 +13,12 @@ mod framing;
 mod glb;
 pub mod io;
 pub mod probe;
+mod snapshot;
+mod sprite;
+mod texture;
 mod vrm;
+
+pub use snapshot::snapshot;
 
 use std::io::{BufReader, BufWriter, ErrorKind};
 use std::path::PathBuf;
@@ -36,14 +41,20 @@ pub struct Options {
     pub allow_software: bool,
 }
 
+impl Options {
+    /// The same wherever the process goes.
+    fn absolute(self) -> anyhow::Result<Self> {
+        Ok(Self {
+            avatar_dir: std::path::absolute(&self.avatar_dir).context("the avatar folder")?,
+            ..self
+        })
+    }
+}
+
 /// Serve frames over stdin and stdout until stdin ends. With no GPU it
 /// answers [`FromWorker::Unavailable`] and returns.
 pub fn run_worker(options: Options) -> anyhow::Result<()> {
-    let options = Options {
-        // bevy takes a relative asset folder as beside the executable.
-        avatar_dir: std::path::absolute(&options.avatar_dir).context("the avatar folder")?,
-        ..options
-    };
+    let options = options.absolute()?;
     let outbox = Arc::new(io::Outbox::default());
     let writer = std::thread::spawn({
         let outbox = outbox.clone();

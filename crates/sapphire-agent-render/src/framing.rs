@@ -1,5 +1,6 @@
 //! Where the camera stands, and what part of a flat picture a view shows.
 
+use bevy::camera::{OrthographicProjection, ScalingMode};
 use bevy::math::{URect, UVec2, Vec3};
 use bevy::transform::components::Transform;
 
@@ -27,6 +28,21 @@ pub fn face(head: Vec3, fov_y: f32) -> Transform {
     let at = head + Vec3::Y * (height * 0.06);
     let distance = height / 2.0 / (fov_y / 2.0).tan();
     Transform::from_translation(at + Vec3::Z * distance).looking_at(at, Vec3::Y)
+}
+
+/// A camera on a flat canvas that lies around the origin, showing all of
+/// `rect` (in canvas pixels, y down) as large as it fits.
+pub fn flat(canvas: UVec2, rect: URect) -> (Transform, OrthographicProjection) {
+    let at = rect.as_rect().center() - canvas.as_vec2() / 2.0;
+    let size = rect.size().as_vec2();
+    let projection = OrthographicProjection {
+        scaling_mode: ScalingMode::AutoMin {
+            min_width: size.x,
+            min_height: size.y,
+        },
+        ..OrthographicProjection::default_2d()
+    };
+    (Transform::from_xyz(at.x, -at.y, 0.0), projection)
 }
 
 /// The part of a flat canvas a face view shows: the configured rect (x, y,
@@ -91,6 +107,21 @@ mod tests {
             assert!(at(0.15) < 0.97 && at(0.15) > 0.5, "{}", at(0.15));
             assert!(at(-0.12) > -1.0, "{}", at(-0.12));
         }
+    }
+
+    #[test]
+    fn a_flat_view_shows_the_whole_rect() {
+        let canvas = UVec2::new(1000, 2000);
+        let (camera, projection) = flat(canvas, URect::new(200, 0, 800, 450));
+        // The canvas's middle is the origin, and y points up.
+        assert_eq!(camera.translation.truncate(), Vec2::new(0.0, 775.0));
+        assert!(matches!(
+            projection.scaling_mode,
+            ScalingMode::AutoMin {
+                min_width: 600.0,
+                min_height: 450.0
+            }
+        ));
     }
 
     #[test]

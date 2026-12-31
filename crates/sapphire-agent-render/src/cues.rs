@@ -28,6 +28,9 @@ const AWAY: Vec2 = Vec2::new(0.35, 0.5);
 pub struct Cues {
     /// The weight of each expression that shows; empty is neutral.
     pub emotions: BTreeMap<&'static str, f32>,
+    /// The same as if each expression were at full intensity, for a renderer
+    /// that shows one or not: half of a still picture is a ghost.
+    pub shares: BTreeMap<&'static str, f32>,
     /// 0 open, 1 closed.
     pub blink: f32,
     /// 0 closed, 1 open.
@@ -54,15 +57,43 @@ fn finite(x: f32, min: f32, max: f32) -> f32 {
     }
 }
 
+/// Weights on their way from some expressions to one.
+#[derive(Clone, Default)]
+struct Blend {
+    /// The weights when the last change began, and the one they move to.
+    from: BTreeMap<&'static str, f32>,
+    to: Option<(&'static str, f32)>,
+    since: Duration,
+}
+
+impl Blend {
+    fn turn(&mut self, now: Duration, to: Option<(&'static str, f32)>) {
+        self.from = self.at(now);
+        self.to = to;
+        self.since = now;
+    }
+
+    fn at(&self, now: Duration) -> BTreeMap<&'static str, f32> {
+        let p = progress(self.since, BLEND, now);
+        let mut weights = self.from.clone();
+        for weight in weights.values_mut() {
+            *weight *= 1.0 - p;
+        }
+        if let Some((name, weight)) = self.to {
+            *weights.entry(name).or_default() += weight * p;
+        }
+        weights.retain(|_, weight| *weight > 0.0);
+        weights
+    }
+}
+
 /// One view's state between frames.
 pub struct Behaviour {
     revert: Duration,
     rng: fastrand::Rng,
 
-    /// The weights when the last change began, and the one they move to.
-    emotions_from: BTreeMap<&'static str, f32>,
-    emotion: Option<(&'static str, f32)>,
-    emotion_since: Duration,
+    emotions: Blend,
+    shares: Blend,
     /// When expression and pose go back to their defaults.
     revert_at: Option<Duration>,
 
@@ -90,9 +121,8 @@ impl Behaviour {
         Self {
             revert,
             rng,
-            emotions_from: BTreeMap::new(),
-            emotion: None,
-            emotion_since: Duration::ZERO,
+            emotions: Blend::default(),
+            shares: Blend::default(),
             revert_at: None,
             blink_at,
             mouth: 0.0,
@@ -156,7 +186,8 @@ impl Behaviour {
             self.revert_at = None;
         }
         Cues {
-            emotions: self.emotions(now),
+            emotions: self.emotions.at(now),
+            shares: self.shares.at(now),
             blink: self.blink(now),
             mouth: self.mouth
                 * self
@@ -170,22 +201,9 @@ impl Behaviour {
     }
 
     fn show(&mut self, now: Duration, emotion: Option<(&'static str, f32)>) {
-        self.emotions_from = self.emotions(now);
-        self.emotion = emotion;
-        self.emotion_since = now;
-    }
-
-    fn emotions(&self, now: Duration) -> BTreeMap<&'static str, f32> {
-        let p = progress(self.emotion_since, BLEND, now);
-        let mut weights = self.emotions_from.clone();
-        for weight in weights.values_mut() {
-            *weight *= 1.0 - p;
-        }
-        if let Some((name, intensity)) = self.emotion {
-            *weights.entry(name).or_default() += intensity * p;
-        }
-        weights.retain(|_, weight| *weight > 0.0);
-        weights
+        self.emotions.turn(now, emotion);
+        let share = emotion.filter(|(_, intensity)| *intensity > 0.0);
+        self.shares.turn(now, share.map(|(name, _)| (name, 1.0)));
     }
 
     fn blink(&mut self, now: Duration) -> f32 {
@@ -260,6 +278,17 @@ mod tests {
         assert!((emotion(&b.step(ms(1100)), "happy") - 0.4).abs() < 0.01);
         assert_eq!(emotion(&b.step(ms(1200)), "happy"), 0.8);
         assert_eq!(emotion(&b.step(ms(5000)), "happy"), 0.8);
+    }
+
+    #[test]
+    fn a_weak_expression_still_arrives_whole() {
+        let mut b = behaviour();
+        b.apply(ms(0), &expression("happy", 0.3));
+        assert!((b.step(ms(100)).shares["happy"] - 0.5).abs() < 0.01);
+        assert_eq!(b.step(ms(200)).shares, [("happy", 1.0)].into());
+        // Of no intensity at all, it is neutral.
+        b.apply(ms(200), &expression("sad", 0.0));
+        assert!(b.step(ms(400)).shares.is_empty());
     }
 
     #[test]

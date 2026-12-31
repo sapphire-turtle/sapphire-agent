@@ -6,7 +6,7 @@
 //! for the views whose [`ViewState::renderer`] is its own, and answers in
 //! their [`Load`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Component as PathPart, Path, PathBuf};
 use std::sync::Arc;
@@ -70,6 +70,10 @@ pub(crate) struct PropOf(pub Entity);
 #[relationship_target(relationship = PropOf, linked_spawn)]
 pub(crate) struct Props(Vec<Entity>);
 
+/// How long each action of a view's model takes, set by its renderer.
+#[derive(Component, Default)]
+pub(crate) struct ActionLengths(pub BTreeMap<String, Duration>);
+
 /// The picture a view is drawn into, and when it is next due.
 #[derive(Component)]
 struct Canvas {
@@ -116,6 +120,8 @@ struct Inbox(VecDeque<ToWorker>);
 struct Cast {
     start: Instant,
     views: HashMap<u32, Behaviour>,
+    /// Views that hold still for a picture, and how.
+    held: HashMap<u32, Cues>,
 }
 
 impl Default for Cast {
@@ -123,6 +129,7 @@ impl Default for Cast {
         Self {
             start: Instant::now(),
             views: HashMap::new(),
+            held: HashMap::new(),
         }
     }
 }
@@ -197,6 +204,36 @@ fn check_spec(spec: &ViewSpec) -> Result<(), String> {
 
 /// Draw until the commands end.
 pub(crate) fn run(options: &Options, commands: Receiver<ToWorker>, outbox: Arc<Outbox>) -> AppExit {
+    let mut app = build(options, outbox);
+    app.set_runner(move |app| drive(app, &commands));
+    app.run()
+}
+
+/// Give the app a command to apply at its next tick.
+pub(crate) fn post(app: &mut App, message: ToWorker) {
+    app.world_mut().resource_mut::<Inbox>().0.push_back(message);
+}
+
+/// Have a view show just these cues from its next frame on.
+pub(crate) fn hold(app: &mut App, view: u32, cues: Cues) {
+    app.world_mut()
+        .resource_mut::<Cast>()
+        .held
+        .insert(view, cues);
+}
+
+/// How long an action takes in a view; zero when it has none.
+pub(crate) fn action_length(app: &mut App, view: u32, action: &str) -> Duration {
+    let mut views = app.world_mut().query::<(&ViewId, &ActionLengths)>();
+    views
+        .iter(app.world())
+        .filter(|(id, _)| id.0 == view)
+        .find_map(|(_, lengths)| lengths.0.get(action).copied())
+        .unwrap_or_default()
+}
+
+/// The app, not started yet.
+pub(crate) fn build(options: &Options, outbox: Arc<Outbox>) -> App {
     let mut app = App::new();
     crate::assets::register(&mut app, options.avatar_dir.clone());
     app.add_plugins(
@@ -212,7 +249,7 @@ pub(crate) fn run(options: &Options, commands: Receiver<ToWorker>, outbox: Arc<O
                 ..default()
             }),
     )
-    .add_plugins(crate::vrm::VrmRenderer)
+    .add_plugins((crate::vrm::VrmRenderer, crate::sprite::SpriteRenderer))
     .insert_resource(ClearColor(Color::NONE))
     .insert_resource(Avatar::read(options.avatar_dir.clone(), 0))
     .insert_resource(Out(outbox))
@@ -230,19 +267,23 @@ pub(crate) fn run(options: &Options, commands: Receiver<ToWorker>, outbox: Arc<O
             (settle, shoot).chain().in_set(Tick::Shoot),
         ),
     )
-    .add_observer(developed)
-    .set_runner(move |app| drive(app, &commands));
-    app.run()
+    .add_observer(developed);
+    app
 }
 
-/// Run the app when a frame is due or a command arrives, and otherwise sleep:
-/// with no view open nothing is drawn.
-fn drive(mut app: App, commands: &Receiver<ToWorker>) -> AppExit {
+/// Wait for the plugins to get ready.
+pub(crate) fn start(app: &mut App) {
     while app.plugins_state() == bevy::app::PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
     }
     app.finish();
     app.cleanup();
+}
+
+/// Run the app when a frame is due or a command arrives, and otherwise sleep:
+/// with no view open nothing is drawn.
+fn drive(mut app: App, commands: &Receiver<ToWorker>) -> AppExit {
+    start(&mut app);
     loop {
         app.update();
         if let Some(exit) = app.should_exit() {
@@ -518,9 +559,13 @@ fn behave(
         // Keep the beat, but do not catch up on frames that were missed.
         canvas.due = (canvas.due + period).max(now);
         // What is asked of a model while it loads waits for it.
-        if *load != Load::Loading
-            && let Some(behaviour) = cast.views.get_mut(&id.0)
-        {
+        if *load == Load::Loading {
+            continue;
+        }
+        if let Some(held) = cast.held.get_mut(&id.0) {
+            state.cues = held.clone();
+            held.action = None;
+        } else if let Some(behaviour) = cast.views.get_mut(&id.0) {
             state.cues = behaviour.step(now.duration_since(cast.start));
         }
     }

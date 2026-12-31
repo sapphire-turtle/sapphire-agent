@@ -25,6 +25,8 @@ bevy = { version = "0.20", default-features = false, features = [
     "bevy_pbr",
     "bevy_gltf",
     "bevy_animation",
+    "bevy_sprite",
+    "bevy_sprite_render",
     "png",
     "jpeg",
     "multi_threaded",
@@ -39,7 +41,7 @@ wgpu = "30"
 # Irregular blinks.
 fastrand = "2"
 pollster = "0.4"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 lz4_flex = "0.14"
 
 [dev-dependencies]
