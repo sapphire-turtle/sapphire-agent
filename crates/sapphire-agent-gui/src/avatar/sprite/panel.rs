@@ -60,6 +60,7 @@ pub(crate) fn with_image(
             let sprite = config.sprite.get_or_insert_with(|| SpriteConfig {
                 default_pose: pose.to_owned(),
                 poses: BTreeMap::new(),
+                ..Default::default()
             });
             sprite.poses.entry(pose.to_owned()).or_default().base = path;
         }
@@ -509,6 +510,7 @@ mod tests {
                 ..Default::default()
             }),
             sprite: None,
+            ..Default::default()
         }
     }
 

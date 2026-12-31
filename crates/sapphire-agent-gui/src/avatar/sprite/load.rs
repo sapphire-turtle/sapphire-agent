@@ -297,7 +297,9 @@ pub(super) mod tests {
                         (name.to_string(), pose)
                     })
                     .collect(),
+                ..Default::default()
             }),
+            ..Default::default()
         }
     }
 

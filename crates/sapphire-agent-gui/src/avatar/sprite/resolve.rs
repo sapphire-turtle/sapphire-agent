@@ -113,6 +113,7 @@ mod tests {
                 ("normal".to_string(), pose("n.png", "happy", "nh.png")),
                 ("arms".to_string(), pose("a.png", "sad", "as.png")),
             ]),
+            ..Default::default()
         }
     }
 

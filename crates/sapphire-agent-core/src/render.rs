@@ -1,0 +1,327 @@
+//! What the agent and its `render-worker` process say to each other.
+//!
+//! The worker draws the avatar in a process of its own, started from the same
+//! binary. Commands ([`ToWorker`]) arrive on its stdin and frames and status
+//! ([`FromWorker`]) leave on its stdout, each written by [`write_message`]:
+//! the length of the JSON and of the payload (`u32`, little-endian), the
+//! JSON, then the payload. Only a [`FromWorker::Frame`] has a payload.
+
+use std::io::{self, Read, Write};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::{AvatarCaps, AvatarConfig};
+
+/// The most JSON one message carries, in bytes.
+pub const MAX_JSON: usize = 64 * 1024;
+/// The largest payload one message carries, in bytes.
+pub const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
+
+/// How much of the character a view shows.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Framing {
+    /// Chest up.
+    Face,
+    /// The whole body.
+    #[default]
+    Full,
+}
+
+/// Which kind of avatar a view asks for.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DisplayMode {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "vrm")]
+    Vrm,
+    /// The puppet when the config has one, else the sprite.
+    #[serde(rename = "2d")]
+    TwoD,
+}
+
+/// What draws the avatar; also the values of `prefer` in `avatar.toml`.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Renderer {
+    Vrm,
+    Puppet,
+    Sprite,
+}
+
+/// How a frame's payload is encoded.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameFormat {
+    Jpeg,
+    /// Premultiplied RGBA rows of the frame's `rect`, as an LZ4 block with
+    /// its size prepended.
+    RgbaLz4,
+}
+
+/// One picture one client is watching.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ViewSpec {
+    pub width: u32,
+    pub height: u32,
+    pub framing: Framing,
+    pub mode: DisplayMode,
+    /// sRGB; `None` is transparent.
+    pub background: Option<[u8; 3]>,
+    pub max_fps: u32,
+    pub format: FrameFormat,
+    /// How long an expression stays after the turn that set it, in seconds.
+    pub revert_secs: u32,
+}
+
+/// The place in a spoken reply that a frame's mouth belongs to.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AudioTag {
+    pub reply: u32,
+    pub sample: u64,
+}
+
+/// What the conversation is doing, which the character shows.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Mood {
+    #[default]
+    Neutral,
+    Listening,
+    Thinking,
+}
+
+/// A command to the worker. `view` is a number the agent picks.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToWorker {
+    Open {
+        view: u32,
+        spec: ViewSpec,
+    },
+    Update {
+        view: u32,
+        spec: ViewSpec,
+    },
+    Close {
+        view: u32,
+    },
+    Expression {
+        view: u32,
+        name: String,
+        intensity: f32,
+    },
+    Pose {
+        view: u32,
+        name: String,
+    },
+    Action {
+        view: u32,
+        name: String,
+    },
+    TurnStarted {
+        view: u32,
+    },
+    TurnFinished {
+        view: u32,
+    },
+    /// Back to the neutral expression now.
+    Neutral {
+        view: u32,
+    },
+    Mood {
+        view: u32,
+        mood: Mood,
+    },
+    /// Open the mouth this far (0 to 1); the next frame carries `tag`.
+    Mouth {
+        view: u32,
+        open: f32,
+        tag: AudioTag,
+    },
+    MouthEnd {
+        view: u32,
+    },
+    /// Look at a point, -1 to 1 on each axis with y up; `None` is ahead.
+    Look {
+        view: u32,
+        at: Option<[f32; 2]>,
+    },
+    /// The avatar's files changed.
+    Reload,
+    Ping {
+        n: u64,
+    },
+}
+
+/// What the worker answers.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FromWorker {
+    Ready {
+        adapter: String,
+    },
+    /// Nothing can be drawn on this host; the worker exits after this.
+    Unavailable {
+        reason: String,
+    },
+    Loaded {
+        view: u32,
+        renderer: Renderer,
+        caps: AvatarCaps,
+    },
+    ViewError {
+        view: u32,
+        reason: String,
+    },
+    Frame {
+        view: u32,
+        tag: Option<AudioTag>,
+        /// Where the picture sits in the view: x, y, width, height.
+        rect: [u32; 4],
+        format: FrameFormat,
+    },
+    Pong {
+        n: u64,
+    },
+}
+
+/// The renderer a view gets from what the avatar has.
+pub fn choose(config: &AvatarConfig, mode: DisplayMode) -> Option<Renderer> {
+    let has = |renderer: &Renderer| match renderer {
+        Renderer::Vrm => config.vrm.is_some(),
+        Renderer::Puppet => config.puppet.is_some(),
+        Renderer::Sprite => config.sprite.is_some(),
+    };
+    let first = |of: &[Renderer]| of.iter().copied().find(has);
+    match mode {
+        DisplayMode::Auto => config
+            .prefer
+            .filter(has)
+            .or_else(|| first(&[Renderer::Vrm, Renderer::Puppet, Renderer::Sprite])),
+        DisplayMode::Vrm => first(&[Renderer::Vrm]),
+        DisplayMode::TwoD => first(&[Renderer::Puppet, Renderer::Sprite]),
+    }
+}
+
+fn too_large(what: &str, len: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("a message's {what} of {len} bytes is too large"),
+    )
+}
+
+fn check_lengths(json: usize, payload: usize) -> io::Result<()> {
+    if json > MAX_JSON {
+        return Err(too_large("JSON", json));
+    }
+    if payload > MAX_PAYLOAD {
+        return Err(too_large("payload", payload));
+    }
+    Ok(())
+}
+
+/// Write one message. It is not flushed.
+pub fn write_message<T: Serialize>(w: &mut impl Write, msg: &T, payload: &[u8]) -> io::Result<()> {
+    let json = serde_json::to_vec(msg)?;
+    check_lengths(json.len(), payload.len())?;
+    w.write_all(&(json.len() as u32).to_le_bytes())?;
+    w.write_all(&(payload.len() as u32).to_le_bytes())?;
+    w.write_all(&json)?;
+    w.write_all(payload)
+}
+
+/// Read one message, or `None` when the stream ends between messages.
+pub fn read_message<T: DeserializeOwned>(r: &mut impl Read) -> io::Result<Option<(T, Vec<u8>)>> {
+    let mut header = [0; 8];
+    let got = loop {
+        match r.read(&mut header) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            other => break other?,
+        }
+    };
+    if got == 0 {
+        return Ok(None);
+    }
+    r.read_exact(&mut header[got..])?;
+    let len = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap()) as usize;
+    let (json_len, payload_len) = (len(0), len(4));
+    check_lengths(json_len, payload_len)?;
+    let mut json = vec![0; json_len];
+    r.read_exact(&mut json)?;
+    let mut payload = vec![0; payload_len];
+    r.read_exact(&mut payload)?;
+    Ok(Some((serde_json::from_slice(&json)?, payload)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame() -> FromWorker {
+        FromWorker::Frame {
+            view: 3,
+            tag: Some(AudioTag {
+                reply: 7,
+                sample: 48_000,
+            }),
+            rect: [10, 20, 320, 240],
+            format: FrameFormat::Jpeg,
+        }
+    }
+
+    #[test]
+    fn a_message_round_trips_with_its_payload() {
+        let mut wire = Vec::new();
+        write_message(&mut wire, &frame(), &[1, 2, 3]).unwrap();
+        write_message(&mut wire, &FromWorker::Pong { n: 9 }, &[]).unwrap();
+        let mut r = wire.as_slice();
+        assert_eq!(
+            read_message::<FromWorker>(&mut r).unwrap(),
+            Some((frame(), vec![1, 2, 3]))
+        );
+        assert_eq!(
+            read_message::<FromWorker>(&mut r).unwrap(),
+            Some((FromWorker::Pong { n: 9 }, vec![]))
+        );
+    }
+
+    #[test]
+    fn the_stream_ends_cleanly_between_messages() {
+        assert_eq!(read_message::<ToWorker>(&mut [].as_slice()).unwrap(), None);
+    }
+
+    #[test]
+    fn a_cut_message_is_an_error() {
+        let mut wire = Vec::new();
+        write_message(&mut wire, &frame(), &[1, 2, 3]).unwrap();
+        // Inside the header, the JSON and the payload.
+        for len in [1, 7, 12, wire.len() - 1] {
+            let err = read_message::<FromWorker>(&mut &wire[..len]).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof, "at {len}");
+        }
+    }
+
+    #[test]
+    fn an_oversized_length_is_refused_before_allocating() {
+        for header in [[u32::MAX, 0], [2, u32::MAX]] {
+            let mut wire: Vec<u8> = header.iter().flat_map(|n| n.to_le_bytes()).collect();
+            wire.extend(b"{}");
+            let err = read_message::<ToWorker>(&mut wire.as_slice()).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn an_oversized_message_is_not_written() {
+        let mut wire = Vec::new();
+        let msg = ToWorker::Pose {
+            view: 1,
+            name: "x".repeat(MAX_JSON),
+        };
+        let err = write_message(&mut wire, &msg, &[]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(wire.is_empty());
+    }
+}

@@ -513,6 +513,7 @@ mod tests {
         AvatarConfig {
             vrm: None,
             sprite: Some(sprite),
+            ..Default::default()
         }
     }
 

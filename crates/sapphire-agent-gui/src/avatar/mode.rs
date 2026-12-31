@@ -64,6 +64,7 @@ mod tests {
                 default_pose: "p".into(),
                 ..Default::default()
             }),
+            ..Default::default()
         }
     }
 

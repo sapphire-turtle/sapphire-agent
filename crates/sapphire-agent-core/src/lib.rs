@@ -28,7 +28,7 @@
 //!   answers `{upload_id}`, then [`AVATAR_WRITE_CHUNK`]
 //!   `{upload_id, offset, data}` per piece and [`AVATAR_WRITE_COMMIT`]
 //!   `{upload_id}` to put the file in place; [`AVATAR_SET_MANIFEST`] takes an
-//!   [`AvatarConfig`] (`{vrm?, sprite?}`); [`AVATAR_REMOVE`] `{path}` deletes
+//!   [`AvatarConfig`] (`{prefer?, vrm?, puppet?, sprite?}`); [`AVATAR_REMOVE`] `{path}` deletes
 //!   a file.
 //!
 //! There is no token: the IPC endpoint admits only the OS user that runs
@@ -39,6 +39,8 @@ use base64::Engine as _;
 use sapphire_framework::ipc::{Client, ClientInfo, Notification, codes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+pub mod render;
 
 /// The app name the agent's IPC endpoint is registered under.
 pub const APP: &str = "sapphire-agent";
@@ -517,13 +519,19 @@ pub const AVATAR_CHUNK: usize = 1024 * 1024;
 pub const SPRITE_EXPRESSIONS: [&str; 5] = ["happy", "angry", "sad", "relaxed", "surprised"];
 
 /// What `<workspace>/avatar/avatar.toml` says. `[vrm]` names a 3D model and
-/// its gestures, `[sprite]` a set of still images; either may be absent, and
-/// a companion shows whichever it can. Every path is `/`-separated and
+/// its gestures, `[puppet]` an ayatsuri_2d puppet, `[sprite]` a set of still
+/// images; any may be absent, and a companion shows whichever it can. Every path is `/`-separated and
 /// relative to `avatar/`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct AvatarConfig {
+    /// The renderer to use when the config has it and a view leaves the
+    /// choice open; see [`render::choose`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer: Option<render::Renderer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vrm: Option<VrmConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub puppet: Option<PuppetConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sprite: Option<SpriteConfig>,
 }
@@ -539,10 +547,30 @@ pub struct VrmConfig {
     pub actions: std::collections::BTreeMap<String, String>,
 }
 
+/// The `[puppet]` section. `model` is a file; the values of `idle`, `actions`
+/// and `expressions` name animations and expressions inside it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PuppetConfig {
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle: Option<String>,
+    /// What a `face` view shows: x, y, width, height in canvas pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<[u32; 4]>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub actions: std::collections::BTreeMap<String, String>,
+    /// Keyed by [`SPRITE_EXPRESSIONS`].
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub expressions: std::collections::BTreeMap<String, String>,
+}
+
 /// The `[sprite]` section: named poses, one of which shows by default.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct SpriteConfig {
     pub default_pose: String,
+    /// What a `face` view shows: x, y, width, height in image pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<[u32; 4]>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub poses: std::collections::BTreeMap<String, SpritePose>,
 }
@@ -564,6 +592,7 @@ impl AvatarConfig {
             out.extend(vrm.idle.as_deref());
             out.extend(vrm.actions.values().map(String::as_str));
         }
+        out.extend(self.puppet.as_ref().map(|p| p.model.as_str()));
         if let Some(sprite) = &self.sprite {
             for pose in sprite.poses.values() {
                 out.push(pose.base.as_str());
@@ -591,6 +620,9 @@ impl AvatarConfig {
                     return Err(format!("vrm.actions.{name} is empty"));
                 }
             }
+        }
+        if let Some(puppet) = &self.puppet {
+            puppet.check()?;
         }
         let Some(sprite) = &self.sprite else {
             return Ok(());
@@ -626,6 +658,37 @@ impl AvatarConfig {
                 if path.is_empty() {
                     return Err(format!("sprite.poses.{name}.expressions.{key} is empty"));
                 }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PuppetConfig {
+    fn check(&self) -> Result<(), String> {
+        if self.model.is_empty() {
+            return Err("puppet.model is empty".into());
+        }
+        if self.idle.as_deref() == Some("") {
+            return Err("puppet.idle is empty".into());
+        }
+        for (name, animation) in &self.actions {
+            if name.is_empty() {
+                return Err("puppet.actions has an empty action name".into());
+            }
+            if animation.is_empty() {
+                return Err(format!("puppet.actions.{name} is empty"));
+            }
+        }
+        for (key, expression) in &self.expressions {
+            if !SPRITE_EXPRESSIONS.contains(&key.as_str()) {
+                return Err(format!(
+                    "puppet.expressions.{key} is not one of {}",
+                    SPRITE_EXPRESSIONS.join(", ")
+                ));
+            }
+            if expression.is_empty() {
+                return Err(format!("puppet.expressions.{key} is empty"));
             }
         }
         Ok(())
@@ -847,7 +910,9 @@ happy = "sprite/normal-happy.png"
             sprite: Some(SpriteConfig {
                 default_pose: default.into(),
                 poses: poses.into_iter().map(|(k, p)| (k.to_string(), p)).collect(),
+                ..Default::default()
             }),
+            ..Default::default()
         };
         assert!(
             sprite("normal", vec![])
@@ -892,6 +957,7 @@ happy = "sprite/normal-happy.png"
                 actions: [("peace".to_string(), action.to_string())].into(),
             }),
             sprite: None,
+            ..Default::default()
         };
         assert!(
             vrm("", None, "a")
@@ -923,7 +989,9 @@ happy = "sprite/normal-happy.png"
                     },
                 )]
                 .into(),
+                ..Default::default()
             }),
+            ..Default::default()
         };
         assert!(
             sprite("", "h")
@@ -938,5 +1006,83 @@ happy = "sprite/normal-happy.png"
                 .contains("sprite.poses.normal.expressions.happy")
         );
         assert_eq!(sprite("b", "h").check(), Ok(()));
+    }
+
+    const PUPPET: &str = r#"
+[puppet]
+model = "puppet/safina.aom"
+idle  = "idle"
+face  = [100, 0, 400, 300]
+[puppet.actions]
+wave = "wave"
+[puppet.expressions]
+happy = "smile"
+"#;
+
+    #[test]
+    fn choose_follows_the_spec() {
+        use render::{DisplayMode, Renderer, choose};
+        let sprite = "[sprite]\ndefault_pose = \"n\"\n[sprite.poses.n]\nbase = \"n.png\"\n";
+        let vrm = "[vrm]\nmodel = \"m.vrm\"\n";
+        let parse = |t: String| toml::from_str::<AvatarConfig>(&t).unwrap();
+
+        let all = parse(format!("{vrm}{PUPPET}{sprite}"));
+        assert_eq!(choose(&all, DisplayMode::Auto), Some(Renderer::Vrm));
+        assert_eq!(choose(&all, DisplayMode::Vrm), Some(Renderer::Vrm));
+        assert_eq!(choose(&all, DisplayMode::TwoD), Some(Renderer::Puppet));
+
+        let prefers = parse(format!("prefer = \"puppet\"\n{vrm}{PUPPET}{sprite}"));
+        assert_eq!(choose(&prefers, DisplayMode::Auto), Some(Renderer::Puppet));
+        assert_eq!(choose(&prefers, DisplayMode::Vrm), Some(Renderer::Vrm));
+
+        let absent = parse(format!("prefer = \"puppet\"\n{sprite}"));
+        assert_eq!(choose(&absent, DisplayMode::Auto), Some(Renderer::Sprite));
+        assert_eq!(choose(&absent, DisplayMode::TwoD), Some(Renderer::Sprite));
+        assert_eq!(choose(&absent, DisplayMode::Vrm), None);
+        assert_eq!(choose(&AvatarConfig::default(), DisplayMode::Auto), None);
+    }
+
+    #[test]
+    fn a_puppet_config_parses_and_checks() {
+        let cfg: AvatarConfig = toml::from_str(PUPPET).unwrap();
+        assert_eq!(cfg.check(), Ok(()));
+        assert_eq!(cfg.paths(), ["puppet/safina.aom"]);
+        assert_eq!(
+            toml::from_str::<AvatarConfig>(&toml::to_string(&cfg).unwrap()).unwrap(),
+            cfg
+        );
+
+        let broken = |change: fn(&mut PuppetConfig)| {
+            let mut cfg = cfg.clone();
+            change(cfg.puppet.as_mut().unwrap());
+            cfg.check().unwrap_err()
+        };
+        assert!(broken(|p| p.model.clear()).contains("puppet.model"));
+        assert!(broken(|p| p.idle = Some(String::new())).contains("puppet.idle"));
+        fn key(k: &str, v: &str) -> (String, String) {
+            (k.to_string(), v.to_string())
+        }
+        assert!(broken(|p| p.actions = [key("wave", "")].into()).contains("puppet.actions.wave"));
+        assert!(broken(|p| p.actions = [key("", "wave")].into()).contains("puppet.actions"));
+        assert!(
+            broken(|p| p.expressions = [key("smug", "x")].into())
+                .contains("puppet.expressions.smug")
+        );
+        assert!(
+            broken(|p| p.expressions = [key("happy", "")].into())
+                .contains("puppet.expressions.happy")
+        );
+    }
+
+    #[test]
+    fn preferences_and_a_face_survive_a_rewrite() {
+        let cfg: AvatarConfig = toml::from_str(
+            "prefer = \"sprite\"\n[sprite]\ndefault_pose = \"n\"\nface = [1, 2, 3, 4]\n\
+             [sprite.poses.n]\nbase = \"n.png\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.sprite.as_ref().unwrap().face, Some([1, 2, 3, 4]));
+        let again = toml::from_str::<AvatarConfig>(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(again, cfg);
     }
 }

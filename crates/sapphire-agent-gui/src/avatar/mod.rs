@@ -578,6 +578,7 @@ mod tests {
                     ..Default::default()
                 }),
                 sprite: None,
+                ..Default::default()
             },
             files: vec![sapphire_agent_core::AvatarFile {
                 path: "Hello.TXT".into(),
