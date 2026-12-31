@@ -195,9 +195,9 @@ impl Picture {
         if w > 0 {
             let px = lz4_flex::decompress_size_prepended(payload).unwrap();
             assert_eq!(px.len(), (w * h * 4) as usize);
-            for (i, p) in px.chunks_exact(4).enumerate() {
+            for (i, p) in px.as_chunks::<4>().0.iter().enumerate() {
                 let (px_x, px_y) = (x + i as u32 % w, y + i as u32 / w);
-                picture.px[(px_y * width + px_x) as usize] = p.try_into().unwrap();
+                picture.px[(px_y * width + px_x) as usize] = *p;
             }
         }
         picture

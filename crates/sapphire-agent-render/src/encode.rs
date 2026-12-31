@@ -72,7 +72,7 @@ fn uncovered(c: u8, alpha: u8) -> f32 {
 /// Turn the GPU's coverage, multiplied in linear light, into the usual
 /// premultiplied alpha: each sRGB byte times its alpha.
 pub fn premultiply(px: &mut [u8]) {
-    for p in px.chunks_exact_mut(4) {
+    for p in px.as_chunks_mut::<4>().0 {
         let a = p[3];
         if a != 0 && a != 255 {
             for c in &mut p[..3] {
@@ -102,7 +102,9 @@ pub fn encode(
     match format {
         FrameFormat::Jpeg => {
             let rgb: Vec<u8> = px
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .flat_map(|p| [p[0], p[1], p[2]])
                 .collect();
             let mut out = Vec::new();

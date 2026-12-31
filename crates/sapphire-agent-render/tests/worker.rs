@@ -47,7 +47,10 @@ fn the_worker_answers_ready_and_sends_a_frame() {
         tag,
     });
     worker.wait(|m, _| match m {
-        FromWorker::Frame { tag: Some(t), .. } => Some(assert_eq!(*t, tag)),
+        FromWorker::Frame { tag: Some(t), .. } => {
+            assert_eq!(*t, tag);
+            Some(())
+        }
         _ => None,
     });
     worker.send(&ToWorker::MouthEnd { view: 4 });
@@ -68,7 +71,10 @@ fn the_worker_answers_ready_and_sends_a_frame() {
             format: FrameFormat::RgbaLz4,
             rect,
             ..
-        } => Some(assert_eq!((*rect, payload.len()), ([0; 4], 0))),
+        } => {
+            assert_eq!((*rect, payload.len()), ([0; 4], 0));
+            Some(())
+        }
         _ => None,
     });
 

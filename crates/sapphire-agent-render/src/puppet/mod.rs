@@ -308,7 +308,8 @@ fn add(
 ) -> std::ops::Range<u32> {
     let first = picture.vertices.len() as u32;
     let part = picture.parts.len() as u32;
-    let corners = positions.chunks_exact(2).zip(uvs.chunks_exact(2));
+    let corners = positions.as_chunks::<2>().0.iter();
+    let corners = corners.zip(uvs.as_chunks::<2>().0);
     picture.vertices.extend(corners.map(|(at, uv)| Vertex {
         at: projection.apply(at),
         uv: [uv[0], uv[1]],

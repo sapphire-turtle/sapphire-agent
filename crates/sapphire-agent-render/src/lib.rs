@@ -5,6 +5,9 @@
 //! writes [`FromWorker`] messages, frames included, to stdout. Logs go to
 //! stderr.
 
+// What a bevy system asks for is its signature.
+#![allow(clippy::too_many_arguments, clippy::type_complexity)]
+
 mod app;
 mod assets;
 mod cues;
