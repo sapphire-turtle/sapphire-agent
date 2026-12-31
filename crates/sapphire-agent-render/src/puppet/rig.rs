@@ -271,8 +271,9 @@ impl Rig {
         &self.puppet
     }
 
-    pub fn textures(&self) -> &[RgbaImage] {
-        &self.textures
+    /// The pictures on the meshes, which the rig itself has no use for.
+    pub fn take_textures(&mut self) -> Vec<RgbaImage> {
+        std::mem::take(&mut self.textures)
     }
 
     pub fn action_length(&self, name: &str) -> Option<Duration> {

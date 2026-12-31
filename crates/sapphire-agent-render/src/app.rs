@@ -28,7 +28,7 @@ use tracing::{error, warn};
 
 use crate::Options;
 use crate::cues::{Behaviour, Cues};
-use crate::encode::{encode, unpad};
+use crate::encode::{Coverage, encode, unpad};
 use crate::io::{FrameBytes, Outbox};
 
 /// The longest side of a view, in pixels.
@@ -76,8 +76,8 @@ pub(crate) struct ActionLengths(pub BTreeMap<String, Duration>);
 
 /// The picture a view is drawn into, and when it is next due.
 #[derive(Component)]
-struct Canvas {
-    image: Handle<Image>,
+pub(crate) struct Canvas {
+    pub image: Handle<Image>,
     due: Instant,
     /// Whether this tick draws it.
     drawing: bool,
@@ -249,7 +249,11 @@ pub(crate) fn build(options: &Options, outbox: Arc<Outbox>) -> App {
                 ..default()
             }),
     )
-    .add_plugins((crate::vrm::VrmRenderer, crate::sprite::SpriteRenderer))
+    .add_plugins((
+        crate::vrm::VrmRenderer,
+        crate::puppet::PuppetRenderer,
+        crate::sprite::SpriteRenderer,
+    ))
     .insert_resource(ClearColor(Color::NONE))
     .insert_resource(Avatar::read(options.avatar_dir.clone(), 0))
     .insert_resource(Out(outbox))
@@ -332,6 +336,7 @@ fn target(images: &mut Assets<Image>, spec: &ViewSpec) -> Handle<Image> {
     let mut image =
         Image::new_target_texture(spec.width, spec.height, TextureFormat::Rgba8UnormSrgb, None);
     image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+    image.texture_descriptor.view_formats = &[crate::puppet::PLAIN];
     images.add(image)
 }
 
@@ -663,7 +668,11 @@ fn developed(
     if shot.tag.is_none() && canvas.sent == Some(hash) {
         return;
     }
-    match encode(px, shot.size.x, shot.size.y, state.spec.format) {
+    let coverage = match state.renderer {
+        Some(Renderer::Puppet) => Coverage::Bytes,
+        _ => Coverage::Linear,
+    };
+    match encode(px, shot.size.x, shot.size.y, coverage, state.spec.format) {
         Ok((rect, bytes)) => {
             canvas.sent = Some(hash);
             out.0.push(

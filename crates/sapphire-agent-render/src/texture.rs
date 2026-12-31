@@ -42,17 +42,21 @@ fn half(from: &RgbaImage) -> RgbaImage {
     })
 }
 
-/// A texture of the picture and all its halves, so that it can be drawn small
-/// without jagged edges.
-pub fn mipmapped(picture: RgbaImage) -> Image {
-    let (width, height) = picture.dimensions();
-    let levels = width.max(height).max(1).ilog2() + 1;
-    let mut level = picture;
-    let mut data = level.as_raw().clone();
-    for _ in 1..levels {
-        level = half(&level);
-        data.extend_from_slice(&level);
+/// The picture and all its halves down to one pixel, so that it can be drawn
+/// small without jagged edges.
+fn levels(picture: RgbaImage) -> Vec<RgbaImage> {
+    let mut levels = vec![picture];
+    while let Some(last) = levels.last()
+        && last.dimensions() != (1, 1)
+        && !last.is_empty()
+    {
+        levels.push(half(last));
     }
+    levels
+}
+
+fn texture(levels: &[RgbaImage], format: TextureFormat) -> Image {
+    let (width, height) = levels[0].dimensions();
     let mut image = Image::new_uninit(
         Extent3d {
             width,
@@ -60,13 +64,30 @@ pub fn mipmapped(picture: RgbaImage) -> Image {
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        TextureFormat::Rgba8UnormSrgb,
+        format,
         RenderAssetUsages::RENDER_WORLD,
     );
-    image.texture_descriptor.mip_level_count = levels;
-    image.data = Some(data);
+    image.texture_descriptor.mip_level_count = levels.len() as u32;
+    image.data = Some(levels.iter().flat_map(|l| l.as_raw()).copied().collect());
     image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor::linear());
     image
+}
+
+/// A texture for bevy's own materials.
+pub fn mipmapped(picture: RgbaImage) -> Image {
+    texture(&levels(picture), TextureFormat::Rgba8UnormSrgb)
+}
+
+/// A texture of the bytes as they are, each colour times its alpha: then
+/// nothing of a transparent pixel's colour shows at an edge.
+pub fn premultiplied(picture: RgbaImage) -> Image {
+    let mut levels = levels(picture);
+    for px in levels.iter_mut().flat_map(|level| level.pixels_mut()) {
+        let [r, g, b, a] = px.0;
+        let times = |c: u8| ((u32::from(c) * u32::from(a) + 127) / 255) as u8;
+        px.0 = [times(r), times(g), times(b), a];
+    }
+    texture(&levels, TextureFormat::Rgba8Unorm)
 }
 
 #[cfg(test)]
@@ -95,6 +116,12 @@ mod tests {
         let mut picture = RgbaImage::new(2, 2);
         picture.put_pixel(0, 0, Rgba([200, 100, 50, 255]));
         assert_eq!(half(&picture).get_pixel(0, 0).0, [200, 100, 50, 64]);
+    }
+
+    #[test]
+    fn a_premultiplied_picture_is_dark_where_it_is_see_through() {
+        let picture = RgbaImage::from_pixel(1, 1, Rgba([200, 100, 50, 128]));
+        assert_eq!(premultiplied(picture).data.unwrap(), [100, 50, 25, 128]);
     }
 
     #[test]

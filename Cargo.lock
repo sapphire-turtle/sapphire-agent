@@ -10390,6 +10390,7 @@ dependencies = [
  "ayatsuri-format",
  "bevy",
  "bevy_vrm1",
+ "bytemuck",
  "fastrand",
  "image",
  "lz4_flex",

@@ -39,6 +39,7 @@ bevy_vrm1 = "0.11"
 # (Ayatsuri2D/ayatsuri_2d#129). Its other crates are GPL-3.0.
 ayatsuri-core = { git = "https://github.com/Ayatsuri2D/ayatsuri_2d", tag = "v0.6.6" }
 ayatsuri-format = { git = "https://github.com/Ayatsuri2D/ayatsuri_2d", tag = "v0.6.6" }
+bytemuck = { version = "1", features = ["derive"] }
 # Asks for a GPU before bevy does, which panics without one. The version bevy
 # is built on.
 wgpu = "30"

@@ -82,11 +82,21 @@ pub fn premultiply(px: &mut [u8]) {
     }
 }
 
+/// How the colour of a see-through pixel was multiplied by its alpha.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coverage {
+    /// In linear light, as bevy's materials do.
+    Linear,
+    /// As it goes out: each sRGB byte times its alpha.
+    Bytes,
+}
+
 /// Encode an unpadded picture: where it sits in the view, and its bytes.
 pub fn encode(
     mut px: Vec<u8>,
     width: u32,
     height: u32,
+    coverage: Coverage,
     format: FrameFormat,
 ) -> Result<([u32; 4], Vec<u8>), image::ImageError> {
     match format {
@@ -109,7 +119,9 @@ pub fn encode(
             if w == 0 {
                 return Ok((rect, Vec::new()));
             }
-            premultiply(&mut px);
+            if coverage == Coverage::Linear {
+                premultiply(&mut px);
+            }
             let (row, left, len) = (width as usize * 4, x as usize * 4, w as usize * 4);
             let cropped: Vec<u8> = px
                 .chunks_exact(row)
@@ -176,19 +188,27 @@ mod tests {
     fn a_transparent_frame_is_cropped_and_unpacks() {
         let mut px = vec![0; 4 * 4 * 4];
         px[(4 + 2) * 4..(4 + 3) * 4].copy_from_slice(&[9, 8, 7, 255]);
-        let (rect, bytes) = encode(px, 4, 4, FrameFormat::RgbaLz4).unwrap();
+        let (rect, bytes) = encode(px, 4, 4, Coverage::Linear, FrameFormat::RgbaLz4).unwrap();
         assert_eq!(rect, [2, 1, 1, 1]);
         assert_eq!(
             lz4_flex::decompress_size_prepended(&bytes).unwrap(),
             [9, 8, 7, 255]
         );
-        let (rect, bytes) = encode(vec![0; 64], 4, 4, FrameFormat::RgbaLz4).unwrap();
+        let (rect, bytes) =
+            encode(vec![0; 64], 4, 4, Coverage::Linear, FrameFormat::RgbaLz4).unwrap();
         assert_eq!((rect, bytes.len()), ([0, 0, 0, 0], 0));
     }
 
     #[test]
     fn a_jpeg_covers_the_whole_view() {
-        let (rect, bytes) = encode(vec![255; 16 * 8 * 4], 16, 8, FrameFormat::Jpeg).unwrap();
+        let (rect, bytes) = encode(
+            vec![255; 16 * 8 * 4],
+            16,
+            8,
+            Coverage::Linear,
+            FrameFormat::Jpeg,
+        )
+        .unwrap();
         assert_eq!(rect, [0, 0, 16, 8]);
         let img = image::load_from_memory(&bytes).unwrap();
         assert_eq!((img.width(), img.height()), (16, 8));
