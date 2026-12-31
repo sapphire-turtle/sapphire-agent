@@ -772,6 +772,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ayatsuri-core"
+version = "0.6.6"
+source = "git+https://github.com/Ayatsuri2D/ayatsuri_2d?tag=v0.6.6#807cc078e8967a5cbde421d73b011d39d9306ce6"
+dependencies = [
+ "ayatsuri-format",
+]
+
+[[package]]
+name = "ayatsuri-format"
+version = "0.6.6"
+source = "git+https://github.com/Ayatsuri2D/ayatsuri_2d?tag=v0.6.6#807cc078e8967a5cbde421d73b011d39d9306ce6"
+dependencies = [
+ "bytemuck",
+ "miniz_oxide 0.9.1",
+ "rmp-serde",
+ "serde",
+ "serde_bytes",
+]
+
+[[package]]
 name = "backoff"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4427,7 +4447,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "843fba2746e448b37e26a819579957415c8cef339bf08564fe8b7ddbd959573c"
 dependencies = [
  "crc32fast",
- "miniz_oxide",
+ "miniz_oxide 0.8.9",
  "zlib-rs",
 ]
 
@@ -7364,6 +7384,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "miniz_oxide"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+dependencies = [
+ "adler2",
+]
+
+[[package]]
 name = "mio"
 version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8792,7 +8821,7 @@ dependencies = [
  "crc32fast",
  "fdeflate",
  "flate2",
- "miniz_oxide",
+ "miniz_oxide 0.8.9",
 ]
 
 [[package]]
@@ -8805,7 +8834,7 @@ dependencies = [
  "crc32fast",
  "fdeflate",
  "flate2",
- "miniz_oxide",
+ "miniz_oxide 0.8.9",
 ]
 
 [[package]]
@@ -10357,6 +10386,8 @@ name = "sapphire-agent-render"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ayatsuri-core",
+ "ayatsuri-format",
  "bevy",
  "bevy_vrm1",
  "fastrand",

@@ -35,6 +35,10 @@ bevy = { version = "0.20", default-features = false, features = [
 ] }
 # VRM models and their VRMA clips.
 bevy_vrm1 = "0.11"
+# The 2D puppet: the MIT part of ayatsuri_2d, which is not on crates.io
+# (Ayatsuri2D/ayatsuri_2d#129). Its other crates are GPL-3.0.
+ayatsuri-core = { git = "https://github.com/Ayatsuri2D/ayatsuri_2d", tag = "v0.6.6" }
+ayatsuri-format = { git = "https://github.com/Ayatsuri2D/ayatsuri_2d", tag = "v0.6.6" }
 # Asks for a GPU before bevy does, which panics without one. The version bevy
 # is built on.
 wgpu = "30"

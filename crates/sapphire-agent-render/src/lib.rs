@@ -13,6 +13,7 @@ mod framing;
 mod glb;
 pub mod io;
 pub mod probe;
+mod puppet;
 mod snapshot;
 mod sprite;
 mod texture;
