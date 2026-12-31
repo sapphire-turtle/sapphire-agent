@@ -1,0 +1,567 @@
+//! The windowless bevy app: views, their cameras, and reading frames back.
+//!
+//! A view is an entity with a [`ViewState`], a camera drawing into an image
+//! of its own, and [`RenderLayers`] of its own, so that a renderer's models
+//! show in one view only. A renderer is a plugin that spawns what it draws
+//! for the views whose [`ViewState::renderer`] is its own, and answers in
+//! their [`Load`].
+
+use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::path::{Component as PathPart, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::time::{Duration, Instant};
+
+use bevy::app::AppExit;
+use bevy::asset::UnapprovedPathMode;
+use bevy::camera::RenderTarget;
+use bevy::camera::visibility::RenderLayers;
+use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
+use bevy::prelude::*;
+use bevy::render::gpu_readback::{ReadbackComplete, ReadbackOnce};
+use bevy::render::render_resource::{TextureFormat, TextureUsages};
+use bevy::window::ExitCondition;
+use sapphire_agent_core::render::{AudioTag, FromWorker, Renderer, ToWorker, ViewSpec, choose};
+use sapphire_agent_core::{AvatarCaps, AvatarConfig};
+use tracing::{error, warn};
+
+use crate::Options;
+use crate::encode::{encode, unpad};
+use crate::io::{FrameBytes, Outbox};
+
+/// The longest side of a view, in pixels.
+const MAX_SIDE: u32 = 4096;
+/// The fastest any view is drawn.
+const MAX_FPS: u32 = 60;
+/// How often the app runs while a frame is on its way back or a model loads.
+const POLL: Duration = Duration::from_millis(4);
+/// A frame not back by now will not come (its view's image was not ready).
+const LOST: Duration = Duration::from_secs(2);
+
+/// The number the agent gave the view.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ViewId(pub u32);
+
+/// What a view shows.
+#[derive(Component, Clone, Debug)]
+pub(crate) struct ViewState {
+    pub spec: ViewSpec,
+    /// `None` when the avatar has nothing for this view.
+    pub renderer: Option<Renderer>,
+    pub cues: Cues,
+}
+
+/// What the character does this frame.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Cues {
+    pub tag: Option<AudioTag>,
+}
+
+/// How far a view's renderer has got.
+#[derive(Component, Clone, Debug, PartialEq)]
+pub(crate) enum Load {
+    Loading,
+    Loaded(AvatarCaps),
+    Failed(String),
+}
+
+/// The picture a view is drawn into, and when it is next due.
+#[derive(Component)]
+struct Canvas {
+    image: Handle<Image>,
+    due: Instant,
+    /// The last frame sent, to skip a repeat.
+    sent: Option<u64>,
+}
+
+/// On a view that is loading to take the place of the one it names.
+#[derive(Component)]
+struct Replaces(Entity);
+
+/// A frame on its way back from the GPU.
+#[derive(Component)]
+struct Shot {
+    view: Entity,
+    size: UVec2,
+    tag: Option<AudioTag>,
+    taken: Instant,
+}
+
+/// The order of a tick, in `Update`.
+#[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Tick {
+    /// Commands change views.
+    Receive,
+    /// Renderers load and pose their models.
+    Draw,
+    /// Loaded views are announced, and due ones photographed.
+    Shoot,
+}
+
+#[derive(Resource, Default)]
+struct Inbox(VecDeque<ToWorker>);
+
+#[derive(Resource, Clone)]
+struct Out(Arc<Outbox>);
+
+/// The folder the avatar lives in, and what its `avatar.toml` said.
+#[derive(Resource)]
+pub(crate) struct Avatar {
+    pub dir: PathBuf,
+    pub config: Result<AvatarConfig, String>,
+}
+
+impl Avatar {
+    fn read(dir: PathBuf) -> Self {
+        let config = read_config(&dir);
+        Self { dir, config }
+    }
+
+    /// The renderer for a view, or why it has none.
+    fn renderer(&self, spec: &ViewSpec) -> Result<Renderer, String> {
+        let config = self.config.as_ref().map_err(Clone::clone)?;
+        choose(config, spec.mode).ok_or_else(|| {
+            if *config == AvatarConfig::default() {
+                "no avatar is set up".to_owned()
+            } else {
+                "the avatar has nothing for this display mode".to_owned()
+            }
+        })
+    }
+}
+
+fn read_config(dir: &Path) -> Result<AvatarConfig, String> {
+    let text = match std::fs::read_to_string(dir.join("avatar.toml")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(AvatarConfig::default()),
+        Err(e) => return Err(format!("avatar.toml: {e}")),
+    };
+    let config: AvatarConfig = toml::from_str(&text).map_err(|e| format!("avatar.toml: {e}"))?;
+    config.check()?;
+    if let Some(path) = config.paths().into_iter().find(|p| !is_inside(p)) {
+        return Err(format!("{path:?} is not inside the avatar folder"));
+    }
+    Ok(config)
+}
+
+/// Whether a config path stays inside the folder it is joined to.
+fn is_inside(path: &str) -> bool {
+    Path::new(path)
+        .components()
+        .all(|part| matches!(part, PathPart::Normal(_)))
+}
+
+fn check_spec(spec: &ViewSpec) -> Result<(), String> {
+    let ok = 1..=MAX_SIDE;
+    if ok.contains(&spec.width) && ok.contains(&spec.height) {
+        Ok(())
+    } else {
+        Err(format!(
+            "a view of {}x{} is outside 1..={MAX_SIDE}",
+            spec.width, spec.height
+        ))
+    }
+}
+
+/// Draw until the commands end.
+pub(crate) fn run(options: &Options, commands: Receiver<ToWorker>, outbox: Arc<Outbox>) -> AppExit {
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .set(AssetPlugin {
+                file_path: options.avatar_dir.to_string_lossy().into_owned(),
+                // The folder is absolute, outside the binary's own assets.
+                unapproved_path_mode: UnapprovedPathMode::Allow,
+                ..default()
+            })
+            .set(WindowPlugin {
+                primary_window: None,
+                exit_condition: ExitCondition::DontExit,
+                ..default()
+            }),
+    )
+    .insert_resource(ClearColor(Color::NONE))
+    .insert_resource(Avatar::read(options.avatar_dir.clone()))
+    .insert_resource(Out(outbox))
+    .init_resource::<Inbox>()
+    .configure_sets(Update, (Tick::Receive, Tick::Draw, Tick::Shoot).chain())
+    .add_systems(
+        Update,
+        (
+            receive.in_set(Tick::Receive),
+            (settle, shoot).chain().in_set(Tick::Shoot),
+        ),
+    )
+    .add_observer(developed)
+    .set_runner(move |app| drive(app, &commands));
+    app.run()
+}
+
+/// Run the app when a frame is due or a command arrives, and otherwise sleep:
+/// with no view open nothing is drawn.
+fn drive(mut app: App, commands: &Receiver<ToWorker>) -> AppExit {
+    while app.plugins_state() == bevy::app::PluginsState::Adding {
+        bevy::tasks::tick_global_task_pools_on_main_thread();
+    }
+    app.finish();
+    app.cleanup();
+    loop {
+        app.update();
+        if let Some(exit) = app.should_exit() {
+            return exit;
+        }
+        let first = match next_wake(app.world_mut()) {
+            Some(at) => match commands.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(message) => Some(message),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return AppExit::Success,
+            },
+            None => match commands.recv() {
+                Ok(message) => Some(message),
+                Err(_) => return AppExit::Success,
+            },
+        };
+        let mut inbox = app.world_mut().resource_mut::<Inbox>();
+        inbox.0.extend(first);
+        loop {
+            match commands.try_recv() {
+                Ok(message) => inbox.0.push_back(message),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return AppExit::Success,
+            }
+        }
+    }
+}
+
+/// When the app next has something to do; `None` until a command.
+fn next_wake(world: &mut World) -> Option<Instant> {
+    let mut views = world.query::<(&Canvas, &Load, Has<Replaces>)>();
+    let mut loading = false;
+    let mut due = None;
+    for (canvas, load, replaces) in views.iter(world) {
+        loading |= *load == Load::Loading;
+        if !replaces {
+            due = Some(due.map_or(canvas.due, |d: Instant| d.min(canvas.due)));
+        }
+    }
+    let waiting = world.query::<&Shot>().iter(world).next().is_some();
+    let poll = (waiting || loading).then(|| Instant::now() + POLL);
+    due.into_iter().chain(poll).min()
+}
+
+fn target(images: &mut Assets<Image>, spec: &ViewSpec) -> Handle<Image> {
+    let mut image =
+        Image::new_target_texture(spec.width, spec.height, TextureFormat::Rgba8UnormSrgb, None);
+    image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+    images.add(image)
+}
+
+fn clear_color(spec: &ViewSpec) -> ClearColorConfig {
+    ClearColorConfig::Custom(
+        spec.background
+            .map_or(Color::NONE, |[r, g, b]| Color::srgb_u8(r, g, b)),
+    )
+}
+
+/// Apply the commands that arrived since the last tick.
+fn receive(world: &mut World) {
+    while let Some(message) = world.resource_mut::<Inbox>().0.pop_front() {
+        match message {
+            ToWorker::Open { view, spec } => {
+                close(world, view);
+                open(world, view, spec, None);
+            }
+            ToWorker::Update { view, spec } => update(world, view, spec),
+            ToWorker::Close { view } => close(world, view),
+            ToWorker::Reload => {
+                let dir = world.resource::<Avatar>().dir.clone();
+                world.insert_resource(Avatar::read(dir));
+                for (entity, view, spec) in live(world) {
+                    replace(world, entity, view, spec);
+                }
+            }
+            ToWorker::Ping { n } => world.resource::<Out>().0.send(FromWorker::Pong { n }),
+            _ => {}
+        }
+    }
+}
+
+/// The views on show: entity, number and spec.
+fn live(world: &mut World) -> Vec<(Entity, u32, ViewSpec)> {
+    world
+        .query_filtered::<(Entity, &ViewId, &ViewState), Without<Replaces>>()
+        .iter(world)
+        .map(|(entity, id, state)| (entity, id.0, state.spec.clone()))
+        .collect()
+}
+
+fn report(world: &World, view: u32, reason: String) {
+    warn!(view, "{reason}");
+    world
+        .resource::<Out>()
+        .0
+        .send(FromWorker::ViewError { view, reason });
+}
+
+/// Despawn every entity of a view, and drop its waiting frames.
+fn close(world: &mut World, view: u32) {
+    let entities: Vec<Entity> = world
+        .query::<(Entity, &ViewId)>()
+        .iter(world)
+        .filter(|(_, id)| id.0 == view)
+        .map(|(entity, _)| entity)
+        .collect();
+    for entity in entities {
+        world.despawn(entity);
+    }
+    world.resource::<Out>().0.forget(view);
+}
+
+/// Start loading the avatar again beside the view on show, which stays until
+/// the new one is ready.
+fn replace(world: &mut World, old: Entity, view: u32, spec: ViewSpec) {
+    let stale: Vec<Entity> = world
+        .query::<(Entity, &Replaces)>()
+        .iter(world)
+        .filter(|(_, replaces)| replaces.0 == old)
+        .map(|(entity, _)| entity)
+        .collect();
+    for entity in stale {
+        world.despawn(entity);
+    }
+    open(world, view, spec, Some(old));
+}
+
+fn open(world: &mut World, view: u32, spec: ViewSpec, replaces: Option<Entity>) {
+    if let Err(reason) = check_spec(&spec) {
+        return report(world, view, reason);
+    }
+    let (renderer, load) = match world.resource::<Avatar>().renderer(&spec) {
+        Ok(renderer) => (Some(renderer), Load::Loading),
+        Err(reason) => (None, Load::Failed(reason)),
+    };
+    let used: Vec<RenderLayers> = world
+        .query_filtered::<&RenderLayers, With<ViewId>>()
+        .iter(world)
+        .cloned()
+        .collect();
+    // Layer 0 is where whatever has no layer shows.
+    let layer = (1..)
+        .map(RenderLayers::layer)
+        .find(|layer| !used.contains(layer))
+        .expect("layers do not run out");
+    let image = target(&mut world.resource_mut::<Assets<Image>>(), &spec);
+    let mut entity = world.spawn((
+        ViewId(view),
+        Camera {
+            clear_color: clear_color(&spec),
+            is_active: false,
+            ..default()
+        },
+        RenderTarget::Image(image.clone().into()),
+        Tonemapping::None,
+        DebandDither::Disabled,
+        layer,
+        Transform::default(),
+        Visibility::default(),
+        Canvas {
+            image,
+            due: Instant::now(),
+            sent: None,
+        },
+        load,
+    ));
+    match renderer {
+        Some(Renderer::Vrm) => entity.insert(Camera3d::default()),
+        _ => entity.insert(Camera2d),
+    };
+    if let Some(old) = replaces {
+        entity.insert(Replaces(old));
+    }
+    entity.insert(ViewState {
+        spec,
+        renderer,
+        cues: Cues::default(),
+    });
+}
+
+fn update(world: &mut World, view: u32, spec: ViewSpec) {
+    if let Err(reason) = check_spec(&spec) {
+        return report(world, view, reason);
+    }
+    let Some((entity, _, old)) = live(world).into_iter().find(|(_, id, _)| *id == view) else {
+        return report(world, view, "the view is not open".into());
+    };
+    let renderer = world.resource::<Avatar>().renderer(&spec).ok();
+    if world.get::<ViewState>(entity).map(|s| s.renderer) != Some(renderer) {
+        return replace(world, entity, view, spec);
+    }
+    // A view still loading beside this one takes the new spec as well.
+    let mut entities = vec![entity];
+    entities.extend(
+        world
+            .query::<(Entity, &Replaces)>()
+            .iter(world)
+            .filter(|(_, replaces)| replaces.0 == entity)
+            .map(|(entity, _)| entity),
+    );
+    for entity in entities {
+        if (spec.width, spec.height) != (old.width, old.height) {
+            let image = target(&mut world.resource_mut::<Assets<Image>>(), &spec);
+            world
+                .entity_mut(entity)
+                .insert(RenderTarget::Image(image.clone().into()));
+            if let Some(mut canvas) = world.get_mut::<Canvas>(entity) {
+                canvas.image = image;
+                canvas.sent = None;
+            }
+        }
+        if let Some(mut camera) = world.get_mut::<Camera>(entity) {
+            camera.clear_color = clear_color(&spec);
+        }
+        if let Some(mut state) = world.get_mut::<ViewState>(entity) {
+            state.spec = spec.clone();
+        }
+    }
+}
+
+/// Announce the views whose renderer finished loading or failed, and put a
+/// loaded replacement on show.
+fn settle(
+    mut commands: Commands,
+    out: Res<Out>,
+    changed: Query<(Entity, &ViewId, &ViewState, &Load, Option<&Replaces>), Changed<Load>>,
+) {
+    for (entity, id, state, load, replaces) in &changed {
+        match (load, state.renderer) {
+            (Load::Loaded(caps), Some(renderer)) => {
+                if let Some(old) = replaces {
+                    commands.entity(old.0).try_despawn();
+                    commands.entity(entity).remove::<Replaces>();
+                }
+                out.0.send(FromWorker::Loaded {
+                    view: id.0,
+                    renderer,
+                    caps: caps.clone(),
+                });
+            }
+            (Load::Failed(reason), _) => {
+                warn!(view = id.0, "{reason}");
+                // The old picture stays.
+                if replaces.is_some() {
+                    commands.entity(entity).try_despawn();
+                }
+                out.0.send(FromWorker::ViewError {
+                    view: id.0,
+                    reason: reason.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Draw the views that are due, and ask for their pictures.
+fn shoot(
+    mut commands: Commands,
+    mut views: Query<(Entity, &ViewState, &mut Canvas, &mut Camera, Has<Replaces>)>,
+    lost: Query<(Entity, &Shot)>,
+) {
+    let now = Instant::now();
+    for (entity, state, mut canvas, mut camera, replaces) in &mut views {
+        let due = !replaces && now >= canvas.due;
+        if camera.is_active != due {
+            camera.is_active = due;
+        }
+        if !due {
+            continue;
+        }
+        let period = Duration::from_secs(1) / state.spec.max_fps.clamp(1, MAX_FPS);
+        // Keep the beat, but do not catch up on frames that were missed.
+        canvas.due = (canvas.due + period).max(now);
+        commands.spawn((
+            ReadbackOnce::texture(canvas.image.clone()),
+            Shot {
+                view: entity,
+                size: UVec2::new(state.spec.width, state.spec.height),
+                tag: state.cues.tag,
+                taken: now,
+            },
+        ));
+    }
+    for (entity, shot) in &lost {
+        if now.duration_since(shot.taken) > LOST {
+            commands.entity(entity).try_despawn();
+        }
+    }
+}
+
+/// A picture is back: encode and queue it, unless it repeats the last one.
+fn developed(
+    mut picture: On<ReadbackComplete>,
+    mut commands: Commands,
+    shots: Query<&Shot>,
+    mut views: Query<(&ViewId, &ViewState, &mut Canvas)>,
+    out: Res<Out>,
+) {
+    let Ok(shot) = shots.get(picture.entity) else {
+        return;
+    };
+    commands.entity(picture.entity).try_despawn();
+    let Ok((id, state, mut canvas)) = views.get_mut(shot.view) else {
+        return;
+    };
+    // Taken before the view was resized.
+    if (state.spec.width, state.spec.height) != (shot.size.x, shot.size.y) {
+        return;
+    }
+    let Some(px) = unpad(std::mem::take(&mut picture.data), shot.size.x, shot.size.y) else {
+        error!(view = id.0, "a frame came back with the wrong size");
+        return;
+    };
+    let mut hasher = DefaultHasher::new();
+    (&px, state.spec.format as u8).hash(&mut hasher);
+    let hash = hasher.finish();
+    if shot.tag.is_none() && canvas.sent == Some(hash) {
+        return;
+    }
+    match encode(px, shot.size.x, shot.size.y, state.spec.format) {
+        Ok((rect, bytes)) => {
+            canvas.sent = Some(hash);
+            out.0.push(
+                id.0,
+                shot.tag,
+                FrameBytes {
+                    rect,
+                    format: state.spec.format,
+                    bytes,
+                },
+            );
+        }
+        Err(e) => error!(view = id.0, "a frame could not be encoded: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_config_path_stays_in_the_folder() {
+        assert!(is_inside("vrm/サフィーナ.vrm"));
+        for path in ["../a.vrm", "vrm/../../a.vrm", "/etc/a.vrm"] {
+            assert!(!is_inside(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn an_avatar_that_is_not_there_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_config(dir.path()), Ok(AvatarConfig::default()));
+        std::fs::write(dir.path().join("avatar.toml"), "[vrm]\nmodel = \"\"").unwrap();
+        assert!(read_config(dir.path()).unwrap_err().contains("vrm.model"));
+        std::fs::write(dir.path().join("avatar.toml"), "[vrm").unwrap();
+        assert!(read_config(dir.path()).unwrap_err().contains("avatar.toml"));
+    }
+}

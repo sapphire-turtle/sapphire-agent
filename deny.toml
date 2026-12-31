@@ -157,9 +157,12 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # dependency lags bevy/egui: `bevy_egui` is pinned to the
 # sapphire-turtle fork (branch egui-0.37) until upstream releases egui 0.37
 # (upstream PR #508), at which point that entry goes away. The GUI is not
-# published to crates.io, so a git dependency costs nothing there. Everything
-# else, sapphire-framework included, comes from crates.io.
-allow-git = []
+# published to crates.io, so a git dependency costs nothing there.
+# `ayatsuri_2d`'s MIT runtime (`ayatsuri-core`, `ayatsuri-format`), which moves
+# the 2D puppet, is not on crates.io (Ayatsuri2D/ayatsuri_2d#129); it is pinned
+# to a release tag. Everything else, sapphire-framework included, comes from
+# crates.io.
+allow-git = ["https://github.com/Ayatsuri2D/ayatsuri_2d"]
 
 [sources.allow-org]
 github = ["sapphire-turtle"]

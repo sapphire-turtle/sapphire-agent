@@ -91,6 +91,22 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Draw the avatar for the agent, which starts this itself and talks to it
+    /// over stdin and stdout.
+    #[command(hide = true)]
+    RenderWorker {
+        /// The workspace's `avatar` folder.
+        #[arg(value_name = "DIR")]
+        avatar_dir: PathBuf,
+
+        /// Draw on the CPU when there is no GPU.
+        #[arg(long)]
+        allow_software: bool,
+
+        /// Write still pictures of the avatar to this folder and exit.
+        #[arg(long, value_name = "DIR")]
+        snapshot: Option<PathBuf>,
+    },
     /// The framework's verbs: serve, status, service, update, workspace,
     /// api-key, config.
     #[command(flatten)]
@@ -111,6 +127,17 @@ pub fn run(options: Options, command: Command, edition: Edition) -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
+    // Before anything of the agent's: a worker needs no config, workspace or
+    // runtime, and owns the process's main thread.
+    if let Command::RenderWorker {
+        avatar_dir,
+        allow_software,
+        snapshot,
+    } = command
+    {
+        return render_worker(avatar_dir, allow_software, snapshot);
+    }
+
     sapphire_agent_server::install_crypto_provider();
     sapphire_agent_server::init_app_ctx();
 
@@ -125,9 +152,38 @@ pub fn run(options: Options, command: Command, edition: Edition) -> Result<()> {
         .block_on(dispatch(options, command, edition))
 }
 
+#[cfg(feature = "render")]
+fn render_worker(
+    avatar_dir: PathBuf,
+    allow_software: bool,
+    snapshot: Option<PathBuf>,
+) -> Result<()> {
+    anyhow::ensure!(snapshot.is_none(), "--snapshot is not implemented yet");
+    sapphire_agent_render::run_worker(sapphire_agent_render::Options {
+        avatar_dir,
+        allow_software,
+    })
+}
+
+/// Answer as a worker with nothing to draw on does.
+#[cfg(not(feature = "render"))]
+fn render_worker(_: PathBuf, _: bool, snapshot: Option<PathBuf>) -> Result<()> {
+    use sapphire_agent_core::render::{FromWorker, write_message};
+    let reason = "this build of sapphire-agent does not include rendering".to_owned();
+    anyhow::ensure!(snapshot.is_none(), "{reason}");
+    write_message(
+        &mut std::io::stdout(),
+        &FromWorker::Unavailable { reason },
+        &[],
+    )?;
+    Ok(())
+}
+
 async fn dispatch(options: Options, command: Command, edition: Edition) -> Result<()> {
     match command {
-        Command::Init { .. } => unreachable!("`init` is dispatched ahead of the runtime"),
+        Command::Init { .. } | Command::RenderWorker { .. } => {
+            unreachable!("dispatched ahead of the runtime")
+        }
         // A relay to the running agent, which holds the config: nothing to
         // load here, and stdout belongs to ACP.
         Command::Acp => sapphire_agent_server::acp_stdio().await,
@@ -271,6 +327,28 @@ mod tests {
                 "{verb}"
             );
         }
+    }
+
+    #[test]
+    fn render_worker_parses_and_is_hidden() {
+        use clap::CommandFactory as _;
+        let cli = Cli::try_parse_from([
+            "sapphire-agent",
+            "render-worker",
+            "ws/avatar",
+            "--allow-software",
+            "--snapshot",
+            "out",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::RenderWorker { ref avatar_dir, allow_software: true, snapshot: Some(ref out) }
+                if avatar_dir == Path::new("ws/avatar") && out == Path::new("out")
+        ));
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("verify"), "{help}");
+        assert!(!help.contains("render-worker"), "{help}");
     }
 
     /// The framework's verbs sit beside the agent's own at the top level,
