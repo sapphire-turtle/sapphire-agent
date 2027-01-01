@@ -104,7 +104,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] } # o
 jiff = { version = "1", features = ["serde"] }
 
 # `random_pick`: coin flips, dice and card draws.
-rand = "0.9"
+rand = "0.10"
 
 # Time-ordered unique IDs for session files
 uuid = { version = "1", features = ["v7", "serde"] }
@@ -240,7 +240,7 @@ tempfile = "3"
 # placement's role tests (#479): the loopback transport and `sync::testing`.
 # Version-matched to what sapphire-framework 0.30 resolves, so the graph keeps
 # one copy of the net crate.
-sapphire-framework-net = { version = "0.31", features = ["test-util"] }
+sapphire-framework-net = { version = "0.32", features = ["test-util"] }
 tokio-tungstenite = "0.30.0"
 tracing-subscriber.workspace = true
 
