@@ -732,6 +732,7 @@ fn developed(
                 id.0,
                 shot.tag,
                 FrameBytes {
+                    size: shot.size.to_array(),
                     rect,
                     format: state.spec.format,
                     bytes,

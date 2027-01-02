@@ -18,6 +18,8 @@ const MAX_REASON: usize = 1000;
 /// One encoded picture.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrameBytes {
+    /// The size of the view it was drawn for.
+    pub size: [u32; 2],
     /// Where it sits in the view: x, y, width, height.
     pub rect: [u32; 4],
     pub format: FrameFormat,
@@ -148,6 +150,7 @@ fn pop(waiting: &mut Waiting) -> Option<Outgoing> {
         message: FromWorker::Frame {
             view,
             tag,
+            size: frame.size,
             rect: frame.rect,
             format: frame.format,
         },
@@ -187,6 +190,7 @@ mod tests {
 
     fn frame(n: u32) -> FrameBytes {
         FrameBytes {
+            size: [1, 1],
             rect: [n, 0, 1, 1],
             format: FrameFormat::Jpeg,
             bytes: vec![0; 100],

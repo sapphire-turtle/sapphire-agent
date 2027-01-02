@@ -24,6 +24,7 @@ fn the_worker_answers_ready_and_sends_a_frame() {
         FromWorker::Frame {
             view: 4,
             tag: None,
+            size: [320, 240],
             rect: [0, 0, 320, 240],
             format: FrameFormat::Jpeg,
         } => Some(image::load_from_memory(payload).unwrap().to_rgb8()),
@@ -55,7 +56,7 @@ fn the_worker_answers_ready_and_sends_a_frame() {
     });
     worker.send(&ToWorker::MouthEnd { view: 4 });
 
-    // Resized and see-through.
+    // Resized and see-through: each frame says which size it was drawn for.
     worker.send(&ToWorker::Update {
         view: 4,
         spec: ViewSpec {
@@ -69,11 +70,17 @@ fn the_worker_answers_ready_and_sends_a_frame() {
     worker.wait(|m, payload| match m {
         FromWorker::Frame {
             format: FrameFormat::RgbaLz4,
+            size,
             rect,
             ..
         } => {
+            assert_eq!(*size, [301, 77]);
             assert_eq!((*rect, payload.len()), ([0; 4], 0));
             Some(())
+        }
+        FromWorker::Frame { size, .. } => {
+            assert_eq!(*size, [320, 240]);
+            None
         }
         _ => None,
     });

@@ -30,6 +30,9 @@
 //!   `{upload_id}` to put the file in place; [`AVATAR_SET_MANIFEST`] takes an
 //!   [`AvatarConfig`] (`{prefer?, vrm?, puppet?, sprite?}`); [`AVATAR_REMOVE`] `{path}` deletes
 //!   a file.
+//! - The agent draws the avatar, and a client watches it: [`AVATAR_VIEW_OPEN`]
+//!   takes a [`render::ViewSpec`] and answers a [`render::ViewOpened`], whose
+//!   socket carries [`render::ViewEvent`]s until it closes.
 //!
 //! There is no token: the IPC endpoint admits only the OS user that runs
 //! the server, and the agent's `[cli].profile` names the room profile.
@@ -56,7 +59,9 @@ pub const APP: &str = "sapphire-agent";
 /// `sapphire-agent.avatar.*`.
 /// 4: added `sapphire-agent.avatar.install_default` and its `install_progress`
 /// notification.
-pub const APP_API: u32 = 4;
+/// 5: added `sapphire-agent.avatar.view_open`, `view_update` and
+/// `view_close`.
+pub const APP_API: u32 = 5;
 
 /// Open (resume or reserve) a session.
 pub const OPEN: &str = "sapphire-agent.chat.open";
@@ -84,6 +89,15 @@ pub const AVATAR_REMOVE: &str = "sapphire-agent.avatar.remove";
 pub const AVATAR_INSTALL_DEFAULT: &str = "sapphire-agent.avatar.install_default";
 /// Notification: download progress of an `AVATAR_INSTALL_DEFAULT` request.
 pub const AVATAR_INSTALL_PROGRESS: &str = "sapphire-agent.avatar.install_progress";
+
+/// Watch the avatar: takes a [`render::ViewSpec`], answers
+/// [`render::ViewOpened`].
+pub const AVATAR_VIEW_OPEN: &str = "sapphire-agent.avatar.view_open";
+/// Resize a view, or have the character look somewhere: takes a
+/// [`render::ViewUpdate`].
+pub const AVATAR_VIEW_UPDATE: &str = "sapphire-agent.avatar.view_update";
+/// Close a view: takes `{view_id}`. Closing its socket does the same.
+pub const AVATAR_VIEW_CLOSE: &str = "sapphire-agent.avatar.view_close";
 
 /// The agent's answer to `AVATAR_INSTALL_DEFAULT`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -492,6 +506,34 @@ impl ChatClient {
         let _: Value = self
             .client
             .call(AVATAR_SET_MANIFEST, serde_json::to_value(config)?)
+            .await
+            .map_err(|e| anyhow!(e))?;
+        Ok(())
+    }
+
+    /// Have the agent draw the avatar for this client.
+    pub async fn view_open(&self, spec: &render::ViewSpec) -> Result<render::ViewOpened> {
+        self.client
+            .call(AVATAR_VIEW_OPEN, serde_json::to_value(spec)?)
+            .await
+            .map_err(|e| anyhow!(e))
+    }
+
+    /// Change a view this client opened.
+    pub async fn view_update(&self, update: &render::ViewUpdate) -> Result<()> {
+        let _: Value = self
+            .client
+            .call(AVATAR_VIEW_UPDATE, serde_json::to_value(update)?)
+            .await
+            .map_err(|e| anyhow!(e))?;
+        Ok(())
+    }
+
+    /// Close a view this client opened.
+    pub async fn view_close(&self, view_id: &str) -> Result<()> {
+        let _: Value = self
+            .client
+            .call(AVATAR_VIEW_CLOSE, json!({ "view_id": view_id }))
             .await
             .map_err(|e| anyhow!(e))?;
         Ok(())

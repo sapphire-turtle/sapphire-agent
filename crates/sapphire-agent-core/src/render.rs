@@ -5,10 +5,14 @@
 //! ([`FromWorker`]) leave on its stdout, each written by [`write_message`]:
 //! the length of the JSON and of the payload (`u32`, little-endian), the
 //! JSON, then the payload. Only a [`FromWorker::Frame`] has a payload.
+//!
+//! A client on the same host watches a view the agent opened for it in the
+//! same framing: [`ViewEvent`]s over a local socket.
 
 use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::{AvatarCaps, AvatarConfig};
 
@@ -178,6 +182,9 @@ pub enum FromWorker {
     Frame {
         view: u32,
         tag: Option<AudioTag>,
+        /// The size of the view the picture was drawn for: its width and
+        /// height. The view may have been resized since.
+        size: [u32; 2],
         /// Where the picture sits in the view: x, y, width, height.
         rect: [u32; 4],
         format: FrameFormat,
@@ -185,6 +192,55 @@ pub enum FromWorker {
     Pong {
         n: u64,
     },
+}
+
+/// What a client reads from the socket of a view it opened. A
+/// [`ViewEvent::Frame`]'s picture is the payload.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ViewEvent {
+    Loading,
+    Loaded {
+        renderer: Renderer,
+        caps: AvatarCaps,
+    },
+    Unavailable {
+        reason: String,
+    },
+    /// As in [`FromWorker::Frame`].
+    Frame {
+        size: [u32; 2],
+        rect: [u32; 4],
+        format: FrameFormat,
+    },
+}
+
+/// The answer to [`crate::AVATAR_VIEW_OPEN`]: connect to `endpoint` and send
+/// `token` as the first message.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ViewOpened {
+    pub view_id: String,
+    pub endpoint: String,
+    pub token: String,
+}
+
+/// The params of [`crate::AVATAR_VIEW_UPDATE`]; what is absent stays.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ViewUpdate {
+    pub view_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<ViewSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<Look>,
+}
+
+/// Where the character looks.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Look {
+    Ahead,
+    /// A point, -1 to 1 on each axis with y up.
+    At([f32; 2]),
 }
 
 /// The renderer a view gets from what the avatar has.
@@ -222,14 +278,59 @@ fn check_lengths(json: usize, payload: usize) -> io::Result<()> {
     Ok(())
 }
 
-/// Write one message. It is not flushed.
-pub fn write_message<T: Serialize>(w: &mut impl Write, msg: &T, payload: &[u8]) -> io::Result<()> {
+/// Everything of a message before its payload.
+fn head<T: Serialize>(msg: &T, payload: &[u8]) -> io::Result<Vec<u8>> {
     let json = serde_json::to_vec(msg)?;
     check_lengths(json.len(), payload.len())?;
-    w.write_all(&(json.len() as u32).to_le_bytes())?;
-    w.write_all(&(payload.len() as u32).to_le_bytes())?;
-    w.write_all(&json)?;
+    let mut head = Vec::with_capacity(8 + json.len());
+    head.extend((json.len() as u32).to_le_bytes());
+    head.extend((payload.len() as u32).to_le_bytes());
+    head.extend(json);
+    Ok(head)
+}
+
+/// The lengths of the JSON and the payload.
+fn lengths(header: [u8; 8]) -> io::Result<(usize, usize)> {
+    let len = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap()) as usize;
+    check_lengths(len(0), len(4))?;
+    Ok((len(0), len(4)))
+}
+
+/// Write one message. It is not flushed.
+pub fn write_message<T: Serialize>(w: &mut impl Write, msg: &T, payload: &[u8]) -> io::Result<()> {
+    w.write_all(&head(msg, payload)?)?;
     w.write_all(payload)
+}
+
+/// [`write_message`] to an async stream. Dropping it half way leaves part of
+/// the message written.
+pub async fn write_message_async<T: Serialize>(
+    w: &mut (impl AsyncWrite + Unpin),
+    msg: &T,
+    payload: &[u8],
+) -> io::Result<()> {
+    let head = head(msg, payload)?;
+    w.write_all(&head).await?;
+    w.write_all(payload).await
+}
+
+/// [`read_message`] from an async stream. Dropping it half way loses what was
+/// read of the message.
+pub async fn read_message_async<T: DeserializeOwned>(
+    r: &mut (impl AsyncRead + Unpin),
+) -> io::Result<Option<(T, Vec<u8>)>> {
+    let mut header = [0; 8];
+    let got = r.read(&mut header).await?;
+    if got == 0 {
+        return Ok(None);
+    }
+    r.read_exact(&mut header[got..]).await?;
+    let (json_len, payload_len) = lengths(header)?;
+    let mut json = vec![0; json_len];
+    r.read_exact(&mut json).await?;
+    let mut payload = vec![0; payload_len];
+    r.read_exact(&mut payload).await?;
+    Ok(Some((serde_json::from_slice(&json)?, payload)))
 }
 
 /// Read one message, or `None` when the stream ends between messages.
@@ -245,9 +346,7 @@ pub fn read_message<T: DeserializeOwned>(r: &mut impl Read) -> io::Result<Option
         return Ok(None);
     }
     r.read_exact(&mut header[got..])?;
-    let len = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap()) as usize;
-    let (json_len, payload_len) = (len(0), len(4));
-    check_lengths(json_len, payload_len)?;
+    let (json_len, payload_len) = lengths(header)?;
     let mut json = vec![0; json_len];
     r.read_exact(&mut json)?;
     let mut payload = vec![0; payload_len];
@@ -267,8 +366,76 @@ mod tests {
                 sample: 48_000,
             }),
             rect: [10, 20, 320, 240],
+            size: [640, 480],
             format: FrameFormat::Jpeg,
         }
+    }
+
+    #[tokio::test]
+    async fn async_and_sync_messages_are_the_same_bytes() {
+        let mut sync = Vec::new();
+        write_message(&mut sync, &frame(), &[1, 2, 3]).unwrap();
+        write_message(&mut sync, &FromWorker::Pong { n: 9 }, &[]).unwrap();
+        let mut wire = Vec::new();
+        write_message_async(&mut wire, &frame(), &[1, 2, 3])
+            .await
+            .unwrap();
+        write_message_async(&mut wire, &FromWorker::Pong { n: 9 }, &[])
+            .await
+            .unwrap();
+        assert_eq!(wire, sync);
+        let mut r = wire.as_slice();
+        assert_eq!(
+            read_message_async::<FromWorker>(&mut r).await.unwrap(),
+            Some((frame(), vec![1, 2, 3]))
+        );
+        assert_eq!(
+            read_message_async::<FromWorker>(&mut r).await.unwrap(),
+            Some((FromWorker::Pong { n: 9 }, vec![]))
+        );
+        assert_eq!(
+            read_message_async::<FromWorker>(&mut r).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn an_async_reader_refuses_an_oversized_length() {
+        for header in [[u32::MAX, 0], [2, u32::MAX]] {
+            let mut wire: Vec<u8> = header.iter().flat_map(|n| n.to_le_bytes()).collect();
+            wire.extend(b"{}");
+            let err = read_message_async::<ToWorker>(&mut wire.as_slice())
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_async_message_is_an_error() {
+        let mut wire = Vec::new();
+        write_message(&mut wire, &frame(), &[1, 2, 3]).unwrap();
+        for len in [1, 7, 12, wire.len() - 1] {
+            let err = read_message_async::<FromWorker>(&mut &wire[..len])
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "at {len}");
+        }
+    }
+
+    #[test]
+    fn look_survives_the_wire() {
+        for look in [Some(Look::Ahead), Some(Look::At([0.5, -1.0])), None] {
+            let update = ViewUpdate {
+                view_id: "v".into(),
+                spec: None,
+                look,
+            };
+            let wire = serde_json::to_string(&update).unwrap();
+            assert_eq!(serde_json::from_str::<ViewUpdate>(&wire).unwrap(), update);
+        }
+        let bare: ViewUpdate = serde_json::from_str(r#"{"view_id":"v"}"#).unwrap();
+        assert_eq!((bare.spec, bare.look), (None, None));
     }
 
     #[test]
