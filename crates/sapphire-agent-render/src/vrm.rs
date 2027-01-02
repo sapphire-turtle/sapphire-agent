@@ -12,7 +12,10 @@ use bevy::animation::RepeatAnimation;
 use bevy::asset::{LoadState, RecursiveDependencyLoadState};
 use bevy::camera::primitives::Aabb;
 use bevy::camera::visibility::RenderLayers;
+use bevy::ecs::system::SystemParam;
 use bevy::gltf::Gltf;
+use bevy::mesh::VertexAttributeValues;
+use bevy::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
 use bevy::prelude::*;
 use bevy_vrm1::prelude::*;
 use sapphire_agent_core::render::{Framing, Renderer};
@@ -116,14 +119,15 @@ struct Stage {
     acting_until: Option<Instant>,
 }
 
-#[derive(Clone, Copy)]
 struct Body {
     head: Vec3,
     height: f32,
+    /// What the head bone carries: the head, its hair and ornaments.
+    carried: Vec<Vec3>,
 }
 
 impl Body {
-    fn new(head: Vec3, top: f32) -> Result<Self, String> {
+    fn new(head: Vec3, top: f32, carried: Vec<Vec3>) -> Result<Self, String> {
         // The cameras are placed by it, from the ground up.
         if !head.is_finite() || head.y <= 0.0 {
             return Err(format!(
@@ -135,7 +139,93 @@ impl Body {
             head,
             // A stray mesh must not send the camera away.
             height: top.clamp(head.y * 1.1, head.y * 1.8),
+            carried,
         })
+    }
+}
+
+/// Finds what moves with a bone.
+#[derive(SystemParam)]
+struct Carried<'w, 's> {
+    children: Query<'w, 's, &'static Children>,
+    places: Query<'w, 's, &'static GlobalTransform>,
+    meshes: Query<'w, 's, (&'static Mesh3d, Option<&'static SkinnedMesh>)>,
+    shapes: Res<'w, Assets<Mesh>>,
+    bindposes: Res<'w, Assets<SkinnedMeshInverseBindposes>>,
+}
+
+impl Carried<'_, '_> {
+    /// The vertices of `model` that `bone` and the bones on it carry, as seen
+    /// from the bone. Going by the weights, it does not matter how the model
+    /// is cut into meshes.
+    fn by(&self, bone: Entity, model: Entity) -> Vec<Vec3> {
+        let mut found = Vec::new();
+        let Ok(place) = self.places.get(bone) else {
+            return found;
+        };
+        let to_bone = place.affine().inverse();
+        let on_bone: HashSet<Entity> = std::iter::once(bone)
+            .chain(self.children.iter_descendants(bone))
+            .collect();
+        for part in self.children.iter_descendants(model) {
+            let Ok((mesh, skin)) = self.meshes.get(part) else {
+                continue;
+            };
+            let Some(shape) = self.shapes.get(&mesh.0) else {
+                continue;
+            };
+            let Ok(VertexAttributeValues::Float32x3(points)) =
+                shape.try_attribute(Mesh::ATTRIBUTE_POSITION)
+            else {
+                continue;
+            };
+            let Some(skin) = skin else {
+                if let Ok(place) = self.places.get(part)
+                    && on_bone.contains(&part)
+                {
+                    let at = to_bone * place.affine();
+                    found.extend(points.iter().map(|p| at.transform_point3((*p).into())));
+                }
+                continue;
+            };
+            let (
+                Some(bindposes),
+                Ok(VertexAttributeValues::Uint16x4(joints)),
+                Ok(VertexAttributeValues::Float32x4(weights)),
+            ) = (
+                self.bindposes.get(&skin.inverse_bindposes),
+                shape.try_attribute(Mesh::ATTRIBUTE_JOINT_INDEX),
+                shape.try_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT),
+            )
+            else {
+                continue;
+            };
+            // Where each joint on the bone takes its vertices.
+            let takes: Vec<Option<Mat4>> = skin
+                .joints
+                .iter()
+                .zip(bindposes.iter())
+                .map(|(joint, bindpose)| {
+                    let place = self.places.get(*joint).ok()?;
+                    let at = Mat4::from(to_bone * place.affine()) * *bindpose;
+                    on_bone.contains(joint).then_some(at)
+                })
+                .collect();
+            for ((point, joints), weights) in points.iter().zip(joints).zip(weights) {
+                let (mut at, mut held) = (Vec3::ZERO, 0.0);
+                for (joint, weight) in joints.iter().zip(weights) {
+                    if let Some(Some(take)) = takes.get(usize::from(*joint)) {
+                        at += take.transform_point3((*point).into()) * *weight;
+                        held += weight;
+                    }
+                }
+                // Not the neck, which the head only pulls at.
+                if held > 0.5 {
+                    found.push(at / held);
+                }
+            }
+        }
+        found
     }
 }
 
@@ -327,8 +417,8 @@ fn settle(
     fitted: Query<(), With<Fitted>>,
     models: Query<&HeadBoneEntity>,
     rests: Query<&RestGlobalTransform>,
-    children: Query<&Children>,
     bounds: Query<(&Aabb, &GlobalTransform)>,
+    carried: Carried,
 ) {
     for (view, mut stage, mut load, mut state) in &mut views {
         if *load != Load::Loading {
@@ -350,12 +440,14 @@ fn settle(
             Some(ticks) if ticks < SETTLE => stage.settled = Some(ticks + 1),
             Some(_) => {
                 let head = models.get(stage.model).ok();
-                let Some(head) = head.and_then(|head| rests.get(head.0).ok()) else {
+                let Some((bone, rest)) = head.and_then(|h| Some((h.0, rests.get(h.0).ok()?)))
+                else {
                     *load = Load::Failed("the model has no head bone".into());
                     continue;
                 };
-                let head = head.0.translation();
-                let top = children
+                let head = rest.0.translation();
+                let top = carried
+                    .children
                     .iter_descendants(stage.model)
                     .filter_map(|part| bounds.get(part).ok())
                     .map(|(aabb, at)| {
@@ -363,7 +455,10 @@ fn settle(
                         at.transform_point(top.into()).y
                     })
                     .fold(0.0, f32::max);
-                match Body::new(head, top) {
+                // Where it is at rest, however the idle pose holds the head.
+                let on_head = carried.by(bone, stage.model).into_iter();
+                let on_head = on_head.map(|point| rest.0.transform_point(point));
+                match Body::new(head, top, on_head.collect()) {
                     Ok(body) => stage.body = Some(body),
                     Err(reason) => {
                         *load = Load::Failed(reason);
@@ -419,12 +514,12 @@ fn act(
     durations: Query<&VrmaDuration>,
 ) {
     for (mut stage, mut state, mut camera, mut projection, load) in &mut views {
-        let (Some(body), Load::Loaded(_)) = (stage.body, &*load) else {
+        let (Some(body), Load::Loaded(_)) = (&stage.body, &*load) else {
             continue;
         };
         let aspect = state.spec.width as f32 / state.spec.height as f32;
         *camera = match state.spec.framing {
-            Framing::Face => framing::face(body.head, FOV),
+            Framing::Face => framing::face(body.head, &body.carried, aspect, FOV),
             Framing::Full => framing::full(body.height, aspect, FOV),
         };
         *projection = Projection::Perspective(PerspectiveProjection {
@@ -481,10 +576,12 @@ mod tests {
 
     #[test]
     fn a_model_with_its_head_in_the_ground_is_refused() {
-        let body = Body::new(Vec3::new(0.0, 1.4, 0.0), 9.0).ok().unwrap();
+        let body = Body::new(Vec3::new(0.0, 1.4, 0.0), 9.0, Vec::new())
+            .ok()
+            .unwrap();
         assert_eq!(body.height, 1.4 * 1.8);
         for y in [-0.1, 0.0, f32::NAN, f32::INFINITY] {
-            let refused = Body::new(Vec3::new(0.0, y, 0.0), 1.6);
+            let refused = Body::new(Vec3::new(0.0, y, 0.0), 1.6, Vec::new());
             assert!(refused.err().is_some_and(|e| e.contains("head")), "{y}");
         }
     }

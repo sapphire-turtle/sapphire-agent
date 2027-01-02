@@ -238,12 +238,12 @@ fn an_action_plays_once_and_a_reload_reads_the_files_again() {
     assert!(spread > 40, "{spread}");
 }
 
-/// The model with its first texture in a file that is not there.
-fn without_a_texture(model: &[u8]) -> Vec<u8> {
+/// The model with its JSON changed.
+fn edited(model: &[u8], edit: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
     let word = |at: usize| u32::from_le_bytes(model[at..at + 4].try_into().unwrap()) as usize;
     let end = 20 + word(12);
     let mut json: serde_json::Value = serde_json::from_slice(&model[20..end]).unwrap();
-    json["images"][0] = serde_json::json!({ "uri": "missing.png" });
+    edit(&mut json);
     let mut json = serde_json::to_vec(&json).unwrap();
     json.resize(json.len().next_multiple_of(4), b' ');
     let length = 20 + json.len() + model.len() - end;
@@ -262,7 +262,10 @@ fn a_model_without_its_texture_is_refused() {
     let dir = avatar();
     let file = dir.path().join("vrm/サフィーナ.vrm");
     let model = std::fs::read(&file).unwrap();
-    std::fs::write(&file, without_a_texture(&model)).unwrap();
+    let model = edited(&model, |json| {
+        json["images"][0] = serde_json::json!({ "uri": "missing.png" });
+    });
+    std::fs::write(&file, model).unwrap();
     let mut worker = Worker::start(dir.path());
     open(&mut worker, 1, face());
     let reason = worker.wait(|m, _| match m {
@@ -271,4 +274,26 @@ fn a_model_without_its_texture_is_refused() {
         _ => None,
     });
     assert!(reason.contains("missing.png"), "{reason}");
+}
+
+/// A chibi's head is far bigger for its height than an adult's.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_face_view_shows_all_of_a_big_head() {
+    let dir = avatar();
+    let file = dir.path().join("vrm/サフィーナ.vrm");
+    let model = edited(&std::fs::read(&file).unwrap(), |json| {
+        let bones = &json["extensions"]["VRMC_vrm"]["humanoid"]["humanBones"];
+        let head = bones["head"]["node"].as_u64().unwrap() as usize;
+        json["nodes"][head]["scale"] = serde_json::json!([1.8, 1.8, 1.8]);
+    });
+    std::fs::write(&file, model).unwrap();
+    let mut worker = Worker::start(dir.path());
+    open(&mut worker, 1, face());
+    loaded(&worker, 1);
+    let picture = worker.still((320, 240)).remove(&1).unwrap();
+    picture.save("big-head");
+    let blank = Picture::filled(320, 240, [200, 30, 40, 255]);
+    let [_, top, _, _] = picture.differing(&blank).rect;
+    assert!((2..30).contains(&top), "the head begins at row {top}");
 }

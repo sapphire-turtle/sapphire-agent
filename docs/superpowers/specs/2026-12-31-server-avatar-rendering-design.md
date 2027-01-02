@@ -156,6 +156,9 @@ loads the model once.
 - A frame identical to the last one is not sent.
 - A slow receiver loses old frames; only the newest is kept. Frames tagged with an audio
   position keep their order.
+- For a VRM, `face` is measured from the model: the picture reaches from the shoulders to the
+  top of all that the head bone carries (hair and ornaments too), so that a big-headed
+  character fits as well. No configuration.
 - For a sprite, `face` uses `[sprite] face = [x, y, width, height]` in `avatar.toml`
   (optional). Without it, a 4:3 area at the top centre of the image.
 - The display mode picks the renderer: auto, 3D (`[vrm]`), or 2D. 2D is `[puppet]` when the

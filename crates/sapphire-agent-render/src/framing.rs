@@ -1,15 +1,24 @@
 //! Where the camera stands, and what part of a flat picture a view shows.
 
 use bevy::camera::{OrthographicProjection, ScalingMode};
-use bevy::math::{URect, UVec2, Vec3};
+use bevy::math::{URect, UVec2, Vec2, Vec3};
 use bevy::transform::components::Transform;
 
 /// How much taller than the body the picture is.
 const MARGIN: f32 = 1.1;
 /// Half the width a body takes with its arms lowered, of its height.
 const HALF_WIDTH: f32 = 0.27;
-/// The height a face view shows, of the head bone's height above the floor.
+/// The least height a face view shows, of the head bone's height above the
+/// floor.
 const FACE_HEIGHT: f32 = 0.42;
+/// How much of that is below the head bone: the neck and the shoulders.
+const SHOULDERS: f32 = 0.44;
+/// How far from the middle of a face view the head reaches at most.
+const HEAD_REACH: f32 = 0.95;
+/// How far up, and to the side or front, of the head bone something may be
+/// and still have a face view make room for it, of the bone's height above
+/// the floor.
+const HEAD_LIMIT: Vec2 = Vec2::new(0.5, 0.8);
 /// How much of the canvas's width the default face crop takes.
 const FACE_WIDTH: f32 = 0.6;
 
@@ -22,11 +31,30 @@ pub fn full(height: f32, aspect: f32, fov_y: f32) -> Transform {
     Transform::from_translation(middle + Vec3::Z * distance).looking_at(middle, Vec3::Y)
 }
 
-/// A camera on the head bone at `head`, showing the chest up.
-pub fn face(head: Vec3, fov_y: f32) -> Transform {
-    let height = FACE_HEIGHT * head.y.max(0.1);
-    let at = head + Vec3::Y * (height * 0.06);
-    let distance = height / 2.0 / (fov_y / 2.0).tan();
+/// A camera before the head bone at `head`, showing the chest up. How big a
+/// head is for its body differs by the model, so the camera stands back until
+/// all of `points`, what the head bone carries, is in the picture.
+pub fn face(head: Vec3, points: &[Vec3], aspect: f32, fov_y: f32) -> Transform {
+    let scale = head.y.max(0.1);
+    let slope = (fov_y / 2.0).tan();
+    let shoulders = FACE_HEIGHT * SHOULDERS * scale;
+    let limit = Vec3::new(HEAD_LIMIT.x, HEAD_LIMIT.y, HEAD_LIMIT.x) * scale;
+    let distance = points
+        .iter()
+        .map(|point| *point - head)
+        // Long hair may hang out of the picture.
+        .filter(|point| point.is_finite() && point.y >= 0.0)
+        .map(|point| {
+            let point = point.clamp(-limit, limit);
+            // What is nearer to the camera than the head bone looks bigger.
+            let up =
+                (point.y + shoulders + HEAD_REACH * slope * point.z) / (slope * (1.0 + HEAD_REACH));
+            let side = point.x.abs() / (HEAD_REACH * slope * aspect) + point.z;
+            up.max(side)
+        })
+        .fold(FACE_HEIGHT * scale / 2.0 / slope, f32::max);
+    // The lower edge of the picture stays where it is.
+    let at = head + Vec3::Y * (distance * slope - shoulders);
     Transform::from_translation(at + Vec3::Z * distance).looking_at(at, Vec3::Y)
 }
 
@@ -68,7 +96,6 @@ pub fn face_crop(canvas: UVec2, config: Option<[u32; 4]>) -> URect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::math::Vec2;
 
     const FOV: f32 = 0.65;
 
@@ -101,12 +128,47 @@ mod tests {
     fn face_shows_the_head_and_the_shoulders() {
         for y in [1.33, 0.7] {
             let head = Vec3::new(0.0, y, -0.01);
-            let camera = face(head, FOV);
-            let at = |up: f32| project(camera, 4.0 / 3.0, head + Vec3::Y * up * y).y;
-            // The crown is about 0.15 heights above the head bone.
-            assert!(at(0.15) < 0.97 && at(0.15) > 0.5, "{}", at(0.15));
-            assert!(at(-0.12) > -1.0, "{}", at(-0.12));
+            // The crown of an adult's head.
+            let crown = head + Vec3::Y * 0.15 * y;
+            for points in [&[][..], &[crown]] {
+                let camera = face(head, points, 4.0 / 3.0, FOV);
+                let at = |up: f32| project(camera, 4.0 / 3.0, head + Vec3::Y * up * y).y;
+                assert!(at(0.15) < 0.97 && at(0.15) > 0.5, "{}", at(0.15));
+                assert!(at(-0.12) > -1.0, "{}", at(-0.12));
+            }
         }
+    }
+
+    #[test]
+    fn face_shows_all_of_a_big_head() {
+        let head = Vec3::new(0.0, 0.75, 0.0);
+        let crown = Vec3::new(0.0, 1.1, 0.0);
+        let fringe = Vec3::new(0.05, 1.08, 0.2);
+        let side = Vec3::new(-0.3, 0.9, 0.1);
+        for aspect in [4.0 / 3.0, 0.5] {
+            let camera = face(head, &[crown, fringe, side], aspect, FOV);
+            let at = [crown, fringe, side].map(|point| project(camera, aspect, point).abs());
+            let most = at.iter().map(|p| p.max_element()).fold(0.0, f32::max);
+            // In the picture, which is no larger than that takes.
+            assert!(most < 0.97 && most > 0.9, "{aspect}: {at:?}");
+            // The shoulders stay.
+            let bottom = project(camera, aspect, head - Vec3::Y * 0.12 * head.y).y;
+            assert!(bottom > -1.0 && bottom < -0.5, "{aspect}: {bottom}");
+        }
+    }
+
+    #[test]
+    fn a_stray_part_does_not_send_the_face_camera_away() {
+        let head = Vec3::new(0.0, 1.4, 0.0);
+        let stray = [
+            Vec3::new(0.0, 90.0, 0.0),
+            Vec3::new(50.0, 1.5, 0.0),
+            Vec3::new(0.0, 1.5, 70.0),
+            Vec3::NAN,
+        ];
+        let camera = face(head, &stray, 4.0 / 3.0, FOV);
+        assert!(camera.translation.is_finite());
+        assert!(camera.translation.z < 5.0, "{camera:?}");
     }
 
     #[test]
