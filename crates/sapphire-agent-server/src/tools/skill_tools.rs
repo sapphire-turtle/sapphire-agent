@@ -2777,7 +2777,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         // The failure names the host directory it was working in, so the
-        // model can see where it tried — not the editor's.
+        // model can see where it tried — not the editor's. Git prints the
+        // destination as it was given, so the raw path is what appears;
+        // `shown` would rewrite a tempdir that lives under the home
+        // directory as `~/…` and never match (#520, TMPDIR-in-home).
         assert!(
             err.contains(&dir.path().display().to_string()),
             "the failure must name the host directory: {err}"
@@ -2996,8 +2999,11 @@ mod tests {
             msg.contains("not installed"),
             "the refusal must say it is not there: {msg}"
         );
+        // `shown`, not `Path::display`: the refusal renders the directory
+        // the same way, and a tempdir under the home directory is written
+        // as `~/…` there (#520, TMPDIR-in-home).
         assert!(
-            msg.contains(&dir.path().display().to_string()),
+            msg.contains(&crate::skills::shown(dir.path())),
             "the refusal must name the host directory: {msg}"
         );
     }
