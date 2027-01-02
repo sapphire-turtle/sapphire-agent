@@ -12,6 +12,7 @@ use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use sapphire_framework_gui::i18n::Message;
 
+use super::anchor;
 use super::bubble::{self, Absence, BubbleContent};
 use super::{CompanionPrefs, CompanionRequest, Gesture, Overlay, OverlayInput, Speech};
 use crate::avatar::{
@@ -81,6 +82,7 @@ pub(crate) fn ui(
     mut settings: Option<NonSendMut<GuiSettings>>,
     mut default_avatar: ResMut<DefaultAvatar>,
     mut input_was_open: Local<bool>,
+    mut stands: Local<Option<egui::Rect>>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
@@ -103,8 +105,11 @@ pub(crate) fn ui(
 
     let screen = ctx.content_rect();
     let body = avatar.bounds.0.map(|b| {
-        egui::Rect::from_min_max(egui::pos2(b.min.x, b.min.y), egui::pos2(b.max.x, b.max.y))
+        let now =
+            egui::Rect::from_min_max(egui::pos2(b.min.x, b.min.y), egui::pos2(b.max.x, b.max.y));
+        anchor::steady(*stands, now, screen.center().x)
     });
+    *stands = body;
     let mut next = *parts.overlay;
     let failed = match &chat.session {
         Session::Failed { message } => Some(message.clone()),

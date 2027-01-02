@@ -175,7 +175,13 @@ impl Shared {
                     state.picture = None;
                 }
                 ViewEvent::Frame { .. } => {
-                    state.picture = picture;
+                    // Empty while the character loads, again after its
+                    // worker restarted: the one from before stays meanwhile.
+                    let nothing_yet = state.status == ViewStatus::Loading
+                        && picture.as_ref().is_some_and(Picture::is_empty);
+                    if !nothing_yet || state.picture.is_none() {
+                        state.picture = picture;
+                    }
                     state.pictures += 1;
                 }
             }
@@ -629,6 +635,30 @@ mod tests {
             assert!(stage.client.newest().is_some());
             assert!(matches!(stage.client.status(), ViewStatus::Loaded { .. }));
         }
+    }
+
+    /// A restarted worker sends its view before the character is in it.
+    #[tokio::test(start_paused = true)]
+    async fn the_picture_stays_while_the_character_loads_again() {
+        let mut stage = Stage::new();
+        stage.client.want(spec(200));
+        let (_, mut stream) = stage.opened().await;
+        let nothing = ViewEvent::Frame {
+            size: [4, 2],
+            rect: [0; 4],
+            format: FrameFormat::RgbaLz4,
+        };
+        say(&mut stream, &loaded(), &[]).await;
+        say_frame(&mut stream, 0, 1).await;
+        say(&mut stream, &ViewEvent::Loading, &[]).await;
+        say(&mut stream, &nothing, &[]).await;
+        stage.settle().await;
+        assert!(!stage.client.newest().unwrap().is_empty());
+        // Once loaded, nothing to see is what there is to see.
+        say(&mut stream, &loaded(), &[]).await;
+        say(&mut stream, &nothing, &[]).await;
+        stage.settle().await;
+        assert!(stage.client.newest().unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

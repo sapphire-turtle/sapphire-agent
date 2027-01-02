@@ -18,6 +18,7 @@
 //! acts on them: the desktop presenter moves the window on `StartDrag`,
 //! and the GUI exits on `Quit`.
 
+mod anchor;
 pub mod bubble;
 pub mod character_page;
 pub mod file_pick;
