@@ -50,19 +50,6 @@ pub enum BridgeEvent {
     ChatError {
         message: String,
     },
-    /// The agent set the avatar's expression.
-    Expression {
-        name: String,
-        intensity: f32,
-    },
-    /// The agent asked the avatar to play an action once.
-    Action {
-        name: String,
-    },
-    /// The agent set the pose the avatar holds.
-    Pose {
-        name: String,
-    },
 }
 
 impl BridgeEvent {
@@ -71,9 +58,6 @@ impl BridgeEvent {
         Some(match event {
             ChatEvent::Tool(tool) if tool.started => Self::ToolStart { name: tool.name },
             ChatEvent::Tool(tool) => Self::ToolEnd { name: tool.name },
-            ChatEvent::Expression { name, intensity } => Self::Expression { name, intensity },
-            ChatEvent::Action { name } => Self::Action { name },
-            ChatEvent::Pose { name } => Self::Pose { name },
             _ => return None,
         })
     }
@@ -234,24 +218,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn progress_maps_cues_and_keeps_tools_apart() {
+    fn progress_tells_a_start_from_an_end() {
         use sapphire_agent_core::ToolEvent;
 
-        assert!(matches!(
-            BridgeEvent::from_progress(ChatEvent::Expression {
-                name: "happy".into(),
-                intensity: 0.5,
-            }),
-            Some(BridgeEvent::Expression { name, intensity }) if name == "happy" && intensity == 0.5
-        ));
-        assert!(matches!(
-            BridgeEvent::from_progress(ChatEvent::Action { name: "wave".into() }),
-            Some(BridgeEvent::Action { name }) if name == "wave"
-        ));
-        assert!(matches!(
-            BridgeEvent::from_progress(ChatEvent::Pose { name: "arms".into() }),
-            Some(BridgeEvent::Pose { name }) if name == "arms"
-        ));
         let tool = |started| {
             ChatEvent::Tool(ToolEvent {
                 started,

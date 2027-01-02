@@ -2,19 +2,18 @@
 //! and `set_pose`, for a client that shows an avatar (the desktop
 //! companion).
 //!
-//! Which cues exist is the client's to say — a VRM model ships its own
-//! expressions and gestures — so the client declares them on each turn
-//! (`ClientCaps::avatar`) and nothing here keeps a list of its own. A turn
-//! whose client declared nothing is offered neither tool: `run_llm_turn`
-//! adds them back only when `TurnHost::avatar` answers, and
-//! [`specialize_specs`] narrows their `enum`s to what was declared, so the
-//! model picks from the names this client can actually play.
+//! Which cues exist is the avatar's to say — a VRM model ships its own
+//! expressions and gestures — so a turn carries what the client's view has
+//! loaded (or, for a device that draws for itself, what it declared), and
+//! nothing here keeps a list of its own. A turn without an avatar is offered
+//! none of the tools: `run_llm_turn` adds them back only when
+//! `TurnHost::avatar` answers, and [`specialize_specs`] narrows their `enum`s
+//! to those cues, so the model picks from the names that can be played.
 //!
-//! The cue goes to the client as a progress event while the turn runs,
-//! through an [`AvatarSink`] the transport supplies. Like the ACP client
-//! (`acp_client.rs`), the turn is carried to the tool in a
-//! `tokio::task_local` scoped around execution rather than threaded
-//! through `Tool::execute`.
+//! The cue goes out while the turn runs, through an [`AvatarSink`] the
+//! transport supplies. Like the ACP client (`acp_client.rs`), the turn is
+//! carried to the tool in a `tokio::task_local` scoped around execution
+//! rather than threaded through `Tool::execute`.
 
 use std::future::Future;
 use std::sync::Arc;

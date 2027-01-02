@@ -232,9 +232,7 @@ pub(crate) fn ui(
                             && let Some(text) = chat.take_submission()
                         {
                             avatar.state.turn_started();
-                            let caps = ClientCaps {
-                                avatar: avatar.declared.0.clone(),
-                            };
+                            let caps = ClientCaps { avatar: None };
                             bridge.submit_chat(text, caps);
                             // Keep typing: the input stays open for the next line.
                             edit.request_focus();

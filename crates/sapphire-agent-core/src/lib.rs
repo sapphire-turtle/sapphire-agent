@@ -16,9 +16,9 @@
 //!   `client` is the [`ClientCaps`] the client declares for this turn; both
 //!   are left out when empty. While the turn runs, [`PROGRESS`]
 //!   `{session_id, kind, ..}` notifies each tool call starting
-//!   (`kind: "tool_start"`, `"tool_end"`, with `id` and `name`), and the
-//!   avatar cues the reply carries (`"expression"` with `expression` and
-//!   `intensity?`, `"action"` with `action`, `"pose"` with `pose`); see [`parse_progress`].
+//!   or ending (`kind: "tool_start"`, `"tool_end"`, with `id` and `name`);
+//!   see [`parse_progress`]. The avatar's cues act on the view that
+//!   `client` names.
 //! - [`HISTORY`] `{session_id}` answers `{messages}`.
 //! - [`SESSIONS`] answers `{sessions}`.
 //! - The avatar's files, kept in the workspace's `avatar/` folder, move in
@@ -60,7 +60,8 @@ pub const APP: &str = "sapphire-agent";
 /// 4: added `sapphire-agent.avatar.install_default` and its `install_progress`
 /// notification.
 /// 5: added `sapphire-agent.avatar.view_open`, `view_update` and
-/// `view_close`.
+/// `view_close`; `client.avatar` of `chat.send` names a view, and
+/// `chat.progress` carries tool calls only.
 pub const APP_API: u32 = 5;
 
 /// Open (resume or reserve) a session.
@@ -119,26 +120,28 @@ pub struct InstallProgress {
     pub received: u64,
     pub total: Option<u64>,
 }
-/// Notification: progress in a [`SEND`] turn (a tool call, an avatar cue).
+/// Notification: progress in a [`SEND`] turn (a tool call).
 pub const PROGRESS: &str = "sapphire-agent.chat.progress";
 
 /// [`PROGRESS`] `kind`: a tool call started.
 pub const KIND_TOOL_START: &str = "tool_start";
 /// [`PROGRESS`] `kind`: a tool call ended.
 pub const KIND_TOOL_END: &str = "tool_end";
-/// [`PROGRESS`] `kind`: the reply sets the avatar's expression.
-pub const KIND_EXPRESSION: &str = "expression";
-/// [`PROGRESS`] `kind`: the reply makes the avatar perform an action.
-pub const KIND_ACTION: &str = "action";
-/// [`PROGRESS`] `kind`: the reply switches the avatar's stance.
-pub const KIND_POSE: &str = "pose";
 
 /// What a client can do, declared on each [`SEND`] turn.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct ClientCaps {
-    /// Present when the client shows an avatar.
+    /// Present when the client shows the avatar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub avatar: Option<AvatarCaps>,
+    pub avatar: Option<AvatarView>,
+}
+
+/// The view of the avatar a client shows, which the turn's cues go to. What
+/// they may be is what the view has loaded.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AvatarView {
+    /// From [`render::ViewOpened`].
+    pub view_id: String,
 }
 
 /// The cues an avatar can play.
@@ -206,9 +209,6 @@ pub(crate) fn send_params(session_id: &str, turn: &Turn) -> Value {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChatEvent {
     Tool(ToolEvent),
-    Expression { name: String, intensity: f32 },
-    Action { name: String },
-    Pose { name: String },
 }
 
 /// Read a [`PROGRESS`] notification's `params`. `None` for another
@@ -227,16 +227,6 @@ pub fn parse_progress(session_id: &str, params: &Value) -> Option<ChatEvent> {
     match params["kind"].as_str()? {
         KIND_TOOL_START => Some(tool(true)),
         KIND_TOOL_END => Some(tool(false)),
-        KIND_EXPRESSION => Some(ChatEvent::Expression {
-            name: params["expression"].as_str()?.to_owned(),
-            intensity: params["intensity"].as_f64().map_or(1.0, |i| i as f32),
-        }),
-        KIND_ACTION => Some(ChatEvent::Action {
-            name: params["action"].as_str()?.to_owned(),
-        }),
-        KIND_POSE => Some(ChatEvent::Pose {
-            name: params["pose"].as_str()?.to_owned(),
-        }),
         _ => None,
     }
 }
@@ -820,34 +810,6 @@ mod tests {
                 name: "risky".into()
             }))
         );
-        assert_eq!(
-            parse_progress(
-                s,
-                &json!({"session_id":"s1","kind":"expression","expression":"happy","intensity":0.5})
-            ),
-            Some(ChatEvent::Expression {
-                name: "happy".into(),
-                intensity: 0.5
-            })
-        );
-        assert_eq!(
-            parse_progress(
-                s,
-                &json!({"session_id":"s1","kind":"action","action":"peace"})
-            ),
-            Some(ChatEvent::Action {
-                name: "peace".into()
-            })
-        );
-        assert_eq!(
-            parse_progress(
-                s,
-                &json!({"session_id":"s1","kind":"pose","pose":"arms_crossed"})
-            ),
-            Some(ChatEvent::Pose {
-                name: "arms_crossed".into()
-            })
-        );
     }
 
     #[test]
@@ -855,27 +817,13 @@ mod tests {
         assert_eq!(
             parse_progress(
                 "s1",
-                &json!({"session_id":"s2","kind":"action","action":"peace"})
+                &json!({"session_id":"s2","kind":"tool_end","id":"c1","name":"risky"})
             ),
             None
         );
         assert_eq!(
             parse_progress("s1", &json!({"session_id":"s1","kind":"audio"})),
             None
-        );
-    }
-
-    #[test]
-    fn an_expression_without_intensity_is_full() {
-        assert_eq!(
-            parse_progress(
-                "s1",
-                &json!({"session_id":"s1","kind":"expression","expression":"sad"})
-            ),
-            Some(ChatEvent::Expression {
-                name: "sad".into(),
-                intensity: 1.0
-            })
         );
     }
 
@@ -891,10 +839,8 @@ mod tests {
     fn attachments_and_caps_are_sent_when_present() {
         let attachments = [Attachment::from_bytes("image/png", b"abc")];
         let client = ClientCaps {
-            avatar: Some(AvatarCaps {
-                expressions: vec!["happy".into()],
-                actions: vec![],
-                poses: vec![],
+            avatar: Some(AvatarView {
+                view_id: "v1".into(),
             }),
         };
         let turn = Turn {
@@ -908,7 +854,7 @@ mod tests {
                 "session_id": "s1",
                 "content": "hi",
                 "attachments": [{"mime": "image/png", "data": "YWJj"}],
-                "client": {"avatar": {"expressions": ["happy"], "actions": [], "poses": []}},
+                "client": {"avatar": {"view_id": "v1"}},
             })
         );
     }

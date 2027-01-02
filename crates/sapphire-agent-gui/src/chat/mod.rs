@@ -64,9 +64,6 @@ pub(crate) fn drain_bridge_events(
     while let Ok(evt) = rx.try_recv() {
         match &evt {
             BridgeEvent::SessionReady { .. } => sync.0 = true,
-            BridgeEvent::Expression { name, intensity } => avatar.expression(name, *intensity),
-            BridgeEvent::Action { name } => avatar.action(name),
-            BridgeEvent::Pose { name } => avatar.pose(name),
             BridgeEvent::ChatText { .. } | BridgeEvent::ChatError { .. } => {
                 avatar.turn_finished(time.elapsed(), revert_after);
                 // An idle window draws no frame on its own, so wake it when

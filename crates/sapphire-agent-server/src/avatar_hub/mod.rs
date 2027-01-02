@@ -179,6 +179,7 @@ pub(crate) struct View {
 }
 
 impl View {
+    #[cfg(test)]
     pub fn handle(&self) -> ViewHandle {
         self.handle.clone()
     }
@@ -276,9 +277,9 @@ enum Worker {
 struct Seat {
     shared: Weak<Shared>,
     spec: ViewSpec,
-    /// The cues that last, for a worker started later.
+    /// Where the character looks, for a worker started later: the client
+    /// says so only when it changes.
     look: Option<ToWorker>,
-    pose: Option<ToWorker>,
     /// Whether this worker has loaded it.
     live: bool,
     /// When to say that it is missing its worker.
@@ -424,8 +425,8 @@ impl Task {
             seat.live = false;
             let (view, spec) = (*view, seat.spec.clone());
             let _ = commands.send(ToWorker::Open { view, spec });
-            for cue in [&seat.pose, &seat.look].into_iter().flatten() {
-                let _ = commands.send(cue.clone());
+            if let Some(look) = &seat.look {
+                let _ = commands.send(look.clone());
             }
         }
         let now = Instant::now();
@@ -501,7 +502,6 @@ impl Task {
                     shared,
                     spec,
                     look: None,
-                    pose: None,
                     live: false,
                     missing: None,
                 };
@@ -539,16 +539,12 @@ impl Task {
                 }
             }
             Command::Cue(cue) => {
-                let (ToWorker::Look { view, .. } | ToWorker::Pose { view, .. }) = &cue else {
-                    return self.to_worker(cue);
-                };
-                if let Some(seat) = self.seats.get_mut(view) {
-                    match cue {
-                        ToWorker::Look { .. } => seat.look = Some(cue.clone()),
-                        _ => seat.pose = Some(cue.clone()),
-                    }
-                    self.to_worker(cue);
+                if let ToWorker::Look { view, .. } = &cue
+                    && let Some(seat) = self.seats.get_mut(view)
+                {
+                    seat.look = Some(cue.clone());
                 }
+                self.to_worker(cue);
             }
             Command::Reload => {
                 self.life.changed();

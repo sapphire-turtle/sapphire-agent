@@ -77,10 +77,6 @@ impl ChatState {
             BridgeEvent::ToolEnd { name } => {
                 self.last_status = Some(format!("tool: {name} done"));
             }
-            // The avatar's cues; `drain_bridge_events` hands them to it.
-            BridgeEvent::Expression { .. }
-            | BridgeEvent::Action { .. }
-            | BridgeEvent::Pose { .. } => {}
         }
     }
 
