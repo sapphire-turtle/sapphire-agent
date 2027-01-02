@@ -14,6 +14,13 @@ and predate any user-facing release of this binary.
 
 ## [Unreleased]
 
+### Changed
+
+- The agent draws the character, in 3D or 2D, and the window shows its
+  pictures. The agent's host needs a GPU for it.
+- The window connects again by itself when the agent restarts, to the same
+  chat session.
+
 ## [0.16.1](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.16.0...v0.16.1) - 2026-12-25
 
 ### Other
