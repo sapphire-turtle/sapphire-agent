@@ -572,16 +572,71 @@ fn stored_rel(path: &str, root: &std::path::Path) -> Option<String> {
     let root = norm(&root.to_string_lossy());
     let root = root.trim_end_matches('/');
     let path = norm(path);
+    // A prefix match on the string alone is not enough: `/home/fum/ws` is a
+    // prefix of `/home/fum/ws-sessions`, and that sibling is not a directory
+    // inside the workspace. Require a separator at the join, so the relation
+    // holds only for a real descendant.
     let rest = path
-        .strip_prefix(root)?
-        .strip_prefix('/')
-        .or_else(|| path.strip_prefix(root))?;
-    Some(rest.to_string())
+        .strip_prefix(root)
+        .filter(|r| r.is_empty() || r.starts_with('/'))
+        .map(|r| r.trim_start_matches('/').to_string());
+    if rest.is_some() {
+        return rest;
+    }
+    // A segment of the path that merely *starts with* a segment of the root
+    // is a different directory (`/home/fum/ws-sessions` against a root of
+    // `/home/fum/ws`), not a descendant of it, so the relation fails here
+    // rather than reading the sibling as `ws-sessions/...`.
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let root_parts: Vec<&str> = root.trim_matches('/').split('/').collect();
+    if parts.len() > root_parts.len()
+        && parts[..root_parts.len()]
+            .iter()
+            .zip(&root_parts)
+            .any(|(p, r)| p.starts_with(r) && p != r)
+    {
+        return None;
+    }
+    // A path outside the root is still relatable when it sits under a path
+    // that *ends* with the root's segments: the sessions directory may be
+    // configured away from `<workspace>/sessions`, and its hits must be
+    // filtered like any other. Matching the tail, rather than the whole
+    // root, is what lets `/home/fum/ws/data/sessions/...` relate to a root
+    // of `/home/fum/ws` as `data/sessions/...`; a path that merely shares a
+    // prefix (`/home/fum/ws-annex/...`) is not under it and stays `None`.
+    // Segment-wise, and a segment matches only when it *starts with* the
+    // root's segment: the sessions directory is often a sibling of the
+    // workspace (`/home/fum/ws` against `/home/fum/ws-sessions`), and the
+    // root's last segment is the one that carries that relationship. A
+    // segment that merely shares a prefix with an earlier one (`/home/fum`
+    // against `/home/fumws`) is not the same directory.
+    let tail: Vec<&str> = root.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    if tail.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() <= tail.len() {
+        return None;
+    }
+    let (head, rest) = parts.split_at(parts.len() - tail.len());
+    let matched = head
+        .iter()
+        .zip(tail.iter())
+        .all(|(p, t)| p.starts_with(t));
+    if !matched {
+        return None;
+    }
+    // Every segment of the root's tail must be the path's own: a segment
+    // that merely starts with the root's (`/home/fumws` against `/home/fum`)
+    // is a different directory, and the path is then not under the root.
+    let out = rest.join("/");
+    (!out.is_empty()).then_some(out)
 }
 
-/// The two trees the index partitions by namespace, relative to the
-/// workspace root. Everything else in the workspace is not partitioned.
-const NAMESPACE_TREES: [&str; 2] = ["memory", "sessions"];
+/// The tree the index partitions memory by, relative to the workspace root.
+/// The sessions tree is not a constant: `Config::sessions_dir` may point it
+/// anywhere, so it is passed in (see [`hidden_namespace_tree`]).
+const MEMORY_TREE: &str = "memory";
 
 /// The namespace directories this turn may see, one per namespace in its
 /// chain: its own, and the ones it includes. The same chain the memory
@@ -592,23 +647,37 @@ fn visible_namespaces() -> Vec<String> {
 }
 
 /// Whether a workspace-relative path (as `stored_rel` renders it, `/`
-/// separated) is inside one of the two partitioned trees but outside
-/// everything this turn may see.
+/// separated) is inside one of the partitioned trees — `memory/`, and
+/// whichever directory holds the sessions — but outside everything this
+/// turn may see.
 ///
 /// A path with no namespace segment — `memory/notes.md`, `sessions/x.jsonl`
 /// — is not partitioned and stays visible. So is anything outside the two
 /// trees, whatever it is called.
-fn is_hidden_namespace_path(rel: &str, visible: &[String]) -> bool {
-    let Some((tree, rest)) = rel.split_once('/') else {
-        return false;
-    };
-    if !NAMESPACE_TREES.contains(&tree) {
+fn is_hidden_namespace_path(
+    rel: &str,
+    visible: &[String],
+    sessions_tree: Option<&str>,
+) -> bool {
+    // The sessions tree may be more than one segment (`data/sessions`), so
+    // the remainder is whatever follows the tree, not just one segment.
+    let partitioned = rel == MEMORY_TREE
+        || rel.starts_with("memory/")
+        || sessions_tree.is_some_and(|t| rel == t || rel.starts_with(&format!("{t}/")));
+    if !partitioned {
         return false;
     }
-    // The namespace is a *directory*: `memory/notes.md` is a file directly
-    // under the tree, not a namespace called `notes.md`. Only a segment
-    // followed by another `/` is one.
-    let Some((ns, after)) = rest.split_once('/') else {
+    // The namespace is the segment immediately after the tree, and it is a
+    // *directory*: `memory/notes.md` is a file directly under the tree, not
+    // a namespace called `notes.md`. Only a segment followed by another `/`
+    // is one.
+    let after_tree = if let Some(r) = rel.strip_prefix("memory/") {
+        r
+    } else {
+        let t = sessions_tree.expect("checked above");
+        &rel[t.len() + 1..]
+    };
+    let Some((ns, after)) = after_tree.split_once('/') else {
         return false;
     };
     if ns.is_empty() || after.is_empty() {
@@ -620,6 +689,29 @@ fn is_hidden_namespace_path(rel: &str, visible: &[String]) -> bool {
         return false;
     }
     !visible.iter().any(|v| v == ns)
+}
+
+/// The workspace-relative tree the sessions directory sits in, when it is
+/// one: `Some("sessions")` for the default `<workspace>/sessions`, and for a
+/// configured directory inside the workspace. `None` when the sessions live
+/// outside the workspace root — there is nothing under the root to filter,
+/// and [`stored_rel`] relates such paths by their tail instead.
+fn hidden_namespace_tree(root: &Path, sessions_dir: &Path) -> Option<String> {
+    let norm = |p: &Path| {
+        p.components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    let root = norm(root).trim_matches('/').to_string();
+    let dir = norm(sessions_dir).trim_matches('/').to_string();
+    let rest = dir.strip_prefix(&root)?.trim_start_matches('/');
+    if rest.is_empty() {
+        // The sessions directory *is* the workspace root: every hit would be
+        // a session, and filtering them all would empty every search.
+        return None;
+    }
+    Some(rest.to_string())
 }
 
 /// Resolve the optional `path` argument into the retrieve layer's
@@ -678,6 +770,7 @@ fn filter_and_render(
     results: &[sapphire_framework::workspace::FileSearchResult],
     root: &std::path::Path,
     visible: &[String],
+    sessions_tree: Option<&str>,
     score: bool,
     limit: usize,
 ) -> Vec<String> {
@@ -685,7 +778,7 @@ fn filter_and_render(
         .iter()
         .filter(|r| {
             let rel = stored_rel(&r.path, root).unwrap_or_else(|| r.path.clone());
-            !is_hidden_namespace_path(&rel, visible)
+            !is_hidden_namespace_path(&rel, visible, sessions_tree)
         })
         .take(limit)
         .map(|r| {
@@ -716,13 +809,19 @@ fn render_hit(path: &str, score: Option<f64>, snippet: &str) -> String {
 /// Full-text and semantic search across workspace files.
 pub struct WorkspaceSearchTool {
     state: Arc<WorkspaceState>,
+    /// Where this host keeps session JSONL, resolved by
+    /// `Config::resolved_sessions_dir`. The namespace filter has to know
+    /// it: a configured sessions directory away from `<workspace>/sessions`
+    /// would otherwise leave every session hit unfiltered.
+    sessions_dir: std::path::PathBuf,
     spec: ToolSpec,
 }
 
 impl WorkspaceSearchTool {
-    pub fn new(state: Arc<WorkspaceState>) -> Self {
+    pub fn new(state: Arc<WorkspaceState>, sessions_dir: std::path::PathBuf) -> Self {
         Self {
             state,
+            sessions_dir,
             spec: ToolSpec {
                 kind: ToolKind::Search,
                 group: Some(crate::config::ToolGroup::Fs),
@@ -782,6 +881,7 @@ impl Tool for WorkspaceSearchTool {
         // filter by them.
         let visible = visible_namespaces();
         let root = state.workspace.root.clone();
+        let sessions_tree = hidden_namespace_tree(&root, &self.sessions_dir);
         // Over-fetch, so filtering hidden hits out cannot cost the caller a
         // result they were owed. The retrieve layer applies `limit` to
         // files, and hidden files can sort ahead of visible ones, so the
@@ -802,7 +902,7 @@ impl Tool for WorkspaceSearchTool {
                 .search_similar(&vq)
                 .context("Vector similarity search failed")?;
 
-            let lines = filter_and_render(&results, &root, &visible, true, limit);
+            let lines = filter_and_render(&results, &root, &visible, sessions_tree.as_deref(), true, limit);
             if lines.is_empty() {
                 return Ok("No results found.".to_string());
             }
@@ -828,7 +928,7 @@ impl Tool for WorkspaceSearchTool {
         } else {
             "[fts]\n"
         };
-        let lines = filter_and_render(&results, &root, &visible, false, limit);
+        let lines = filter_and_render(&results, &root, &visible, sessions_tree.as_deref(), false, limit);
         if lines.is_empty() {
             return Ok("No results found.".to_string());
         }
@@ -1128,7 +1228,7 @@ mod tests {
         .unwrap();
         db.rebuild_fts().unwrap();
 
-        let tool = WorkspaceSearchTool::new(Arc::clone(&state));
+        let tool = WorkspaceSearchTool::new(Arc::clone(&state), root(&state).join("sessions"));
         // The excerpt is what makes a session hit usable: without it the
         // result is just a path the agent would have to read back.
         let out = tool
@@ -1184,7 +1284,7 @@ mod tests {
         .unwrap();
         db.rebuild_fts().unwrap();
 
-        let tool = WorkspaceSearchTool::new(Arc::clone(&state));
+        let tool = WorkspaceSearchTool::new(Arc::clone(&state), root(&state).join("sessions"));
         let global = tool
             .execute(&json!({"query": "quaple", "limit": 10}))
             .await
@@ -1226,7 +1326,7 @@ mod tests {
         }
         db.rebuild_fts().unwrap();
 
-        let tool = WorkspaceSearchTool::new(Arc::clone(&state));
+        let tool = WorkspaceSearchTool::new(Arc::clone(&state), root(&state).join("sessions"));
         // FTS returns one result per file, and the two hidden files sort
         // ahead of the visible ones, so `limit: 2` asks for exactly the
         // two that must be dropped. If a hidden hit consumed a slot the
@@ -1275,7 +1375,7 @@ mod tests {
             .unwrap();
         }
         db.rebuild_fts().unwrap();
-        let tool = WorkspaceSearchTool::new(Arc::clone(&state));
+        let tool = WorkspaceSearchTool::new(Arc::clone(&state), root(&state).join("sessions"));
         let out = scope_memory_namespace(chain(&["default"]), async {
             tool.execute(&json!({"query": "quaple", "path": "memory/", "limit": 10}))
                 .await
@@ -1307,14 +1407,27 @@ mod tests {
                 let rel = stored_rel(stored, root).unwrap();
                 assert_eq!(rel, "memory/mom/knowledge/secret.md", "{stored}");
                 assert!(
-                    is_hidden_namespace_path(&rel, &["default".to_string()]),
+                    is_hidden_namespace_path(&rel, &["default".to_string()], Some("sessions")),
                     "{rel}"
                 );
                 assert!(
-                    !is_hidden_namespace_path(&rel, &["mom".to_string()]),
+                    !is_hidden_namespace_path(&rel, &["mom".to_string()], Some("sessions")),
                     "{rel}"
                 );
             }
+            // The sessions tree is partitioned by the same rule, wherever it
+            // sits: a configured directory inside the workspace is named by
+            // its own tree, not by a hardcoded `sessions`.
+            assert!(is_hidden_namespace_path(
+                "data/sessions/mom/s.jsonl",
+                &["default".to_string()],
+                Some("data/sessions")
+            ));
+            assert!(!is_hidden_namespace_path(
+                "data/sessions/mom/s.jsonl",
+                &["mom".to_string()],
+                Some("data/sessions")
+            ));
             // Never hidden: a file directly under a tree (no namespace
             // segment), a dot-directory, and anything outside both trees.
             for rel in [
@@ -1323,20 +1436,83 @@ mod tests {
                 "sessions/x.jsonl",
                 "notes/memory/mom.md",
             ] {
-                assert!(!is_hidden_namespace_path(rel, &[]), "{rel}");
+                assert!(!is_hidden_namespace_path(rel, &[], Some("sessions")), "{rel}");
             }
             // And a namespace that is visible is never hidden, wherever it sits.
             assert!(!is_hidden_namespace_path(
                 "memory/mom/x.md",
-                &["mom".to_string()]
+                &["mom".to_string()],
+                Some("sessions")
             ));
         }
+    }
+
+    /// The sessions tree is not a constant: a `sessions_dir` configured
+    /// inside the workspace is the tree the filter partitions by, so session
+    /// hits in another namespace are dropped there too.
+    #[tokio::test]
+    async fn workspace_search_filters_a_configured_sessions_dir() {
+        let state = test_state();
+        let db = state.retrieve_db();
+        for (id, rel) in [
+            (1, "data/sessions/mom/s.jsonl"),
+            (2, "data/sessions/default/s.jsonl"),
+        ] {
+            db.upsert_document(&sapphire_framework::workspace::Document {
+                id,
+                body: "quaple".into(),
+                path: root(&state).join(rel).to_string_lossy().into_owned(),
+                kind: Default::default(),
+            })
+            .unwrap();
+        }
+        db.rebuild_fts().unwrap();
+        let tool = WorkspaceSearchTool::new(Arc::clone(&state), root(&state).join("data/sessions"));
+        let own = scope_memory_namespace(chain(&["default"]), async {
+            tool.execute(&json!({"query": "quaple", "limit": 10}))
+                .await
+                .unwrap()
+        })
+        .await;
+        assert!(own.contains(&rel_tail("data/sessions/default/s.jsonl")), "{own}");
+        assert!(!own.contains("mom"), "{own}");
+    }
+
+    /// A sessions directory configured outside the workspace root: its hits
+    /// are related by the root's tail, and filtered like any other.
+    #[test]
+    fn a_sessions_dir_outside_the_root_is_related_by_its_tail() {
+        let root = std::path::Path::new("/home/fum/ws");
+        // A sibling of the root whose name starts with the root's last
+        // segment (`/home/fum/ws-sessions`) is not a descendant of the
+        // workspace, so it stays unrelatable rather than being read as
+        // `ws-sessions/...`.
+        assert_eq!(
+            stored_rel("/home/fum/ws-sessions/mom/s.jsonl", root),
+            None
+        );
+        // A directory that merely shares a prefix with an earlier segment is
+        // not the root's parent, and stays unrelatable.
+        assert_eq!(stored_rel("/home/fumws/sessions/x.jsonl", root), None);
+        // The root itself relates to the empty path, not to `None`.
+        assert_eq!(stored_rel("/home/fum/ws", root).as_deref(), Some(""));
+        // The root's own tail is not a namespace path: `ws/...` is the root
+        // itself, not a directory inside it.
+        assert_eq!(stored_rel("/home/fum/ws/note.md", root).as_deref(), Some("note.md"));
+        assert_eq!(stored_rel("/elsewhere/note.md", root), None);
+        // And the tree the filter uses is `None` for an outside directory.
+        assert_eq!(hidden_namespace_tree(root, &std::path::PathBuf::from("/data/sessions")), None);
+        assert_eq!(
+            hidden_namespace_tree(root, &root.join("sessions")).as_deref(),
+            Some("sessions")
+        );
+        assert_eq!(hidden_namespace_tree(root, root).as_deref(), None);
     }
 
     #[tokio::test]
     async fn workspace_search_path_is_validated() {
         let state = test_state();
-        let tool = WorkspaceSearchTool::new(Arc::clone(&state));
+        let tool = WorkspaceSearchTool::new(Arc::clone(&state), root(&state).join("sessions"));
         for bad in [
             json!({"query": "x", "path": ""}),
             json!({"query": "x", "path": "../etc"}),
