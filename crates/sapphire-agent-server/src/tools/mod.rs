@@ -370,7 +370,10 @@ pub async fn default_tool_set(
             Box::new(DirWalkTool::new(Arc::clone(&state))),
             // Search reaches every file's path, so it needs the same
             // permission that reads them.
-            Box::new(WorkspaceSearchTool::new(Arc::clone(&state))),
+            Box::new(WorkspaceSearchTool::new(
+                Arc::clone(&state),
+                config.resolved_sessions_dir(&workspace_root),
+            )),
             Box::new(WorkspaceSyncTool::new(Arc::clone(&state))),
         ]);
     }
