@@ -164,14 +164,49 @@ pub fn window() -> Window {
     }
 }
 
-/// macOS composites a transparent window only post-multiplied; elsewhere
-/// the surface picks (and post-multiplied is often not on offer, which
-/// would fail the surface).
+/// The variables wgpu and bevy choose how to draw by.
+const BACKEND: &str = "WGPU_BACKEND";
+const PRESENTATION: &str = "WGPU_DX12_PRESENTATION_SYSTEM";
+
+/// Has the window drawn the one way that lets it be transparent on Windows:
+/// with DirectX 12 through DirectComposition. A Vulkan window there, and a
+/// plain DirectX one, is opaque, and black around the character. Bevy takes
+/// the second of these only from the environment. A person's own setting of
+/// either stands.
+///
+/// # Safety
+///
+/// As [`std::env::set_var`]: call it while no other thread runs.
+pub unsafe fn draw_through_composition() {
+    if !cfg!(windows) {
+        return;
+    }
+    for (name, value) in [(BACKEND, "dx12"), (PRESENTATION, "visual")] {
+        if std::env::var_os(name).is_none() {
+            // SAFETY: the caller's promise.
+            unsafe { std::env::set_var(name, value) };
+        }
+    }
+}
+
 fn composite_alpha_mode() -> CompositeAlphaMode {
-    if cfg!(target_os = "macos") {
-        CompositeAlphaMode::PostMultiplied
-    } else {
-        CompositeAlphaMode::Auto
+    let var = |name| std::env::var(name).unwrap_or_default();
+    alpha_mode_on(std::env::consts::OS, &var(BACKEND), &var(PRESENTATION))
+}
+
+/// macOS composites a transparent window only post-multiplied, and Windows
+/// only through DirectComposition, where left to itself the surface is
+/// opaque. Elsewhere the surface picks: a mode that is not on offer would
+/// fail it.
+fn alpha_mode_on(os: &str, backend: &str, presentation: &str) -> CompositeAlphaMode {
+    let composed = backend.eq_ignore_ascii_case("dx12")
+        && ["visual", "dxgifromvisual"]
+            .iter()
+            .any(|name| presentation.eq_ignore_ascii_case(name));
+    match os {
+        "macos" => CompositeAlphaMode::PostMultiplied,
+        "windows" if composed => CompositeAlphaMode::PreMultiplied,
+        _ => CompositeAlphaMode::Auto,
     }
 }
 
@@ -583,6 +618,20 @@ mod tests {
                 scale: 1.0,
             },
         ]
+    }
+
+    #[test]
+    fn the_alpha_mode_is_one_the_surface_offers() {
+        let on = alpha_mode_on;
+        assert_eq!(
+            on("windows", "dx12", "visual"),
+            CompositeAlphaMode::PreMultiplied
+        );
+        // A person who chose otherwise gets an opaque window, not a crash.
+        assert_eq!(on("windows", "vulkan", "visual"), CompositeAlphaMode::Auto);
+        assert_eq!(on("windows", "dx12", "hwnd"), CompositeAlphaMode::Auto);
+        assert_eq!(on("linux", "", ""), CompositeAlphaMode::Auto);
+        assert_eq!(on("macos", "", ""), CompositeAlphaMode::PostMultiplied);
     }
 
     #[test]

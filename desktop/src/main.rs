@@ -45,6 +45,8 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Some(command) => sapphire_agent_cli::run(cli.options, command, Edition::Desktop),
         None => {
+            // SAFETY: nothing has started a thread yet.
+            unsafe { companion_window::draw_through_composition() };
             window(cli.options.config);
             Ok(())
         }

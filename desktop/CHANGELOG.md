@@ -20,6 +20,12 @@ and predate any user-facing release of this binary.
   pictures. The agent's host needs a GPU for it.
 - The window connects again by itself when the agent restarts, to the same
   chat session.
+- The speech bubble and the message box keep still while the character
+  breathes and waves.
+
+### Fixed
+
+- On Windows the window is transparent around the character, not black.
 
 ## [0.16.1](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.16.0...v0.16.1) - 2026-12-25
 
