@@ -115,13 +115,9 @@ pub struct SkillTool {
     /// used to be a process-global override, which any test in the
     /// same process picked up whether or not it had asked for it.
     ///
-    /// `cfg_attr` so the tests that exercise the *real* no-editor path —
-    /// the one that goes through `host_dir_or_create` and therefore
-    /// through this field — can point it at a tempdir. Without it those
-    /// tests write into the developer's own skills directory, which is
-    /// both a side effect on someone's real machine and a race with
-    /// whatever else is installed there. `#[cfg(test)]` cannot be used
-    /// on a field, hence the attribute.
+    /// `cfg_attr` because only tests set it: production always builds
+    /// with `None` and takes `host_skills_dir()`, so the field would
+    /// otherwise read as dead outside `cfg(test)`.
     #[cfg_attr(test, allow(dead_code))]
     host_dir: Option<std::path::PathBuf>,
 }
@@ -3281,14 +3277,17 @@ mod tests {
         assert_eq!(tool_a.host_dir().unwrap(), a);
         assert_eq!(tool_b.host_dir().unwrap(), b);
         // And a third tool, built after both, still gets the real one
-        // rather than either of theirs.
-        let plain = SkillTool::new();
-        assert_ne!(
-            plain.host_dir(),
-            Some(a),
-            "a plain tool picked up another tool's directory"
-        );
-        assert_ne!(plain.host_dir(), Some(b));
+        // rather than either of theirs. Guarded on this host having a
+        // home directory: without one, `host_dir()` is `None` and the
+        // comparisons would pass without testing anything.
+        if let Some(real) = crate::skills::host_skills_dir() {
+            let plain = SkillTool::new();
+            assert_eq!(
+                plain.host_dir().as_ref(),
+                Some(&real),
+                "a plain tool picked up another tool's directory"
+            );
+        }
     }
 }
 #[cfg(test)]
@@ -3331,8 +3330,7 @@ mod host_path_real_tests {
             out.contains("Available skills") || out.contains("skills"),
             "got: {out}"
         );
-        // And nothing was written to the real skills directory: the
-        // tempdir is the only place this test could have created one.
+        // The tempdir is what got created.
         assert!(
             scratch.is_dir(),
             "the real path did not create the directory it resolved to"
