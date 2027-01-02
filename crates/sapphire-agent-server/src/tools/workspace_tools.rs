@@ -610,19 +610,24 @@ fn stored_rel(path: &str, root: &std::path::Path) -> Option<String> {
     // root's last segment is the one that carries that relationship. A
     // segment that merely shares a prefix with an earlier one (`/home/fum`
     // against `/home/fumws`) is not the same directory.
-    let tail: Vec<&str> = root.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    let tail: Vec<&str> = root
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
     if tail.is_empty() {
         return None;
     }
-    let parts: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
     if parts.len() <= tail.len() {
         return None;
     }
     let (head, rest) = parts.split_at(parts.len() - tail.len());
-    let matched = head
-        .iter()
-        .zip(tail.iter())
-        .all(|(p, t)| p.starts_with(t));
+    let matched = head.iter().zip(tail.iter()).all(|(p, t)| p.starts_with(t));
     if !matched {
         return None;
     }
@@ -654,11 +659,7 @@ fn visible_namespaces() -> Vec<String> {
 /// A path with no namespace segment — `memory/notes.md`, `sessions/x.jsonl`
 /// — is not partitioned and stays visible. So is anything outside the two
 /// trees, whatever it is called.
-fn is_hidden_namespace_path(
-    rel: &str,
-    visible: &[String],
-    sessions_tree: Option<&str>,
-) -> bool {
+fn is_hidden_namespace_path(rel: &str, visible: &[String], sessions_tree: Option<&str>) -> bool {
     // The sessions tree may be more than one segment (`data/sessions`), so
     // the remainder is whatever follows the tree, not just one segment.
     let partitioned = rel == MEMORY_TREE
@@ -902,7 +903,14 @@ impl Tool for WorkspaceSearchTool {
                 .search_similar(&vq)
                 .context("Vector similarity search failed")?;
 
-            let lines = filter_and_render(&results, &root, &visible, sessions_tree.as_deref(), true, limit);
+            let lines = filter_and_render(
+                &results,
+                &root,
+                &visible,
+                sessions_tree.as_deref(),
+                true,
+                limit,
+            );
             if lines.is_empty() {
                 return Ok("No results found.".to_string());
             }
@@ -928,7 +936,14 @@ impl Tool for WorkspaceSearchTool {
         } else {
             "[fts]\n"
         };
-        let lines = filter_and_render(&results, &root, &visible, sessions_tree.as_deref(), false, limit);
+        let lines = filter_and_render(
+            &results,
+            &root,
+            &visible,
+            sessions_tree.as_deref(),
+            false,
+            limit,
+        );
         if lines.is_empty() {
             return Ok("No results found.".to_string());
         }
@@ -1436,7 +1451,10 @@ mod tests {
                 "sessions/x.jsonl",
                 "notes/memory/mom.md",
             ] {
-                assert!(!is_hidden_namespace_path(rel, &[], Some("sessions")), "{rel}");
+                assert!(
+                    !is_hidden_namespace_path(rel, &[], Some("sessions")),
+                    "{rel}"
+                );
             }
             // And a namespace that is visible is never hidden, wherever it sits.
             assert!(!is_hidden_namespace_path(
@@ -1474,7 +1492,10 @@ mod tests {
                 .unwrap()
         })
         .await;
-        assert!(own.contains(&rel_tail("data/sessions/default/s.jsonl")), "{own}");
+        assert!(
+            own.contains(&rel_tail("data/sessions/default/s.jsonl")),
+            "{own}"
+        );
         assert!(!own.contains("mom"), "{own}");
     }
 
@@ -1487,10 +1508,7 @@ mod tests {
         // segment (`/home/fum/ws-sessions`) is not a descendant of the
         // workspace, so it stays unrelatable rather than being read as
         // `ws-sessions/...`.
-        assert_eq!(
-            stored_rel("/home/fum/ws-sessions/mom/s.jsonl", root),
-            None
-        );
+        assert_eq!(stored_rel("/home/fum/ws-sessions/mom/s.jsonl", root), None);
         // A directory that merely shares a prefix with an earlier segment is
         // not the root's parent, and stays unrelatable.
         assert_eq!(stored_rel("/home/fumws/sessions/x.jsonl", root), None);
@@ -1498,10 +1516,16 @@ mod tests {
         assert_eq!(stored_rel("/home/fum/ws", root).as_deref(), Some(""));
         // The root's own tail is not a namespace path: `ws/...` is the root
         // itself, not a directory inside it.
-        assert_eq!(stored_rel("/home/fum/ws/note.md", root).as_deref(), Some("note.md"));
+        assert_eq!(
+            stored_rel("/home/fum/ws/note.md", root).as_deref(),
+            Some("note.md")
+        );
         assert_eq!(stored_rel("/elsewhere/note.md", root), None);
         // And the tree the filter uses is `None` for an outside directory.
-        assert_eq!(hidden_namespace_tree(root, &std::path::PathBuf::from("/data/sessions")), None);
+        assert_eq!(
+            hidden_namespace_tree(root, &std::path::PathBuf::from("/data/sessions")),
+            None
+        );
         assert_eq!(
             hidden_namespace_tree(root, &root.join("sessions")).as_deref(),
             Some("sessions")
