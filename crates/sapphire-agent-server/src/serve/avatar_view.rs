@@ -557,4 +557,99 @@ mod tests {
         let error = client.view_open(&spec(200)).await.unwrap_err();
         assert!(format!("{error:#}").contains("no config"), "{error:#}");
     }
+
+    /// Starts the built `sapphire-agent` as worker: this crate cannot link
+    /// one.
+    struct Built {
+        agent: std::path::PathBuf,
+        exe: crate::avatar_hub::Exe,
+    }
+
+    impl crate::avatar_hub::Launch for Built {
+        fn launch(&self) -> std::io::Result<crate::avatar_hub::Link> {
+            self.exe.launch_from(&self.agent)
+        }
+    }
+
+    /// Whether a process still runs `agent`, a copy only this test has.
+    fn runs(agent: &std::path::Path) -> bool {
+        if cfg!(windows) {
+            // A running program cannot be deleted.
+            return agent.exists() && std::fs::remove_file(agent).is_err();
+        }
+        std::process::Command::new("pgrep")
+            .arg("-f")
+            .arg(agent)
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    /// `SAPPHIRE_TEST_AGENT` names a `sapphire-agent` built with the
+    /// `render` feature.
+    #[tokio::test]
+    #[ignore = "needs a GPU and SAPPHIRE_TEST_AGENT"]
+    async fn a_view_shows_the_avatar_through_the_real_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let avatar_dir = dir.path().join("avatar");
+        std::fs::create_dir(&avatar_dir).unwrap();
+        image::RgbaImage::from_pixel(40, 80, image::Rgba([200, 40, 40, 255]))
+            .save(avatar_dir.join("base.png"))
+            .unwrap();
+        std::fs::write(
+            avatar_dir.join("avatar.toml"),
+            "[sprite]\ndefault_pose = \"n\"\n[sprite.poses.n]\nbase = \"base.png\"\n",
+        )
+        .unwrap();
+        let built = std::env::var_os("SAPPHIRE_TEST_AGENT").expect("SAPPHIRE_TEST_AGENT");
+        let agent = dir
+            .path()
+            .join(format!("agent{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(built, &agent).unwrap();
+
+        let hub = AvatarHub::new(
+            Arc::new(Built {
+                agent: agent.clone(),
+                exe: crate::avatar_hub::Exe {
+                    avatar_dir: avatar_dir.clone(),
+                    allow_software: false,
+                },
+            }),
+            avatar_dir,
+        );
+        let endpoint = Endpoint::in_dir("avatar", dir.path().to_owned());
+        let router = register_at(
+            Router::new(),
+            Arc::new(OnceLock::from(hub)),
+            Agentless::default(),
+            Some(endpoint.clone()),
+        );
+        let client = ChatClient::from_client(connected_to(router).await);
+        let opened = client.view_open(&spec(200)).await.unwrap();
+        let mut stream = open_view_stream(&endpoint, &opened.token).await.unwrap();
+        let (rect, bytes) = timeout(Duration::from_secs(20), async {
+            loop {
+                match event(&mut stream).await.expect("the view ended") {
+                    (ViewEvent::Frame { rect, .. }, bytes) => break (rect, bytes),
+                    (ViewEvent::Unavailable { reason }, _) => panic!("{reason}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("no frame came");
+        assert!(rect[2] > 0 && rect[3] > 0, "{rect:?}");
+        assert!(!bytes.is_empty());
+        assert!(runs(&agent));
+
+        drop((client, stream));
+        let gone = async {
+            while runs(&agent) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        timeout(Duration::from_secs(10), gone)
+            .await
+            .expect("the worker is still there");
+    }
 }

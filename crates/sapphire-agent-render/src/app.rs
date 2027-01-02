@@ -267,6 +267,8 @@ fn plugins() -> PluginGroupBuilder {
         .add(bevy::light::LightPlugin)
         .add(bevy::render::pipelined_rendering::PipelinedRenderingPlugin)
         .add(bevy::core_pipeline::CorePipelinePlugin)
+        // `SpritePlugin` lays out text when the build has it, and needs this.
+        .add(bevy::text::TextPlugin)
         .add(bevy::sprite::SpritePlugin)
         .add(bevy::sprite_render::SpriteRenderPlugin)
         .add(bevy::gltf::GltfPlugin::default())

@@ -27,6 +27,9 @@ bevy = { version = "0.20", default-features = false, features = [
     "bevy_animation",
     "bevy_sprite",
     "bevy_sprite_render",
+    # Not used, but the desktop enables it, and `bevy_sprite` then wants the
+    # text plugin: on here too, so that the tests draw what the desktop does.
+    "bevy_text",
     "png",
     "jpeg",
     "multi_threaded",

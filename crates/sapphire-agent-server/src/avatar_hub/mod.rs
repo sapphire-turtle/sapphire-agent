@@ -11,6 +11,8 @@ pub(crate) mod fake;
 mod life;
 mod worker;
 
+#[cfg(test)]
+pub(crate) use worker::Link;
 pub(crate) use worker::{Exe, Launch};
 
 use std::collections::{BTreeMap, HashMap};

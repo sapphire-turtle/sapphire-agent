@@ -1,7 +1,7 @@
 //! Starting a render worker and talking to it.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::Context as _;
@@ -33,7 +33,13 @@ pub(crate) struct Exe {
 
 impl Launch for Exe {
     fn launch(&self) -> io::Result<Link> {
-        let mut command = tokio::process::Command::new(std::env::current_exe()?);
+        self.launch_from(&std::env::current_exe()?)
+    }
+}
+
+impl Exe {
+    pub(crate) fn launch_from(&self, agent: &Path) -> io::Result<Link> {
+        let mut command = tokio::process::Command::new(agent);
         command.arg("render-worker").arg(&self.avatar_dir);
         if self.allow_software {
             command.arg("--allow-software");
