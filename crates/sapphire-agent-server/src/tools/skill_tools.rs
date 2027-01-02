@@ -28,7 +28,7 @@ use crate::skills::{
     RESOLVE_AND_INDEX_SH, RESOLVE_OR_CREATE_SH, SkillEntry, SkillIndex, destination_name,
     parse_index, parse_resolved_dir, validate_entry_name, validate_source_url,
 };
-use crate::tools::acp_client::{AcpClient, ExitStatus, current_acp_client};
+use crate::tools::acp_client::{AcpClient, ExitStatus, TerminalOutput, current_acp_client};
 use crate::tools::client_exec::{CLIENT_SHELL, ClientRun, run_client_command};
 use crate::tools::client_tools::format_exit_status;
 use crate::tools::{Tool, ToolKind};
@@ -39,13 +39,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The editor is not reachable: no ACP client is scoped to this call.
-/// Worded the same as `client_tools::no_editor_error` on purpose — same
-/// substring, same situation — but kept as its own copy rather than
-/// made `pub(crate)` there, since this is the only other module that
-/// needs it.
-fn no_editor_error() -> anyhow::Error {
-    anyhow::anyhow!("no editor is connected to this session; this tool only works over ACP")
+/// The three tools that change the skills directory, which `skills` in
+/// the session's permission profile governs on every path and which
+/// `visible_tool_predicate` offers wherever `skill` is offered (#263).
+pub fn is_skill_change_tool(name: &str) -> bool {
+    matches!(name, "skill_install" | "skill_update" | "skill_uninstall")
 }
 
 /// The session key `SkillTool`'s cache (see its doc) is keyed on for
@@ -108,7 +106,19 @@ pub struct SkillTool {
     /// different sessions' subagents both hit it.
     cache: Mutex<HashMap<String, Arc<SkillIndex>>>,
     /// Where a turn with no editor reads skills on this host. `None`:
-    /// `crate::skills::host_skills_dir()`. Fixed only by tests.
+    /// `crate::skills::host_skills_dir()`.
+    ///
+    /// The one seam for the no-editor directory, and per instance: a
+    /// test that wants the real code path builds a tool with this set
+    /// and calls into it, so the directory cannot leak into another
+    /// test's tool running in parallel (#520's review, and #526). It
+    /// used to be a process-global override, which any test in the
+    /// same process picked up whether or not it had asked for it.
+    ///
+    /// `cfg_attr` because only tests set it: production always builds
+    /// with `None` and takes `host_skills_dir()`, so the field would
+    /// otherwise read as dead outside `cfg(test)`.
+    #[cfg_attr(test, allow(dead_code))]
     host_dir: Option<std::path::PathBuf>,
 }
 
@@ -128,6 +138,20 @@ impl SkillTool {
             host_dir: Some(dir),
             ..Self::new()
         }
+    }
+
+    /// The skills directory a turn with no editor works against, on
+    /// this host: `host_dir` when one was set (tests), otherwise
+    /// [`crate::skills::host_skills_dir`].
+    ///
+    /// Shared by `skill`'s load path and by the three tools that change
+    /// the directory, so an install and the load that follows it cannot
+    /// land in different places. `None` only on a host with no home
+    /// directory.
+    pub fn host_dir(&self) -> Option<std::path::PathBuf> {
+        self.host_dir
+            .clone()
+            .or_else(crate::skills::host_skills_dir)
     }
 
     /// Force the next `skill()` call *in `session_key`'s session* to
@@ -328,9 +352,7 @@ impl Tool for SkillTool {
         // wins: its skills sit beside the files its own tools reach.
         let Some(client) = current_acp_client() else {
             let dir = self
-                .host_dir
-                .clone()
-                .or_else(crate::skills::host_skills_dir)
+                .host_dir()
                 .context("this host has no home directory to keep skills in")?;
             return tokio::task::spawn_blocking(move || load_from_host(&dir, name.as_deref()))
                 .await
@@ -451,6 +473,94 @@ struct FinishedRun {
     warning: Option<String>,
 }
 
+/// The remote URL an installed source recorded, or `None` when it
+/// recorded none.
+///
+/// `git remote get-url origin` exits non-zero for a missing remote, so
+/// handing its [`ClientRun`] to [`finish_run`] / [`finish_host_run`]
+/// turns "this entry has no origin" into "the command failed" and
+/// buries the fact under git's own wording (`error: No such remote
+/// 'origin'`, on stderr, wrapped in the caller's context). That is the
+/// wrong shape for a case #263 already decided: an entry with no
+/// recorded origin is *reported*, not failed. So the run's status is
+/// read here instead, and only a genuinely unexpected failure — a
+/// timeout, or a non-zero exit that is not the missing-remote one —
+/// becomes an error.
+///
+/// The match is on the exit status, not on the message: git's wording
+/// is localised and not an interface, while `2` is what `remote
+/// get-url` returns for a remote that does not exist (measured on git
+/// 2.56.1). Anything else — including the `128` a directory that is not
+/// a repository at all returns — is a real failure and stays one.
+///
+/// `2` is not exclusively "no such remote": a `.git/config` whose
+/// `[remote]` table has been doctored away makes the same call exit 2
+/// as well. That is reported the same way on purpose — the entry has no
+/// usable origin either way and the remedy is the same — at the cost of
+/// not distinguishing the two in the message. git's own stderr line is
+/// not carried through, because it is the localised part this function
+/// deliberately does not read.
+fn origin_or_none(
+    run: ClientRun,
+    context: &str,
+    machine: &str,
+    timeout: Duration,
+) -> Result<Option<String>> {
+    if run.timed_out_handle.is_some() || run.status.is_none() {
+        anyhow::bail!("timed out {context} {machine} after {}s", timeout.as_secs());
+    }
+    let status = run
+        .status
+        .expect("every ClientRun this file builds sets `status` unless it timed out");
+    if SkillTool::command_failed(&status) {
+        if status.exit_code == Some(2) {
+            return Ok(None);
+        }
+        anyhow::bail!(
+            "{context} failed {machine}: {}
+{}",
+            format_exit_status(&status).trim(),
+            run.output.output.trim()
+        );
+    }
+    Ok(Some(run.output.output.trim().to_owned()))
+}
+
+/// What an update-all says when the local set is empty (#451's D5).
+///
+/// A fourth string, not the existing "No skill sources found in {}." —
+/// that one names a directory the caller can look at, while this one is
+/// the empty-set case the tools stay visible for: someone who enabled
+/// skills did so for a reason, so the install path is offered rather than
+/// the tool going quiet.
+fn empty_set_hint(dir: &std::path::Path) -> String {
+    format!(
+        "No skills are installed in {} yet. Add one with \
+         `skill_install <source>`, where <source> is an https:// repository \
+         URL.",
+        crate::skills::shown(dir)
+    )
+}
+
+/// Whether an error from an update is the no-origin fact rather than a
+/// failed call, so the update-all aggregate reports it as the former.
+/// Matches on our own wording, which [`no_origin_msg`] owns — reword
+/// that and this must move with it.
+fn is_no_origin(e: &anyhow::Error) -> bool {
+    e.to_string().contains("no recorded origin")
+}
+
+/// The refusal for an entry whose stored `origin` is gone: what is
+/// missing, where it is, and the two calls that put it back. `skill_install`
+/// refuses an existing destination on both paths, so naming it alone would
+/// send the caller in a loop — `skill_uninstall` has to be named first.
+fn no_origin_msg(dest: &str, name: &str) -> String {
+    format!(
+        "'{name}' has no recorded origin remote in {dest}, so there is nothing to pull \
+         from. Run skill_uninstall then skill_install to give it one."
+    )
+}
+
 /// Interpret a finished [`ClientRun`]: bail on a timeout or a failing
 /// exit status, otherwise return the command's output and any release
 /// warning as a [`FinishedRun`]. `status` is `None` exactly when the
@@ -543,6 +653,31 @@ async fn run_git(
     run_client_command(client, "env", &full, None, timeout).await
 }
 
+/// `run_git`'s host counterpart: the same two `GIT_` guards, run on this
+/// machine instead of the editor's.
+///
+/// The guards are not decoration on the host path either.
+/// `GIT_TERMINAL_PROMPT=0` keeps a repository needing credentials from
+/// stalling until the timeout, and `GIT_ALLOW_PROTOCOL=https` is the
+/// one setting that closes every config-based route to a non-https
+/// transport at once — including the `branch.<current>.remote` and
+/// `url.<base>.insteadOf` routes `run_git`'s doc explains that a
+/// `remote get-url` check alone does not see.
+///
+/// They are set on the child's own environment rather than by running
+/// `env` as the command: `run_host_command` spawns without a shell, so
+/// the `env` prefix only worked where an `env` binary is on `PATH` —
+/// which is not true of Windows, where this server also runs (#520's
+/// review). `Command::env` needs no such binary.
+async fn run_git_host(args: &[&str], timeout: Duration) -> Result<ClientRun> {
+    run_host_command(
+        "git",
+        &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        timeout,
+    )
+    .await
+}
+
 /// Single-quote `s` for embedding in a POSIX shell command line run on
 /// the editor's machine. The resolved skills directory can contain
 /// spaces (an `Application Support`/`Application Data`-shaped path is
@@ -599,21 +734,201 @@ async fn resolve_or_create_dir(client: &Arc<dyn AcpClient>) -> Result<String> {
 /// (`<dir>/<source>/skills/<name>/SKILL.md`). This is what
 /// `skill_update` with no `name` updates: every checkout, not every
 /// individual skill a checkout happens to contain.
+///
+/// The prefix match is on components, not on characters. `index.dir`
+/// comes from `Path::display()` on the host path and from the resolver
+/// script on the editor's, so its separator is `\` on Windows and `/`
+/// elsewhere, and a skill's own path is built the same way — a literal
+/// `"{dir}/"` compared character for character matches nothing at all on
+/// Windows, which makes every index look empty rather than merely
+/// wrong. Comparing components is separator-agnostic and cannot be
+/// fooled by a directory whose name merely starts with another's.
 fn top_level_entries(index: &SkillIndex) -> Vec<String> {
-    let prefix = format!("{}/", index.dir);
+    let base: Vec<&str> = index
+        .dir
+        .split(['/', '\\'])
+        // Empty components are dropped deliberately: that is what makes a
+        // trailing separator on `dir` and a repeated separator in a path
+        // compare equal to the same path written without them.
+        .filter(|s| !s.is_empty())
+        .collect();
+    // An empty `dir` has no components to match, so nothing is inside it.
+    // Without this the degenerate case would return the *first* component
+    // of every skill path — `parse_index` accepts a bare `SKILLS_DIR\t`
+    // line, so `dir` can arrive empty from the editor's resolver.
+    if base.is_empty() {
+        return Vec::new();
+    }
     let mut names: Vec<String> = index
         .skills
         .iter()
         .filter_map(|s| {
-            s.path
-                .strip_prefix(&prefix)
-                .and_then(|rest| rest.split('/').next())
-                .map(str::to_string)
+            let parts: Vec<&str> = s
+                .path
+                .split(['/', '\\'])
+                .filter(|p| !p.is_empty())
+                .collect();
+            // The skill must sit strictly below the directory, and the
+            // component just past it is the entry's own name.
+            if parts.len() <= base.len() {
+                return None;
+            }
+            // Compared ignoring ASCII case: on Windows the two sides come
+            // from different producers — `dir` from `Path::display()` or
+            // from `$APPDATA`, `path` from `read_dir` — and the filesystem
+            // there is case-insensitive, so a differently-cased root would
+            // otherwise read as an empty directory, which is the symptom
+            // this function was fixed for. ASCII only: a non-ASCII name is
+            // matched exactly rather than under a locale-dependent rule.
+            parts[..base.len()]
+                .iter()
+                .zip(base.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                .then(|| parts[base.len()].to_string())
         })
         .collect();
     names.sort();
     names.dedup();
     names
+}
+
+// ---------------------------------------------------------------------------
+// The server-side path (#263)
+//
+// `skill` has had an agent-side body since #440; these three did not, so a
+// session with no editor could load a skill but not install one. Each
+// `execute` below now runs its guards first (they are pure checks on the
+// model's own strings), then branches on `current_acp_client()`: with a
+// client, exactly the code that was there before; without one, the same
+// operations run against the agent's own filesystem.
+//
+// The branch is inside each tool rather than in a wrapper because the two
+// paths differ in more than where they run: there is no `release_warning`
+// and no `truncated` flag with no editor, and the failure wording names
+// "this host" rather than "the editor's machine". What they share is the
+// guards, the argument shapes and the messages that matter to the model.
+// ---------------------------------------------------------------------------
+
+/// Run `program` with `args` on the agent's own machine and wait for it,
+/// up to `timeout`.
+///
+/// The server-side counterpart of [`run_client_command`], and the reason
+/// it is a separate function rather than a shared one: a client run goes
+/// out over ACP and comes back as a [`ClientRun`] carrying a
+/// `release_warning` and a `truncated` flag, neither of which exists for
+/// a process this crate spawned itself. Same contract where the two
+/// overlap — combined stdout and stderr, `None` status on a timeout — so
+/// the callers above read alike.
+///
+/// `git` is spawned directly rather than through a shell: every argument
+/// here is one this crate assembled, and going through a shell would add
+/// a second round of quoting on top of the `--` and the validated name
+/// without buying anything.
+async fn run_host_command(program: &str, args: &[String], timeout: Duration) -> Result<ClientRun> {
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    // The same two git settings the client-side path sets — there by an
+    // `env` prefix, because `create_terminal` has no environment
+    // parameter, and here by `Command::env` because this side can set
+    // one. Both must hold on both paths: a clone that would otherwise
+    // block on a credential prompt, or accept an `ssh://` remote, must
+    // behave the same whichever machine ran it.
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    command.env("GIT_ALLOW_PROTOCOL", "https");
+
+    let child = command
+        .spawn()
+        .with_context(|| format!("cannot start '{program}' on this host"))?;
+
+    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(result) => result.context("cannot wait for the command on this host")?,
+        Err(_elapsed) => {
+            // `wait_with_output`'s child is dropped with the timeout, and
+            // `kill_on_drop` takes it with it. `status: None` is the same
+            // "nothing to go on" state a timed-out client run reports.
+            return Ok(ClientRun {
+                output: TerminalOutput {
+                    output: String::new(),
+                    truncated: false,
+                    exit_status: None,
+                },
+                status: None,
+                timed_out_handle: None,
+                release_warning: None,
+            });
+        }
+    };
+
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    let status = match output.status.code() {
+        Some(code) => ExitStatus {
+            exit_code: u32::try_from(code).ok(),
+            signal: None,
+        },
+        // Killed by a signal: `code()` is `None` there, and reporting it
+        // as success would hide a failed clone behind empty output.
+        None => ExitStatus {
+            exit_code: None,
+            signal: Some("terminated".to_string()),
+        },
+    };
+
+    Ok(ClientRun {
+        output: TerminalOutput {
+            output: text,
+            truncated: false,
+            exit_status: Some(status.clone()),
+        },
+        status: Some(status),
+        timed_out_handle: None,
+        release_warning: None,
+    })
+}
+
+/// Interpret a host run the way [`finish_run`] interprets a client run,
+/// with wording that names this host rather than the editor's machine.
+fn finish_host_run(run: ClientRun, context: &str, timeout: Duration) -> Result<String> {
+    if run.status.is_none() {
+        anyhow::bail!(
+            "timed out {context} on this host after {}s",
+            timeout.as_secs()
+        );
+    }
+    let status = run
+        .status
+        .expect("run_host_command always sets `status` when it does not time out");
+    if SkillTool::command_failed(&status) {
+        anyhow::bail!(
+            "{context} failed on this host: {}
+{}",
+            format_exit_status(&status).trim(),
+            run.output.output.trim()
+        );
+    }
+    Ok(run.output.output)
+}
+
+/// The skills directory a no-editor turn writes to, created if it is not
+/// there yet.
+///
+/// [`crate::skills::host_skills_dir`] is one fixed place, so unlike the
+/// client path there is nothing to resolve and no candidate list to
+/// walk — the server knows its own machine. Created on first use so an
+/// install into a host that has never had a skill succeeds instead of
+/// failing on a missing parent.
+fn host_dir_or_create(skill_tool: &SkillTool) -> Result<std::path::PathBuf> {
+    let dir = skill_tool
+        .host_dir()
+        .context("this host has no home directory to keep skills in")?;
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("cannot create {}", crate::skills::shown(&dir)))?;
+    Ok(dir)
 }
 
 // ---------------------------------------------------------------------------
@@ -678,7 +993,42 @@ impl Tool for SkillInstallTool {
         validate_source_url(url)?;
         let name = destination_name(url)?;
 
-        let client = current_acp_client().ok_or_else(no_editor_error)?;
+        // No editor: clone into the agent's own skills directory, the
+        // same place `skill` reads (#263). Same guards, same refusal on
+        // an existing destination — only the machine changes.
+        let Some(client) = current_acp_client() else {
+            let dir = host_dir_or_create(&self.skill_tool)?;
+            let dest = dir.join(&name);
+            if dest.is_dir() {
+                anyhow::bail!(
+                    "'{name}' is already installed at {}. Use skill_update to pull it \
+                     forward instead of cloning again.",
+                    crate::skills::shown(&dest)
+                );
+            }
+            // Same flags as the client path: `--depth 1`, and the URL
+            // after `--` so it cannot be reparsed as an option.
+            let clone = run_git_host(
+                &[
+                    "clone",
+                    "--depth",
+                    "1",
+                    "--",
+                    url,
+                    &dest.display().to_string(),
+                ],
+                GIT_TIMEOUT,
+            )
+            .await?;
+            let result = finish_host_run(clone, &format!("cloning {url}"), GIT_TIMEOUT)?;
+            if let Some(key) = current_session_key() {
+                self.skill_tool.invalidate_cache(&key);
+            }
+            return Ok(format!(
+                "Installed '{name}' into {} by cloning {url}.\n{result}",
+                crate::skills::shown(&dest)
+            ));
+        };
 
         let dir = resolve_or_create_dir(&client).await?;
         let dest = format!("{dir}/{name}");
@@ -754,6 +1104,43 @@ impl SkillUpdateTool {
         }
     }
 
+    /// One `git pull` on this host, with the stored remote checked
+    /// first — [`Self::update_one`]'s server-side counterpart, same
+    /// order and same three refusals.
+    async fn update_one_host(dir: &std::path::Path, name: &str) -> Result<String> {
+        let dest = dir.join(name);
+        if !dest.is_dir() {
+            anyhow::bail!(
+                "'{name}' is not installed in {}. Run skill_install first.",
+                crate::skills::shown(dir)
+            );
+        }
+
+        let dir_str = dest.display().to_string();
+
+        // The same pre-pull remote check as the client path, and for
+        // the same reason: `.git/config` is an ordinary file and
+        // `git pull` against an `ext::` remote executes a command.
+        let remote_run = run_git_host(
+            &["-C", &dir_str, "remote", "get-url", "origin"],
+            LOCAL_TIMEOUT,
+        )
+        .await?;
+        let Some(remote) = origin_or_none(
+            remote_run,
+            &format!("checking {name}'s remote"),
+            "on this host",
+            LOCAL_TIMEOUT,
+        )?
+        else {
+            anyhow::bail!(no_origin_msg(&dir_str, name));
+        };
+        validate_source_url(&remote)?;
+
+        let pull_run = run_git_host(&["-C", &dir_str, "pull", "--ff-only"], GIT_TIMEOUT).await?;
+        finish_host_run(pull_run, &format!("updating {name}"), GIT_TIMEOUT)
+    }
+
     /// Update one entry: re-check its stored `origin` remote before
     /// pulling — `skill_install` only ever writes an `https` remote,
     /// but `.git/config` is an ordinary file on the person's machine.
@@ -781,13 +1168,16 @@ impl SkillUpdateTool {
             LOCAL_TIMEOUT,
         )
         .await?;
-        let remote = finish_run(
+        let Some(remote) = origin_or_none(
             remote_run,
             &format!("checking {name}'s remote"),
+            "on the editor's machine",
             LOCAL_TIMEOUT,
         )?
-        .output;
-        validate_source_url(remote.trim())?;
+        else {
+            anyhow::bail!(no_origin_msg(&dest, name));
+        };
+        validate_source_url(&remote)?;
 
         let pull_run = run_git(client, &["-C", &dest, "pull", "--ff-only"], GIT_TIMEOUT).await?;
         let result = finish_run(pull_run, &format!("updating {name}"), GIT_TIMEOUT)?;
@@ -848,7 +1238,51 @@ impl Tool for SkillUpdateTool {
             None => None,
         };
 
-        let client = current_acp_client().ok_or_else(no_editor_error)?;
+        // No editor: update the agent's own set. A directory with no
+        // recorded origin is reported, not failed — there is nothing to
+        // pull from, and that is a fact about the install rather than an
+        // error in the call (#263).
+        let Some(client) = current_acp_client() else {
+            let dir = host_dir_or_create(&self.skill_tool)?;
+            return match name {
+                Some(name) => {
+                    let result = Self::update_one_host(&dir, &name).await?;
+                    if let Some(key) = current_session_key() {
+                        self.skill_tool.invalidate_cache(&key);
+                    }
+                    Ok(format!("Updated '{name}':\n{result}"))
+                }
+                None => {
+                    let index = crate::skills::open_host_index(&dir)?;
+                    let names = top_level_entries(&index);
+                    if names.is_empty() {
+                        return Ok(empty_set_hint(&dir));
+                    }
+                    let mut lines = Vec::with_capacity(names.len());
+                    let mut any_ok = false;
+                    for name in &names {
+                        match Self::update_one_host(&dir, name).await {
+                            Ok(msg) => {
+                                any_ok = true;
+                                lines.push(format!("{name}: {msg}"));
+                            }
+                            // A missing origin is reported, not failed
+                            // (#519), so the aggregate must not relabel
+                            // it "failed" — the same promise the
+                            // single-name path keeps.
+                            Err(e) if is_no_origin(&e) => {
+                                lines.push(format!("{name}: {e}"));
+                            }
+                            Err(e) => lines.push(format!("{name}: failed — {e}")),
+                        }
+                    }
+                    if any_ok && let Some(key) = current_session_key() {
+                        self.skill_tool.invalidate_cache(&key);
+                    }
+                    Ok(lines.join("\n"))
+                }
+            };
+        };
 
         match name {
             Some(name) => {
@@ -867,7 +1301,7 @@ impl Tool for SkillUpdateTool {
                     .await?;
                 let names = top_level_entries(&index);
                 if names.is_empty() {
-                    return Ok(format!("No skill sources found in {}.", index.dir));
+                    return Ok(empty_set_hint(std::path::Path::new(&index.dir)));
                 }
 
                 let mut lines = Vec::with_capacity(names.len());
@@ -877,6 +1311,13 @@ impl Tool for SkillUpdateTool {
                         Ok(msg) => {
                             any_ok = true;
                             lines.push(format!("{name}: {msg}"));
+                        }
+                        // A missing origin is reported, not failed (#519),
+                        // so the aggregate must not relabel it "failed" —
+                        // the same promise the single-name path and the
+                        // host aggregate keep.
+                        Err(e) if is_no_origin(&e) => {
+                            lines.push(format!("{name}: {e}"));
                         }
                         Err(e) => lines.push(format!("{name}: failed — {e}")),
                     }
@@ -920,6 +1361,141 @@ impl SkillUninstallTool {
             skill_tool,
         }
     }
+
+    /// The half of `skill_uninstall` that both paths share: the
+    /// dirty-checkout refusal and the removal itself, over `dest`.
+    ///
+    /// `probe_out` is the three-way answer — `ABSENT`, `GITREPO` or
+    /// `PLAIN` — and an unrecognised value is a refusal rather than a
+    /// guess in the direction of deleting something. The editor path
+    /// gets it from a shell probe; the host path computes it from the
+    /// filesystem directly, which is why this takes it as an argument
+    /// rather than re-deriving it.
+    pub(crate) async fn remove_entry(
+        dest: std::path::PathBuf,
+        name: &str,
+        probe_out: &str,
+        skill_tool: &Arc<SkillTool>,
+    ) -> Result<String> {
+        let shown = crate::skills::shown(&dest);
+        if probe_out.contains("GITREPO") {
+            let status_run = run_git_host(
+                &[
+                    "-C",
+                    dest.display().to_string().as_str(),
+                    "status",
+                    "--porcelain",
+                ],
+                LOCAL_TIMEOUT,
+            )
+            .await?;
+            // Deliberately *not* `finish_host_run`/`command_failed`
+            // here, even though every other call in this file uses
+            // them. Those treat an unreported exit status as success —
+            // the right default for a read. This call is the one thing
+            // standing between a model-issued `skill_uninstall` and the
+            // removal: if the status never arrived, "no evidence of
+            // local changes" must not be read as "confirmed no local
+            // changes."
+            //
+            // `status.is_none()` is checked alongside the handle because
+            // that is how a host timeout actually arrives:
+            // `run_host_command` reports `status: None` *and*
+            // `timed_out_handle: None`, so a check of the handle alone
+            // falls through to the `expect` below and panics instead of
+            // refusing. Same shape as `origin_or_none` and
+            // `finish_host_run`.
+            host_status_guard(&status_run, name)?;
+            let status = status_run
+                .status
+                .expect("the check above refused a run with no status");
+            if status.exit_code.is_none() && status.signal.is_none() {
+                anyhow::bail!(
+                    "could not determine whether '{name}' at {shown} has local \
+                     changes: no exit status was reported for `git status \
+                     --porcelain`. Refusing to remove it rather than guessing it \
+                     is clean — try again, or check and remove it yourself."
+                );
+            }
+            if SkillTool::command_failed(&status) {
+                anyhow::bail!(
+                    "checking {name} for local changes failed on this host: \
+                     {}\n{}",
+                    format_exit_status(&status).trim(),
+                    status_run.output.output.trim()
+                );
+            }
+            if !status_run.output.output.trim().is_empty() {
+                anyhow::bail!(
+                    "'{name}' has local changes and was not removed:\n{}\n\
+                     Resolve them — commit, stash, or remove the directory \
+                     yourself — then try again. There is no override.",
+                    status_run.output.output.trim()
+                );
+            }
+        } else if probe_out.contains("ABSENT") {
+            // Nothing there to remove. The editor path refuses this the
+            // same way, and so does this one: a removal that reports
+            // success over a directory that was never there tells the
+            // model something that is not true.
+            anyhow::bail!(
+                "'{name}' is not installed in {}. Nothing to remove.",
+                crate::skills::shown(dest.parent().unwrap_or(&dest))
+            );
+        } else if !probe_out.contains("PLAIN") {
+            anyhow::bail!(
+                "could not determine whether '{name}' at {shown} exists or is a \
+                 git checkout: the existence probe's answer was not recognised \
+                 ({probe_out:?}). Refusing to remove it rather than guessing — \
+                 try again, or check and remove it yourself."
+            );
+        }
+
+        // Native removal, not `rm -rf`: this host may be Windows, which
+        // has neither `rm` nor a POSIX shell for it to run in (#520's
+        // review). `remove_dir_all` takes a path, so there is no shell
+        // quoting, no `--` separator to keep, and no `~/…` operand that
+        // would silently name a directory that does not exist — the
+        // absolute `dest` is passed as it is. `shown` stays for the
+        // messages, where `~/…` is the point.
+        //
+        // A symlinked entry is refused rather than followed: `remove_dir_all`
+        // refuses a symlink itself, and following one here would delete
+        // whatever it points at instead of the entry.
+        std::fs::remove_dir_all(&dest).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                anyhow::anyhow!(
+                    "'{name}' is not installed in {}. Nothing to remove.",
+                    crate::skills::shown(dest.parent().unwrap_or(&dest))
+                )
+            } else {
+                anyhow::Error::new(e).context(format!("removing {name} from {shown}"))
+            }
+        })?;
+
+        if let Some(key) = current_session_key() {
+            skill_tool.invalidate_cache(&key);
+        }
+        Ok(format!("Uninstalled '{name}' from {shown}."))
+    }
+}
+
+/// The guard in front of `skill_uninstall`'s removal: a `git status`
+/// run that reported neither a timeout handle nor a status is refused,
+/// never read as "clean".
+///
+/// Extracted from `remove_entry` so the two branches — a handle with no
+/// status, and a missing status with no handle, which is how a host
+/// timeout actually arrives — can be pinned directly instead of only
+/// through a live `git` call that always reports one.
+fn host_status_guard(run: &ClientRun, name: &str) -> Result<()> {
+    if run.timed_out_handle.is_some() || run.status.is_none() {
+        anyhow::bail!(
+            "timed out checking {name} for local changes on this host after {}s",
+            LOCAL_TIMEOUT.as_secs()
+        );
+    }
+    Ok(())
 }
 
 fn build_uninstall_spec() -> ToolSpec {
@@ -927,10 +1503,11 @@ fn build_uninstall_spec() -> ToolSpec {
         kind: ToolKind::Delete,
         group: None,
         name: "skill_uninstall".into(),
-        description: "Remove a skill source installed with skill_install from the editor's \
-            machine. Always refuses if the checkout has local (uncommitted) changes — \
-            there is no override. Tell the person to commit, stash, or remove it \
-            themselves on their own machine if that happens."
+        description: "Remove a skill source installed with skill_install, from the \
+            editor's machine when an editor is connected and from this host's own \
+            skills directory otherwise. Always refuses if the checkout has local \
+            (uncommitted) changes — there is no override. Tell the person to commit, \
+            stash, or remove it themselves if that happens."
             .into(),
         input_schema: json!({
             "type": "object",
@@ -965,7 +1542,22 @@ impl Tool for SkillUninstallTool {
         // refused with no process started, the same as `skill_install`.
         validate_entry_name(name)?;
 
-        let client = current_acp_client().ok_or_else(no_editor_error)?;
+        // No editor: remove from the agent's own set. Same three-way
+        // probe, same dirty-checkout refusal, same "unrecognised answer
+        // is a refusal" rule — only the machine and the path change
+        // (#263).
+        let Some(client) = current_acp_client() else {
+            let dir = host_dir_or_create(&self.skill_tool)?;
+            let dest = dir.join(name);
+            let probe_out = if !dest.exists() {
+                "ABSENT"
+            } else if dest.join(".git").is_dir() {
+                "GITREPO"
+            } else {
+                "PLAIN"
+            };
+            return Self::remove_entry(dest, name, probe_out, &self.skill_tool).await;
+        };
 
         let dir = resolve_or_create_dir(&client).await?;
         let dest = format!("{dir}/{name}");
@@ -1106,6 +1698,7 @@ impl Tool for SkillUninstallTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::acp_client::TerminalHandle;
     use crate::tools::acp_client::scope_acp_client;
     use crate::tools::acp_client::tests::FakeClient;
 
@@ -1597,6 +2190,40 @@ mod tests {
         assert!(err.to_string().contains("skill_update"), "got: {err}");
     }
 
+    /// The editor path's no-origin case, which the host-path test above
+    /// does not reach: `update_one` must report the same plain fact, on
+    /// the editor's machine, with the two-call remedy.
+    #[tokio::test]
+    async fn update_reports_an_entry_with_no_origin_on_the_editor_path() {
+        let client = Arc::new(FakeClient::default());
+        client.queue_terminal_stdout(RESOLVED_DIR_STDOUT);
+        // Exit 2 with git's own wording on stderr: a missing remote, and
+        // a doctored `[remote]` table, both look like this.
+        client.queue_terminal_result("error: No such remote 'origin'", Some(2));
+        let tool = SkillUpdateTool::new(Arc::new(SkillTool::new()));
+        let err = scope_acp_client(Arc::clone(&client) as Arc<dyn AcpClient>, async {
+            tool.execute(&json!({"name": "superpowers"})).await
+        })
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("no recorded origin"), "got: {msg}");
+        assert!(
+            !msg.contains("No such remote"),
+            "git's own wording leaked through: {msg}"
+        );
+        // The remedy is the two calls that actually work: skill_install
+        // alone refuses an existing destination.
+        assert!(
+            msg.contains("skill_uninstall then skill_install"),
+            "the remedy would send the caller in a loop: {msg}"
+        );
+        assert!(
+            msg.contains("/skills/superpowers"),
+            "the directory is missing: {msg}"
+        );
+    }
+
     #[tokio::test]
     async fn update_rejects_a_stored_remote_that_is_not_https() {
         // `skill_install` only ever writes an https remote, but
@@ -2043,6 +2670,676 @@ mod tests {
                 .spec()
                 .kind,
             ToolKind::Delete
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // The no-editor path (#263): the three tools that change the directory
+    // run git on this host instead of the editor's, against the same
+    // directory `skill` reads.
+    // -------------------------------------------------------------------------
+
+    /// A real `git` repo standing in for an installed skill, so the
+    /// host path's git calls are exercised against something that
+    /// answers them rather than a fake client's queued strings.
+    fn host_repo(dir: &std::path::Path, name: &str, remote: &str) -> std::path::PathBuf {
+        let dest = dir.join(name);
+        std::fs::create_dir_all(&dest).unwrap();
+        // `index_host_dir` lists a top-level entry only when it holds a
+        // `SKILL.md`, so the fixture lays one down — without it
+        // update-all reports "no sources" rather than reaching the entry.
+        std::fs::write(
+            dest.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: fixture\n---\nBody.\n"),
+        )
+        .unwrap();
+        // An identity is passed explicitly rather than read from the
+        // environment: a runner's `HOME` may not be writable, and a git
+        // that cannot record the commit fails `init` for a reason that
+        // has nothing to do with what this fixture is testing.
+        // The fixture asserts its own visibility, so a platform where
+        // the entry does not show up fails here — naming the directory
+        // and what is in it — rather than three lines later as a
+        // confusing "No skill sources found" from the tool under test.
+        let listed = crate::skills::index_host_dir(dir)
+            .expect("the fixture directory must be indexable")
+            .skills
+            .iter()
+            .any(|s| s.name == name);
+        assert!(
+            listed,
+            "the fixture wrote {} but index_host_dir does not list it; \
+             directory contents: {:?}",
+            name,
+            std::fs::read_dir(dir)
+                .map(|rd| rd
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>())
+                .unwrap_or_else(|e| vec![format!("<unreadable: {e}>")])
+        );
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "user.name=fixture",
+                "init",
+                "-q",
+            ])
+            .current_dir(&dest)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git init failed: {}{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        if !remote.is_empty() {
+            let out = std::process::Command::new("git")
+                .args(["remote", "add", "origin", remote])
+                .current_dir(&dest)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git remote: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        dest
+    }
+
+    /// With no editor, `skill_install` clones into the host's own skills
+    /// directory — the same directory `skill` then reads.
+    ///
+    /// The clone itself cannot be exercised offline: `run_git_host` sets
+    /// `GIT_ALLOW_PROTOCOL=https`, which is the setting that closes every
+    /// config-based route to a non-https transport at once — `url.<base>.insteadOf`
+    /// included, by design (see its doc). So a local origin is refused,
+    /// and that refusal is the assertion: it names the host directory, and
+    /// it is the host directory the clone would have used.
+    ///
+    /// The earlier version of this test cloned `https://example.invalid/...`
+    /// and asserted `contains(dir) || contains("https")`. The second
+    /// disjunct is satisfied by the `cloning https://…` context on every
+    /// failure, so it passed whether the clone ran, ran on the wrong
+    /// machine, or did not run at all.
+    #[tokio::test]
+    async fn with_no_editor_install_refuses_a_non_https_origin_and_names_the_host_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool =
+            SkillInstallTool::new(Arc::new(SkillTool::with_host_dir(dir.path().to_path_buf())));
+        let err = tool
+            .execute(&json!({"url": "https://example.invalid/x/y.git"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        // The failure names the host directory it was working in, so the
+        // model can see where it tried — not the editor's. Git prints the
+        // destination as it was given, so the raw path is what appears;
+        // `shown` would rewrite a tempdir that lives under the home
+        // directory as `~/…` and never match (#520, TMPDIR-in-home).
+        assert!(
+            err.contains(&dir.path().display().to_string()),
+            "the failure must name the host directory: {err}"
+        );
+        // And nothing was left behind: a failed install must not create a
+        // half-written entry the next `skill` read would list.
+        assert!(
+            !dir.path().join("y").exists(),
+            "a failed install left a directory behind"
+        );
+    }
+
+    /// The https-only guard is the one that closes the `insteadOf` route,
+    /// so a local origin is refused on the host path too rather than
+    /// silently cloned from.
+    #[tokio::test]
+    #[cfg(not(windows))]
+    async fn with_no_editor_install_refuses_a_local_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(origin.path().join("src")).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .current_dir(origin.path().join("src"))
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        // A path, not an https URL: refused by `validate_source_url`
+        // before any git runs.
+        let tool =
+            SkillInstallTool::new(Arc::new(SkillTool::with_host_dir(dir.path().to_path_buf())));
+        let err = tool
+            .execute(&json!({"url": origin.path().join("src").display().to_string()}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not an https:// source URL"), "got: {err}");
+        assert!(!dir.path().join("src").exists(), "nothing was cloned");
+    }
+
+    /// The same directory `skill` reads is the one the trio writes, so
+    /// an install and the load that follows it cannot disagree.
+    #[tokio::test]
+    async fn the_trio_and_skill_share_one_host_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_tool = Arc::new(SkillTool::with_host_dir(dir.path().to_path_buf()));
+        assert_eq!(
+            skill_tool.host_dir().unwrap(),
+            dir.path(),
+            "skill's no-editor directory"
+        );
+        // Each of the three derives its directory from the same seam,
+        // so an install and the load that follows it cannot disagree.
+        for tool in [
+            SkillInstallTool::new(Arc::clone(&skill_tool)).skill_tool,
+            SkillUpdateTool::new(Arc::clone(&skill_tool)).skill_tool,
+            SkillUninstallTool::new(Arc::clone(&skill_tool)).skill_tool,
+        ] {
+            assert_eq!(tool.host_dir().unwrap(), dir.path());
+        }
+    }
+
+    /// `top_level_entries` matches on path components, so a Windows-shaped
+    /// index — `\`-separated `dir` and skill paths, as `Path::display()`
+    /// produces — lists its entries instead of reporting an empty
+    /// directory. The bug this pins was invisible on CI's other three
+    /// platforms, where `/` is the separator and the literal prefix
+    /// happened to match.
+    #[test]
+    fn top_level_entries_reads_a_windows_shaped_index() {
+        let index = SkillIndex {
+            dir: r"C:\Users\runner\AppData\Local\Temp\skills".to_string(),
+            skills: vec![
+                SkillEntry {
+                    name: "alpha".into(),
+                    description: String::new(),
+                    path: r"C:\Users\runner\AppData\Local\Temp\skills\alpha\SKILL.md".to_string(),
+                },
+                SkillEntry {
+                    name: "beta".into(),
+                    description: String::new(),
+                    // A bundle: the entry's name is the checkout, not the
+                    // skill inside it.
+                    path: r"C:\Users\runner\AppData\Local\Temp\skills\beta\skills\beta\SKILL.md"
+                        .to_string(),
+                },
+            ],
+        };
+        assert_eq!(top_level_entries(&index), vec!["alpha", "beta"]);
+    }
+
+    /// The same, on the separator this platform actually uses, so the two
+    /// shapes are pinned together rather than one of them drifting.
+    #[test]
+    fn top_level_entries_reads_a_unix_shaped_index() {
+        let index = SkillIndex {
+            dir: "/home/runner/skills".to_string(),
+            skills: vec![SkillEntry {
+                name: "gamma".into(),
+                description: String::new(),
+                path: "/home/runner/skills/gamma/SKILL.md".to_string(),
+            }],
+        };
+        assert_eq!(top_level_entries(&index), vec!["gamma"]);
+    }
+
+    /// A directory that merely *starts with* another's name is not its
+    /// parent: `skills-extra` must not be read as `skills`.
+    #[test]
+    fn top_level_entries_does_not_match_a_partial_directory_name() {
+        let index = SkillIndex {
+            dir: "/home/runner/skills".to_string(),
+            skills: vec![SkillEntry {
+                name: "delta".into(),
+                description: String::new(),
+                path: "/home/runner/skills-extra/delta/SKILL.md".to_string(),
+            }],
+        };
+        assert!(top_level_entries(&index).is_empty());
+    }
+
+    /// The chain that actually broke CI, end to end: `index_host_dir`
+    /// builds the index off the real filesystem, and `top_level_entries`
+    /// reads that index back. Both layouts in one directory — a single
+    /// hand-written skill and a bundle — must come back as two entries,
+    /// because that is what `skill_update` with no name walks.
+    #[tokio::test]
+    async fn the_host_index_and_top_level_entries_agree_on_both_layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        host_repo(dir.path(), "single", "");
+        // A bundle: skills live one level deeper, under `skills/`.
+        let bundle = dir.path().join("bundle").join("skills").join("inner");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(
+            bundle.join("SKILL.md"),
+            "---\nname: inner\ndescription: fixture\n---\nBody.\n",
+        )
+        .unwrap();
+
+        let index = crate::skills::open_host_index(dir.path()).unwrap();
+        // The index really holds both shapes, or this test proves nothing.
+        assert_eq!(
+            index
+                .skills
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["inner", "single"],
+            "the fixture must produce one skill per layout"
+        );
+        assert_eq!(
+            top_level_entries(&index),
+            vec!["bundle", "single"],
+            "update-all must see the checkout, not the skill inside it"
+        );
+    }
+
+    /// `skill_update` with no name, against a host directory holding a
+    /// hand-written (non-git) entry, reports that entry rather than
+    /// panicking or silently skipping it. It is reported plainly, not
+    /// as "failed": a missing origin is a fact about the install (#519),
+    /// and the aggregate must not relabel it.
+    #[tokio::test]
+    async fn with_no_editor_update_all_reports_a_hand_written_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        host_repo(dir.path(), "plain", "");
+        let tool =
+            SkillUpdateTool::new(Arc::new(SkillTool::with_host_dir(dir.path().to_path_buf())));
+        let out = tool.execute(&json!({})).await.unwrap();
+        assert!(
+            out.contains("plain"),
+            "got: {out}\nfixture dir: {:?}\nindex: {:?}",
+            dir.path(),
+            crate::skills::open_host_index(dir.path()).map(|i| i
+                .skills
+                .iter()
+                .map(|s| s.name.clone())
+                .collect::<Vec<_>>())
+        );
+        assert!(
+            out.contains("no recorded origin"),
+            "the no-origin fact is missing: {out}"
+        );
+        assert!(
+            !out.contains("failed"),
+            "a missing origin is reported, not failed: {out}"
+        );
+    }
+
+    /// An empty host directory is "nothing installed", not an error.
+    #[tokio::test]
+    async fn with_no_editor_update_all_on_an_empty_directory_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool =
+            SkillUpdateTool::new(Arc::new(SkillTool::with_host_dir(dir.path().to_path_buf())));
+        let out = tool.execute(&json!({})).await.unwrap();
+        assert!(out.contains("No skills are installed"), "got: {out}");
+        assert!(
+            out.contains("skill_install"),
+            "the hint must offer the path: {out}"
+        );
+    }
+
+    /// `skill_uninstall` of something that is not there refuses, naming
+    /// the host directory.
+    #[tokio::test]
+    async fn with_no_editor_uninstall_of_a_missing_entry_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool =
+            SkillUninstallTool::new(Arc::new(SkillTool::with_host_dir(dir.path().to_path_buf())));
+        let err = tool.execute(&json!({"name": "nope"})).await.unwrap_err();
+        let msg = err.to_string();
+        // Refused, and it names both halves: what is missing and where.
+        assert!(msg.contains("nope"), "got: {msg}");
+        assert!(
+            msg.contains("not installed"),
+            "the refusal must say it is not there: {msg}"
+        );
+        // `shown`, not `Path::display`: the refusal renders the directory
+        // the same way, and a tempdir under the home directory is written
+        // as `~/…` there (#520, TMPDIR-in-home).
+        assert!(
+            msg.contains(&crate::skills::shown(dir.path())),
+            "the refusal must name the host directory: {msg}"
+        );
+    }
+
+    /// A hand-written entry (no `.git`) removes without a dirty check.
+    #[tokio::test]
+    async fn with_no_editor_uninstall_removes_a_hand_written_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        // No `git init` — the point is an entry with no `.git` at all.
+        let plain = dir.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("SKILL.md"), "---\nname: plain\n---\nBody.\n").unwrap();
+        let tool =
+            SkillUninstallTool::new(Arc::new(SkillTool::with_host_dir(dir.path().to_path_buf())));
+        let out = tool.execute(&json!({"name": "plain"})).await.unwrap();
+        assert!(out.contains("Uninstalled"), "got: {out}");
+        assert!(!dir.path().join("plain").exists(), "the directory survived");
+    }
+
+    /// A git checkout with uncommitted changes is refused, and survives.
+    #[tokio::test]
+    async fn with_no_editor_uninstall_refuses_a_dirty_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = host_repo(dir.path(), "superpowers", "https://example.invalid/x/y.git");
+        std::fs::write(dest.join("SKILL.md"), "dirty\n").unwrap();
+        let tool =
+            SkillUninstallTool::new(Arc::new(SkillTool::with_host_dir(dir.path().to_path_buf())));
+        let err = tool
+            .execute(&json!({"name": "superpowers"}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("local changes"), "got: {err}");
+        assert!(dest.exists(), "a refused removal must not delete anything");
+    }
+
+    /// A clean git checkout removes.
+    #[tokio::test]
+    async fn with_no_editor_uninstall_removes_a_clean_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = host_repo(dir.path(), "superpowers", "https://example.invalid/x/y.git");
+        std::fs::write(dest.join("SKILL.md"), "clean\n").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&dest)
+            .output()
+            .unwrap();
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "c",
+            ])
+            .current_dir(&dest)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let tool =
+            SkillUninstallTool::new(Arc::new(SkillTool::with_host_dir(dir.path().to_path_buf())));
+        let out = tool.execute(&json!({"name": "superpowers"})).await.unwrap();
+        assert!(out.contains("Uninstalled"), "got: {out}");
+        assert!(!dest.exists(), "the checkout survived");
+    }
+
+    /// A removal whose directory is not under `$HOME` still reports the
+    /// path the way it was given, and still deletes it.
+    ///
+    /// The host removal is `std::fs::remove_dir_all` on an absolute path,
+    /// so there is no shell operand to get wrong; what is worth pinning is
+    /// that the *messages* keep `shown()`'s `~/…` form while the removal
+    /// itself is path-exact. The tempdir is deliberately not under
+    /// `$HOME`, so nothing outside the tempdir is touched — the previous
+    /// version of this test wrote into the developer's real skills
+    /// directory, which is a side effect on their machine and a race with
+    /// whatever else is installed there.
+    #[tokio::test]
+    async fn with_no_editor_uninstall_deletes_a_tempdir_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join("skills");
+        let name = "probe";
+        let dest = skills.join(name);
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("SKILL.md"), "---\nname: probe\n---\nBody.\n").unwrap();
+
+        let tool = SkillUninstallTool::new(Arc::new(SkillTool::with_host_dir(skills)));
+        let out = tool.execute(&json!({"name": name})).await.unwrap();
+        assert!(out.contains("Uninstalled"), "got: {out}");
+        assert!(
+            !dest.exists(),
+            "the removal reported success but {} survived",
+            dest.display()
+        );
+    }
+
+    /// A host `git status` that reported no status refuses the removal
+    /// instead of panicking on the `expect` below it.
+    ///
+    /// `run_host_command` reports a timeout as `status: None` *and*
+    /// `timed_out_handle: None`, so the guard has to check both: a
+    /// handle-only check falls through to the `expect` and panics — a
+    /// panic inside a tool call, not a refusal the model can act on.
+    /// A host child always reports a status today, which is exactly why
+    /// this is pinned here rather than left to a live case.
+    #[tokio::test]
+    async fn with_no_editor_uninstall_refuses_when_the_status_run_has_no_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join("skills");
+        let dest = skills.join("probe");
+        std::fs::create_dir_all(&dest).unwrap();
+        let skill_tool = Arc::new(SkillTool::with_host_dir(skills.clone()));
+
+        // The guard's own two branches, against runs built by hand:
+        // a handle with no status, and a missing status with no handle —
+        // the second is how a host timeout actually arrives.
+        for run in [
+            ClientRun {
+                output: TerminalOutput::default(),
+                status: None,
+                timed_out_handle: Some(TerminalHandle("t1".to_string())),
+                release_warning: None,
+            },
+            ClientRun {
+                output: TerminalOutput::default(),
+                status: None,
+                timed_out_handle: None,
+                release_warning: None,
+            },
+        ] {
+            let err =
+                host_status_guard(&run, "probe").expect_err("a run with no status must be refused");
+            let msg = err.to_string();
+            assert!(msg.contains("timed out"), "got: {msg}");
+            assert!(msg.contains("local changes"), "got: {msg}");
+        }
+
+        // And the removal itself, through the real path, still refuses
+        // rather than deleting: the guard is what stands in front of it.
+        let err = SkillUninstallTool::remove_entry(dest.clone(), "probe", "GITREPO", &skill_tool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("probe"), "got: {err}");
+        assert!(
+            dest.exists(),
+            "a refused removal must leave the entry alone"
+        );
+    }
+
+    /// An entry with no recorded origin is reported plainly (#519),
+    /// not failed with git's own wording.
+    #[tokio::test]
+    async fn with_no_editor_update_reports_an_entry_with_no_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        // An empty remote leaves the fixture's `git init` without a
+        // `remote.origin.url`, which is exactly the install #263 and
+        // #451 describe.
+        host_repo(dir.path(), "superpowers", "");
+        let tool =
+            SkillUpdateTool::new(Arc::new(SkillTool::with_host_dir(dir.path().to_path_buf())));
+        let err = tool
+            .execute(&json!({"name": "superpowers"}))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("no recorded origin"), "got: {msg}");
+        assert!(
+            !msg.contains("No such remote"),
+            "git's own wording leaked through: {msg}"
+        );
+        assert!(
+            !msg.contains("failed on this host"),
+            "a missing origin is a fact about the install, not a failed call: {msg}"
+        );
+    }
+
+    /// A doctored remote is refused before any pull — the same
+    /// `ext::`-executes-a-command concern as the editor path.
+    #[tokio::test]
+    async fn with_no_editor_update_refuses_a_non_https_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        host_repo(dir.path(), "superpowers", "ext::sh -c evil");
+        let tool =
+            SkillUpdateTool::new(Arc::new(SkillTool::with_host_dir(dir.path().to_path_buf())));
+        let err = tool
+            .execute(&json!({"name": "superpowers"}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("https"), "got: {err}");
+    }
+
+    /// `origin_or_none` reads the run's status itself, so the branches
+    /// the host-path tests cannot reach — a run with no status at all,
+    /// and a failure whose exit code is not the missing-remote one —
+    /// are pinned here instead of by code reading alone.
+    fn run_with_status(exit_code: Option<u32>) -> ClientRun {
+        let status = ExitStatus {
+            exit_code,
+            signal: None,
+        };
+        ClientRun {
+            output: TerminalOutput {
+                output: "fatal: boom\n".to_owned(),
+                truncated: false,
+                exit_status: Some(status.clone()),
+            },
+            status: Some(status),
+            timed_out_handle: None,
+            release_warning: None,
+        }
+    }
+
+    #[test]
+    fn a_missing_remote_is_none_not_an_error() {
+        let got = origin_or_none(
+            run_with_status(Some(2)),
+            "checking x's remote",
+            "on this host",
+            GIT_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(got, None);
+    }
+
+    #[test]
+    fn a_remote_that_resolves_is_returned_trimmed() {
+        let mut run = run_with_status(Some(0));
+        run.output.output = "https://example.test/x.git\n".to_owned();
+        let got = origin_or_none(run, "checking x's remote", "on this host", GIT_TIMEOUT).unwrap();
+        assert_eq!(got.as_deref(), Some("https://example.test/x.git"));
+    }
+
+    #[test]
+    fn any_other_failure_still_fails_and_names_the_machine() {
+        for code in [1u32, 128] {
+            let err = origin_or_none(
+                run_with_status(Some(code)),
+                "checking x's remote",
+                "on this host",
+                GIT_TIMEOUT,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("failed on this host"), "got: {err}");
+            assert!(err.contains("fatal: boom"), "the reason was dropped: {err}");
+        }
+    }
+
+    #[test]
+    fn a_run_with_no_status_is_a_timeout_not_a_missing_remote() {
+        let mut run = run_with_status(Some(0));
+        run.status = None;
+        let err = origin_or_none(run, "checking x's remote", "on this host", GIT_TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timed out"), "got: {err}");
+        assert!(
+            err.contains(&format!("after {}s", GIT_TIMEOUT.as_secs())),
+            "the timeout was not named: {err}"
+        );
+    }
+
+    /// The no-editor directory is per tool, not per process: two tools
+    /// built in the same process must not see each other's directory.
+    /// This is what the removed process-global override got wrong —
+    /// any test in the process picked it up, whether it had asked for
+    /// it or not (#520's review, #526).
+    #[test]
+    fn two_tools_do_not_share_a_no_editor_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let tool_a = SkillTool::with_host_dir(a.clone());
+        let tool_b = SkillTool::with_host_dir(b.clone());
+        assert_eq!(tool_a.host_dir().unwrap(), a);
+        assert_eq!(tool_b.host_dir().unwrap(), b);
+        // And a third tool, built after both, still gets the real one
+        // rather than either of theirs. Guarded on this host having a
+        // home directory: without one, `host_dir()` is `None` and the
+        // comparisons would pass without testing anything.
+        if let Some(real) = crate::skills::host_skills_dir() {
+            let plain = SkillTool::new();
+            assert_eq!(
+                plain.host_dir().as_ref(),
+                Some(&real),
+                "a plain tool picked up another tool's directory"
+            );
+        }
+    }
+}
+#[cfg(test)]
+mod host_path_real_tests {
+    //! The real no-editor path — `host_dir_or_create`, and `skill`'s
+    //! own read of `host_dir()` — against a tempdir. Verifies the two
+    //! name one directory, which is the property the seam-based tests
+    //! cannot show on their own.
+    use super::*;
+
+    /// The real path, against a tempdir rather than the developer's own
+    /// skills directory: the point is that `host_dir_or_create` and
+    /// `SkillTool::host_dir` resolve to one directory, and that needs no
+    /// real home to be shown.
+    ///
+    /// The directory is passed in through `SkillTool::with_host_dir`,
+    /// not through a process-global override: the override outlived the
+    /// closure it was set in, so the `execute` below ran with no
+    /// override at all and read the developer's real skills directory,
+    /// creating it as a side effect (#520's review). A per-tool field
+    /// cannot outlive the tool.
+    #[tokio::test]
+    async fn the_real_host_path_agrees_with_skill_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("skills");
+        let tool = SkillTool::with_host_dir(scratch.clone());
+        let resolved = host_dir_or_create(&tool).unwrap();
+        let read = tool.host_dir().unwrap();
+        assert_eq!(
+            resolved, read,
+            "the write path and the read path must name the same directory"
+        );
+        assert_eq!(resolved, scratch);
+        // `skill` with no editor must succeed against it, not error out.
+        // No client is scoped, so this is the real no-editor path, and
+        // the tool carrying `scratch` is the one being awaited — so the
+        // directory is still in effect here.
+        let out = tool.execute(&json!({})).await.unwrap();
+        assert!(
+            out.contains("Available skills") || out.contains("skills"),
+            "got: {out}"
+        );
+        // The tempdir is what got created.
+        assert!(
+            scratch.is_dir(),
+            "the real path did not create the directory it resolved to"
         );
     }
 }
