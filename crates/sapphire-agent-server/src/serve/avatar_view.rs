@@ -630,7 +630,8 @@ mod tests {
         let (rect, bytes) = timeout(Duration::from_secs(20), async {
             loop {
                 match event(&mut stream).await.expect("the view ended") {
-                    (ViewEvent::Frame { rect, .. }, bytes) => break (rect, bytes),
+                    // Empty until the character is loaded.
+                    (ViewEvent::Frame { rect, .. }, bytes) if rect[2] > 0 => break (rect, bytes),
                     (ViewEvent::Unavailable { reason }, _) => panic!("{reason}"),
                     _ => {}
                 }
@@ -638,7 +639,7 @@ mod tests {
         })
         .await
         .expect("no frame came");
-        assert!(rect[2] > 0 && rect[3] > 0, "{rect:?}");
+        assert!(rect[3] > 0, "{rect:?}");
         assert!(!bytes.is_empty());
         assert!(runs(&agent));
 

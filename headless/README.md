@@ -22,6 +22,21 @@ Either installs the `sapphire-agent` binary. Versions after 0.16 are not on crat
 commands; install only one of the two. Up to 0.11 this edition was published as the
 `sapphire-agent` crate.
 
+## Drawing the character
+
+The agent draws the character that the desktop app shows, from the workspace's `avatar/` folder,
+and needs a GPU for it. A host without one, or without a desktop environment, runs the agent as
+usual; only the character is missing. `[avatar_render]` in the config turns drawing off
+(`enabled = false`) or allows the CPU for it (`allow_software = true`, slow). To leave the drawing
+code out, build with `--no-default-features`.
+
+To check an avatar without the desktop app, have each of its expressions and actions written as
+a PNG:
+
+```sh
+sapphire-agent render-worker <workspace>/avatar --snapshot <folder>
+```
+
 See the [repository's README](https://github.com/sapphire-turtle/sapphire-agent#readme) for
 configuration and usage.
 

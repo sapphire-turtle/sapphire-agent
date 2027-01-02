@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The agent draws the character in the workspace's `avatar/` folder, as a 3D (VRM) model, an
+  ayatsuri_2d puppet or still images, in a process of its own that runs while the desktop
+  app shows it. It needs a GPU; without one everything else runs as usual.
+  `[avatar_render]` turns it off, or allows drawing on the CPU.
+
 ### Changed
 
 - The headless edition is no longer published to crates.io: install it with the install

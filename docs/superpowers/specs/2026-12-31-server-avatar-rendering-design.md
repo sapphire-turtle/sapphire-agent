@@ -176,8 +176,8 @@ loads the model once.
    `allow_software = true`.
 4. It is stopped 60 seconds after the last view closes.
 5. After a crash it restarts after 1, 5, then 30 seconds, and the views are recreated.
-   Three crashes in 5 minutes and the server gives up; the next request after 10 minutes,
-   or after `avatar/` changes, tries again.
+   Three crashes in 5 minutes and the server gives up for 10 minutes, or until `avatar/`
+   changes; then it tries again by itself if a view is open.
 6. A worker silent for 10 seconds is killed and treated as crashed.
 7. When the server exits, stdin closes and the worker exits.
 
@@ -278,9 +278,25 @@ The simple face is eyes and a mouth drawn as shapes, with blinking and three-lev
   - `sapphire-agent.avatar.view_close`
 - Frames travel over a local socket of their own (a named pipe on Windows). A 600×900
   transparent picture at 30 fps is about 65 MB/s, too much for base64 in JSON-RPC.
-- Each frame says where it sits in the window. The client uses that as `AvatarBounds`.
+- Each frame says which size of view it was drawn for and where in it it sits. The client
+  uses that as `AvatarBounds`, and keeps the shape of a frame drawn before a resize.
 - `RendererError` and the placeholder stay, and show the server's `unavailable` reason.
-- When the socket closes, its view closes. The client opens a new one.
+- A view that could not load the changed avatar says why (`loaded.problem`) while the old
+  picture stays. The Character page shows it, beside the section it is about.
+- When the socket closes, its view closes. The client opens a new one after 1, 2, then every
+  5 s, and keeps the last picture for 3 s. Its chat connects again the same way, to the
+  session it had.
+- The client asks for changes at most 10 times a second, and never when nothing changed.
+- While the character loads again, its empty frames do not replace the picture from before.
+- On Windows the window is drawn with DirectX 12 through DirectComposition: a Vulkan window
+  is opaque there. This is the window only; the worker takes what backend it finds.
+- The bubble and the input box ignore movements of the picture's bounds under 5 % of the
+  character's height, and stand on the window's middle.
+
+Measured 2027-01-02 on a Radeon 610M (integrated, 12 threads), release build, 600×900 at
+30 fps, `default-chibi` standing, for a minute: worker 43 % of one core, 20 % GPU, 879 MB;
+server 0.6 %, 94 MB; window 19 % of one core, 3 % GPU, 505 MB. 30 fps reached the screen.
+A killed worker was back in 1.8 s, a restarted server's picture in 5.7 s.
 
 The Character page gains a 2D puppet section (the `.aom`, idle, actions) beside the 3D one.
 
