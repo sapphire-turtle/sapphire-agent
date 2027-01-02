@@ -3196,6 +3196,24 @@ mod tests {
         assert!(is_no_origin(&wrapped), "a wrapped NoOriginError must count");
         // And an unrelated failure must not be mistaken for it.
         assert!(!is_no_origin(&anyhow::anyhow!("pull failed: exit 128")));
+        // The coupling this refactor removes, pinned: an error whose
+        // *wording* carries none of the marker's phrases still counts,
+        // because the fact is in the chain. Under the old
+        // `to_string().contains("no recorded origin")` this returned
+        // false, so this case is what fails on a reversion.
+        let reworded = anyhow::Error::new(NoOriginError {
+            dest: "/ws/skills/x".to_owned(),
+            name: "x".to_owned(),
+        })
+        .context("the remote is not there any more");
+        assert!(
+            !reworded.to_string().contains("no recorded origin"),
+            "the fixture must not carry the marker's own wording"
+        );
+        assert!(
+            is_no_origin(&reworded),
+            "the fact must survive a wording that never says it"
+        );
     }
 
     /// An entry with no recorded origin is reported plainly (#519),
