@@ -106,25 +106,25 @@ pub struct SkillTool {
     /// different sessions' subagents both hit it.
     cache: Mutex<HashMap<String, Arc<SkillIndex>>>,
     /// Where a turn with no editor reads skills on this host. `None`:
-    /// `crate::skills::host_skills_dir()`. Fixed only by tests.
+    /// `crate::skills::host_skills_dir()`.
+    ///
+    /// The one seam for the no-editor directory, and per instance: a
+    /// test that wants the real code path builds a tool with this set
+    /// and calls into it, so the directory cannot leak into another
+    /// test's tool running in parallel (#520's review, and #526). It
+    /// used to be a process-global override, which any test in the
+    /// same process picked up whether or not it had asked for it.
     ///
     /// `cfg_attr` so the tests that exercise the *real* no-editor path —
     /// the one that goes through `host_dir_or_create` and therefore
     /// through this field — can point it at a tempdir. Without it those
     /// tests write into the developer's own skills directory, which is
     /// both a side effect on someone's real machine and a race with
-    /// whatever else is installed there (#520's review). `#[cfg(test)]`
-    /// cannot be used on a field, hence the attribute.
+    /// whatever else is installed there. `#[cfg(test)]` cannot be used
+    /// on a field, hence the attribute.
     #[cfg_attr(test, allow(dead_code))]
     host_dir: Option<std::path::PathBuf>,
 }
-
-/// The no-editor skills directory the real-path tests have pointed
-/// [`SkillTool::host_dir`] at, or `None` for the real one. See
-/// [`SkillTool::with_host_dir_scoped`].
-#[cfg(test)]
-static HOST_DIR_OVERRIDE: std::sync::Mutex<Option<std::path::PathBuf>> =
-    std::sync::Mutex::new(None);
 
 impl SkillTool {
     pub fn new() -> Self {
@@ -153,37 +153,9 @@ impl SkillTool {
     /// land in different places. `None` only on a host with no home
     /// directory.
     pub fn host_dir(&self) -> Option<std::path::PathBuf> {
-        #[cfg(test)]
-        if let Some(dir) = HOST_DIR_OVERRIDE.lock().unwrap().clone() {
-            return Some(dir);
-        }
         self.host_dir
             .clone()
             .or_else(crate::skills::host_skills_dir)
-    }
-
-    /// Point the real no-editor path at `dir` for the duration of `f`,
-    /// and restore the previous value afterwards.
-    ///
-    /// For the tests that must go through `host_dir_or_create` rather
-    /// than a hand-built tool: they want the real code path, not a
-    /// fake directory, and the real code path resolves through
-    /// [`Self::host_dir`]. The guard restores on every exit path,
-    /// including a panic, so one failing assertion cannot leave the
-    /// process pointed at a deleted tempdir.
-    #[cfg(test)]
-    pub fn with_host_dir_scoped<R>(dir: std::path::PathBuf, f: impl FnOnce() -> R) -> R {
-        struct Guard(Option<Option<std::path::PathBuf>>);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                if let Some(previous) = self.0.take() {
-                    HOST_DIR_OVERRIDE.lock().unwrap().clone_from(&previous);
-                }
-            }
-        }
-        let _guard = Guard(Some(HOST_DIR_OVERRIDE.lock().unwrap().clone()));
-        *HOST_DIR_OVERRIDE.lock().unwrap() = Some(dir);
-        f()
     }
 
     /// Force the next `skill()` call *in `session_key`'s session* to
@@ -3293,47 +3265,77 @@ mod tests {
             "the timeout was not named: {err}"
         );
     }
-}
 
+    /// The no-editor directory is per tool, not per process: two tools
+    /// built in the same process must not see each other's directory.
+    /// This is what the removed process-global override got wrong —
+    /// any test in the process picked it up, whether it had asked for
+    /// it or not (#520's review, #526).
+    #[test]
+    fn two_tools_do_not_share_a_no_editor_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let tool_a = SkillTool::with_host_dir(a.clone());
+        let tool_b = SkillTool::with_host_dir(b.clone());
+        assert_eq!(tool_a.host_dir().unwrap(), a);
+        assert_eq!(tool_b.host_dir().unwrap(), b);
+        // And a third tool, built after both, still gets the real one
+        // rather than either of theirs.
+        let plain = SkillTool::new();
+        assert_ne!(
+            plain.host_dir(),
+            Some(a),
+            "a plain tool picked up another tool's directory"
+        );
+        assert_ne!(plain.host_dir(), Some(b));
+    }
+}
 #[cfg(test)]
 mod host_path_real_tests {
-    //! The real no-editor path, against this host's actual skills
-    //! directory — no seam. Verifies that `host_dir_or_create` and the
-    //! `SkillTool` read seam agree, which is the property the seam-based
-    //! tests cannot show on their own.
+    //! The real no-editor path — `host_dir_or_create`, and `skill`'s
+    //! own read of `host_dir()` — against a tempdir. Verifies the two
+    //! name one directory, which is the property the seam-based tests
+    //! cannot show on their own.
     use super::*;
 
     /// The real path, against a tempdir rather than the developer's own
     /// skills directory: the point is that `host_dir_or_create` and
     /// `SkillTool::host_dir` resolve to one directory, and that needs no
-    /// real home to be shown. Pointing the override at a tempdir keeps
-    /// the assertion about the code and drops the side effect on
-    /// someone's actual install (#520's review).
+    /// real home to be shown.
+    ///
+    /// The directory is passed in through `SkillTool::with_host_dir`,
+    /// not through a process-global override: the override outlived the
+    /// closure it was set in, so the `execute` below ran with no
+    /// override at all and read the developer's real skills directory,
+    /// creating it as a side effect (#520's review). A per-tool field
+    /// cannot outlive the tool.
     #[tokio::test]
     async fn the_real_host_path_agrees_with_skill_reads() {
         let dir = tempfile::tempdir().unwrap();
         let scratch = dir.path().join("skills");
-        let resolved = SkillTool::with_host_dir_scoped(scratch.clone(), || {
-            let tool = SkillTool::new();
-            let resolved = host_dir_or_create(&tool).unwrap();
-            let read = tool.host_dir().unwrap();
-            assert_eq!(
-                resolved, read,
-                "the write path and the read path must name the same directory"
-            );
-            resolved
-        });
+        let tool = SkillTool::with_host_dir(scratch.clone());
+        let resolved = host_dir_or_create(&tool).unwrap();
+        let read = tool.host_dir().unwrap();
+        assert_eq!(
+            resolved, read,
+            "the write path and the read path must name the same directory"
+        );
         assert_eq!(resolved, scratch);
         // `skill` with no editor must succeed against it, not error out.
-        // No client is scoped, so this is the real no-editor path.
-        let out = SkillTool::with_host_dir_scoped(scratch, || async {
-            SkillTool::new().execute(&json!({})).await
-        })
-        .await
-        .unwrap();
+        // No client is scoped, so this is the real no-editor path, and
+        // the tool carrying `scratch` is the one being awaited — so the
+        // directory is still in effect here.
+        let out = tool.execute(&json!({})).await.unwrap();
         assert!(
             out.contains("Available skills") || out.contains("skills"),
             "got: {out}"
+        );
+        // And nothing was written to the real skills directory: the
+        // tempdir is the only place this test could have created one.
+        assert!(
+            scratch.is_dir(),
+            "the real path did not create the directory it resolved to"
         );
     }
 }
