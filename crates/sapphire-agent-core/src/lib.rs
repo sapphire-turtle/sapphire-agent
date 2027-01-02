@@ -39,7 +39,7 @@
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use base64::Engine as _;
-use sapphire_framework::ipc::{Client, ClientInfo, Notification, codes};
+use sapphire_framework::ipc::{Client, ClientInfo, Endpoint, Notification, RawStream, codes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -270,7 +270,7 @@ impl ChatClient {
     /// `kind` names the client in the server's logs (`"chat"`,
     /// `"desktop"`); `version` is the client's own.
     pub async fn connect(kind: &str, version: &str) -> Result<Self> {
-        let endpoint = sapphire_framework::ipc::Endpoint::for_app(APP)?;
+        let endpoint = Endpoint::for_app(APP)?;
         let info = ClientInfo {
             kind: kind.to_owned(),
             version: version.to_owned(),
@@ -548,6 +548,19 @@ impl ChatClient {
             .map_err(|e| anyhow!(e))?;
         Ok(())
     }
+}
+
+/// Connect to the socket of a view that [`ChatClient::view_open`] opened.
+/// `endpoint` is the one [`render::ViewOpened::endpoint`] names, and
+/// [`render::ViewEvent`]s are all that comes.
+pub async fn open_view_stream(endpoint: &Endpoint, token: &str) -> Result<RawStream> {
+    use tokio::io::AsyncWriteExt as _;
+    let mut stream = sapphire_framework::ipc::connect_raw(endpoint)
+        .await
+        .context("connecting to the avatar's view")?;
+    render::write_message_async(&mut stream, &token, &[]).await?;
+    stream.flush().await?;
+    Ok(stream)
 }
 
 /// The most one avatar file may weigh, in bytes.

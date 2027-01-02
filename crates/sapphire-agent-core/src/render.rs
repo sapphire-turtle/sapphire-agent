@@ -21,6 +21,9 @@ pub const MAX_JSON: usize = 64 * 1024;
 /// The largest payload one message carries, in bytes.
 pub const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
 
+/// The longest side of a view a client may open, in pixels.
+pub const VIEW_MAX_SIDE: u32 = 2048;
+
 /// How much of the character a view shows.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]

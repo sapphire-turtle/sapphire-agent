@@ -34,6 +34,7 @@ use super::{
     ServeState, TurnHost, open_session, run_llm_turn, session_history, session_list,
     spawn_session_title,
 };
+use crate::avatar_hub::AvatarHub;
 use crate::avatar_store::AvatarStore;
 use crate::default_avatar::DefaultInstaller;
 use crate::provider::ChatMessage;
@@ -50,6 +51,8 @@ pub struct ChatTunnel {
     state: Arc<OnceLock<Arc<ServeState>>>,
     /// The avatar's files, opened with the agent in [`attach`](Self::attach).
     avatar: Arc<OnceLock<Arc<AvatarStore>>>,
+    /// Draws it; filled in [`attach`](Self::attach) too.
+    hub: Arc<OnceLock<Arc<AvatarHub>>>,
     /// Installs the default avatar; filled once the agent is built.
     default_avatar: Arc<OnceLock<Arc<DefaultInstaller>>>,
     /// Why there is no agent, on a server that came up without one.
@@ -167,6 +170,7 @@ impl ChatTunnel {
     /// Start answering, with the agent now built.
     pub fn attach(&self, state: Arc<ServeState>) {
         let store = AvatarStore::new(state.workspace.dir().join("avatar"), avatar_staging_dir());
+        let _ = self.hub.set(Arc::clone(&state.avatar_hub));
         if self.state.set(state).is_err() {
             warn!("chat tunnel: attached twice; keeping the first agent");
         }
@@ -192,6 +196,8 @@ impl ChatTunnel {
         let send = self.clone();
         let history = self.clone();
         let sessions = self.clone();
+        let router =
+            super::avatar_view::register(router, Arc::clone(&self.hub), self.agentless.clone());
         let router = super::avatar_ipc::register(
             router,
             Arc::clone(&self.avatar),
@@ -443,8 +449,13 @@ pub(super) mod tests {
     /// The same, as the bare IPC client, for calls the typed client cannot
     /// make (a field it has no type for).
     async fn connected_raw(tunnel: &ChatTunnel) -> Client {
+        connected_to(tunnel.router(Router::new())).await
+    }
+
+    /// A client of these methods, in process.
+    pub(in crate::serve) async fn connected_to(router: Router) -> Client {
         let (server_end, client_end) = Connection::pair();
-        let router = Arc::new(tunnel.router(Router::new()));
+        let router = Arc::new(router);
         let server_info = ServerInfo {
             version: "test".into(),
             api: 1,

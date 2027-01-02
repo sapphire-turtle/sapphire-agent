@@ -182,6 +182,11 @@ impl FakeWorker {
 
     /// Send a picture of one byte.
     pub async fn frame(&mut self, view: u32, n: u8) {
+        self.big_frame(view, n, 1).await;
+    }
+
+    /// Send a picture of this many bytes, all alike.
+    pub async fn big_frame(&mut self, view: u32, n: u8, len: usize) {
         let frame = FromWorker::Frame {
             view,
             tag: None,
@@ -189,7 +194,7 @@ impl FakeWorker {
             rect: [1, 1, 1, 1],
             format: FrameFormat::RgbaLz4,
         };
-        self.try_say(frame, &[n]).await.unwrap();
+        self.try_say(frame, &vec![n; len]).await.unwrap();
     }
 
     pub fn is_killed(&self) -> bool {

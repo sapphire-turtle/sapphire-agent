@@ -19,6 +19,7 @@ pub mod acp_permissions;
 pub mod acp_tunnel;
 pub mod agentless;
 pub mod avatar_ipc;
+mod avatar_view;
 pub mod chat_ipc;
 mod converse_hub;
 mod device_turn;
