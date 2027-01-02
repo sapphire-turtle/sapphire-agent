@@ -1,7 +1,12 @@
 # Design: skill tools without an ACP client (server-side install fallback)
 
-Date: 2026-12-11, revised 2026-12-18, revised 2026-12-22, revised 2026-12-23
-Status: draft (spec only — no implementation)
+Date: 2026-12-11, revised 2026-12-18, revised 2026-12-22, revised 2026-12-23,
+revised 2026-12-29
+Status: implemented — Tasks 1–6 below, plus the three extras from the
+2026-12-23 review. The implementation lives in `src/tools/skill_tools.rs`
+(`run_host_command`, `run_git_host`, `finish_host_run`, `host_dir_for_change`,
+`update_one_host`, `remove_entry`) and `src/serve/mod.rs`
+(`visible_tool_predicate`).
 Issue: #263 (skill tools: server-side install), informed by the 2026-12-10
 visibility trace and the unattended-session findings.
 

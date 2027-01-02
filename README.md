@@ -1138,16 +1138,19 @@ directory always runs a shell script on the client over its terminal
 capability. An editor without one is offered no skill tool: the server's
 directory would name paths its file tools cannot reach.
 
-**With no editor, only `skill` is offered**, reading the server's own
-directory (see below) with no shell and no host access needed. The three
-tools that change the directory (`skill_install`, `skill_update`,
-`skill_uninstall`) stay editor-only: on the server, put a checkout in place
-by hand. Enforcement is in two places, deliberately:
+**With no editor, all four are offered.** `skill` reads the server's own
+directory (see below) with no shell and no host access needed, and the
+three that change it — `skill_install`, `skill_update`,
+`skill_uninstall` — run git on the server's machine against that same
+directory. An autonomous session or a heartbeat turn can therefore install a
+skill and use it in the same session, with no editor anywhere. Enforcement
+is in two places, deliberately:
 
 - an arm in `visible_tool_predicate` (`src/serve/mod.rs`) — the same
-  function `src/agent.rs` calls for the channels — offering `skill` with no
-  client or with a terminal-capable one, and the other three only with the
-  latter;
+  function `src/agent.rs` calls for the channels — offering all four with no
+  client, and with a client only the ones that client can serve: all four
+  run on the editor's machine through its terminal, so an editor without
+  one is offered none of them;
 - a per-namespace switch composed at the `run_llm_turn` call site
   (`src/serve/mod.rs`), layered on top, so skills can be off for a
   namespace even on a fully client-capable ACP connection.
@@ -1169,7 +1172,10 @@ one of these, first hit wins:
 `SAPPHIRE_AGENT_SKILLS_DIR` is set **on the client**, by whoever's machine it
 is — it is the escape hatch for a checkout that already lives somewhere
 else, or for a client environment (a stripped-down service account, an
-unusual `XDG_DATA_HOME`) the convention above gets wrong. The resolved
+unusual `XDG_DATA_HOME`) the convention above gets wrong. A turn with **no
+editor** reads the candidate list from the *server's own* environment and
+the same fixed place for all four tools, so a write and the read after it
+cannot land in different directories. The resolved
 directory and index are cached per ACP session (keyed by
 `TurnContext::session_id`, capped at 128 sessions) and reused for later
 `skill()` calls in the same session; a call with no session to key on (a

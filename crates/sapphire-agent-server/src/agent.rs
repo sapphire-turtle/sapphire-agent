@@ -985,14 +985,15 @@ impl Agent {
         // specs (see `visible_tool_predicate`'s doc): a Matrix/Discord
         // turn has no ACP client, so every client-capability flag is
         // forced `false` here. That hides the names with no agent-side
-        // body — the lifecycle trio and the three skill tools that change
-        // the editor's directory — while `host_access_enabled` remains
+        // body — the lifecycle trio — while `host_access_enabled` remains
         // the sole gate on the eight host tools (`file_read`, `file_write`,
         // `file_append`, `file_delete`, `dir_list`, `dir_walk`, `shell`,
         // `image_read`), whose agent-side bodies are what this transport
-        // runs. `skill` itself reads the server's own skills directory
-        // here, and like on every other path only where the room's
-        // permission profile lists `skills`.
+        // runs. All four skill tools have an agent-side body here:
+        // `skill` reads the server's own skills directory, and the three
+        // that change it run git on this host against that same directory
+        // (#263). Like on every other path they are offered only where the
+        // room's permission profile lists `skills`.
         let fs_enabled = self.config.group_registered(crate::config::ToolGroup::Fs);
         let shell_enabled = self
             .config

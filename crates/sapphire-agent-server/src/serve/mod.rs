@@ -2506,18 +2506,19 @@ pub(crate) fn visible_tool_predicate(
         // never offered without a client no matter what the host switch
         // says: there is nothing on this machine for them to mean. The
         // three lifecycle tools have no agent-side handle store (see
-        // `client_tools`), and the three that change the skills directory
-        // run git on the editor (`src/tools/skill_tools.rs`).
-        if matches!(
-            name,
-            "shell_start"
-                | "shell_output"
-                | "shell_kill"
-                | "skill_install"
-                | "skill_update"
-                | "skill_uninstall"
-        ) {
+        // `client_tools`).
+        if matches!(name, "shell_start" | "shell_output" | "shell_kill") {
             return has_client && client_terminal;
+        }
+
+        // The three that change the skills directory have an agent-side
+        // body since #263: with no client they run git on this host, in
+        // the directory `skill` reads. So they are offered exactly where
+        // `skill` is — an editor with a terminal, or no editor at all —
+        // and hidden for an editor without one, whose skills live on its
+        // own machine where these paths would name files it cannot see.
+        if crate::tools::skill_tools::is_skill_change_tool(name) {
+            return !has_client || client_terminal;
         }
 
         // `skill` has both bodies. With an editor it indexes the editor's
@@ -8156,25 +8157,26 @@ type = "mock"
     /// editor, `skill` reads the server host's own skills directory, so it
     /// is offered there — whatever the host switch says, since it reads
     /// that directory itself rather than through the host file tools.
-    /// The three that change the directory run on the editor's machine,
-    /// and stay editor-only. An editor without a terminal gets none: its
-    /// skills are on its own machine, which only a terminal can index,
-    /// and the host's would name paths its file tools cannot reach.
+    /// Since #263 the three that change the directory have an agent-side
+    /// body too, so they follow `skill` exactly: offered with no editor,
+    /// hidden from an editor without a terminal (its skills are on its own
+    /// machine, which only a terminal can index, and the host's would name
+    /// paths its file tools cannot reach).
     #[test]
-    fn skill_loads_without_a_client_and_changes_need_an_editor_terminal() {
+    fn the_four_skill_tools_follow_each_other_across_every_path() {
+        const ALL: [&str; 4] = ["skill", "skill_install", "skill_update", "skill_uninstall"];
         for host in [false, true] {
             let none = visible_tool_predicate(host, host, false, false, false, false);
-            assert!(none("skill"), "skill hidden with no client (host {host})");
-            for t in ["skill_install", "skill_update", "skill_uninstall"] {
-                assert!(!none(t), "{t} offered with no client (host {host})");
+            for t in ALL {
+                assert!(none(t), "{t} hidden with no client (host {host})");
             }
         }
         let full = visible_tool_predicate(false, false, true, true, true, true);
-        for t in ["skill", "skill_install", "skill_update", "skill_uninstall"] {
+        for t in ALL {
             assert!(full(t), "{t} hidden from a fully capable editor");
         }
         let no_term = visible_tool_predicate(false, false, true, true, true, false);
-        for t in ["skill", "skill_install", "skill_update", "skill_uninstall"] {
+        for t in ALL {
             assert!(!no_term(t), "{t} offered to an editor without a terminal");
         }
     }

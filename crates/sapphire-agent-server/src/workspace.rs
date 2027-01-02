@@ -739,7 +739,11 @@ The dedicated memory tools (`memory_add`, `memory_append`, `memory_update`, \
 `memory_remove`) and the other purpose-built workspace tools are the \
 sanctioned way to change memory and workspace state, including under the \
 workspace above. Keep using them as usual — this block restricts the \
-direct filesystem tools, not them.",
+direct filesystem tools, not them.\n\n\
+The skill tools (`skill_install`, `skill_update`, `skill_uninstall`) are the \
+sanctioned way to change `<data dir>/skills`, for the same reason: they \
+write there by design, and the block above restricts the direct filesystem \
+tools and `shell`, not them.",
         workspace_dir.display()
     ));
     block
@@ -831,6 +835,22 @@ mod tests {
         assert!(
             guarded.contains("Keep using them as usual"),
             "the block must say the memory tools stay sanctioned: {guarded}"
+        );
+        // #451's D7: the skill tools are the sanctioned way to change
+        // `<data dir>/skills`, named unconditionally — the guard is
+        // rendered for any profile without `admin`, which is orthogonal to
+        // the `skills` group, so a guard that changed shape with config
+        // would be harder to reason about than one that always says the
+        // same rule.
+        for tool in ["skill_install", "skill_update", "skill_uninstall"] {
+            assert!(
+                guarded.contains(tool),
+                "the block must name {tool} as sanctioned for the data dir: {guarded}"
+            );
+        }
+        assert!(
+            guarded.contains("sanctioned way to change `<data dir>/skills`"),
+            "the block must say what the skill tools are sanctioned for: {guarded}"
         );
         assert!(
             !guarded.contains("the list is about the paths"),
