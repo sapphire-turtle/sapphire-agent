@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use bevy::prelude::*;
 use bevy_egui::egui;
 use sapphire_agent_core::AvatarConfig;
-use sapphire_agent_core::render::Renderer;
+use sapphire_agent_core::render::{Renderer, choose};
 use sapphire_framework_gui::SettingsSection;
 
 use super::panels::{self, PanelContext, RendererPanel};
@@ -29,6 +29,17 @@ fn in_use(active: ActiveRenderer) -> Option<DisplayMode> {
         Renderer::Vrm => DisplayMode::Vrm,
         Renderer::Puppet | Renderer::Sprite => DisplayMode::TwoD,
     })
+}
+
+/// The heading of `panel`'s section, marked while it is what `active` draws
+/// with.
+fn heading(panel: &dyn RendererPanel, active: ActiveRenderer) -> String {
+    let mark = if active.0 == Some(panel.renderer()) {
+        " (in use)"
+    } else {
+        ""
+    };
+    format!("{}{mark}", panel.title())
 }
 
 /// What the page shows and edits, apart from egui and bevy.
@@ -175,11 +186,19 @@ impl CharacterModel {
                 format!("Cannot fetch the character from the agent: {error}"),
             );
         }
-        if let Some(error) = &self.error {
-            ui.colored_label(
-                ui.visuals().error_fg_color,
-                format!("Cannot draw the character: {error}"),
-            );
+        // Beside the section it is about, if that is known.
+        let about = self
+            .config
+            .as_ref()
+            .and_then(|config| choose(config, self.prefs.display_mode));
+        let error = self
+            .error
+            .as_ref()
+            .map(|error| format!("Cannot draw the character: {error}"));
+        if about.is_none()
+            && let Some(error) = &error
+        {
+            ui.colored_label(ui.visuals().error_fg_color, error);
         }
         if let Some(ops) = &self.ops {
             let OpsStatus { busy, errors } = ops.status();
@@ -206,21 +225,29 @@ impl CharacterModel {
             ops,
             file_picker,
             panels,
+            active,
             ..
         } = self;
         let (Some(ops), Some(file_picker)) = (ops.as_ref(), file_picker.as_ref()) else {
             return;
         };
         for panel in panels {
-            ui.collapsing(panel.title().to_owned(), |ui| {
-                let mut cx = PanelContext {
-                    config: config.as_ref(),
-                    canvas: canvas.as_ref(),
-                    ops,
-                    file_picker,
-                };
-                panel.ui(ui, &mut cx);
-            });
+            egui::CollapsingHeader::new(heading(panel.as_ref(), *active))
+                .id_salt(panel.title())
+                .show(ui, |ui| {
+                    let mut cx = PanelContext {
+                        config: config.as_ref(),
+                        canvas: canvas.as_ref(),
+                        ops,
+                        file_picker,
+                    };
+                    panel.ui(ui, &mut cx);
+                });
+            if about == Some(panel.renderer())
+                && let Some(error) = &error
+            {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
         }
     }
 }
@@ -374,5 +401,27 @@ mod tests {
         model.default_requested = true;
         assert!(model.take_default_request(), "the click is handed over");
         assert!(!model.take_default_request(), "once");
+    }
+
+    #[test]
+    fn the_page_shows_which_renderer_draws() {
+        let by = |renderer| ActiveRenderer(Some(renderer));
+        assert_eq!(in_use(ActiveRenderer(None)), None);
+        assert_eq!(in_use(by(Renderer::Vrm)), Some(DisplayMode::Vrm));
+        // Auto and 2D may be drawn either way; the section says which.
+        assert_eq!(in_use(by(Renderer::Puppet)), Some(DisplayMode::TwoD));
+        assert_eq!(in_use(by(Renderer::Sprite)), Some(DisplayMode::TwoD));
+        let headings = |active| -> Vec<String> {
+            let panels = panels::all();
+            panels.iter().map(|p| heading(p.as_ref(), active)).collect()
+        };
+        assert_eq!(
+            headings(by(Renderer::Puppet)),
+            ["3D", "2D puppet (in use)", "2D images"]
+        );
+        assert_eq!(
+            headings(ActiveRenderer(None)),
+            ["3D", "2D puppet", "2D images"]
+        );
     }
 }
