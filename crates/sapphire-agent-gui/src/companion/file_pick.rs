@@ -106,7 +106,7 @@ impl Drop for Finish {
 /// - On macOS the desktop's dialog is a sheet on the companion window when
 ///   there is one (untested).
 ///
-/// [`PanelContext`]: super::character_page::PanelContext
+/// [`PanelContext`]: super::panels::PanelContext
 #[derive(Resource, Clone)]
 pub struct FilePicker {
     dialog: Option<Arc<dyn FileDialog>>,

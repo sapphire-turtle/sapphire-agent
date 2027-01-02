@@ -5,7 +5,8 @@
 
 use std::time::Duration;
 
-use crate::avatar::ActiveRenderer;
+use sapphire_agent_core::AvatarConfig;
+use sapphire_agent_core::render::{DisplayMode, choose};
 
 const BASE: Duration = Duration::from_secs(3);
 const PER_CHAR: Duration = Duration::from_millis(60);
@@ -53,31 +54,35 @@ pub enum Absence {
     /// The avatar has nothing for the display mode: none is set up, or not
     /// the section the mode asks for.
     NotSetUp,
-    /// No avatar has synced yet, and the latest sync failed so.
+    /// The avatar's config has not been read yet, and the latest try failed
+    /// so.
     NotFetched(String),
-    /// The chosen renderer cannot draw the avatar, so.
+    /// The agent cannot draw the avatar, so.
     CannotDraw(String),
 }
 
-/// What keeps the character from showing: the renderer's error, else the
-/// placeholder being chosen, and then the sync's error if no avatar has
-/// synced (`loaded`) yet. `None` while a renderer draws it.
+/// What keeps the character from showing; `None` while it is `drawn`, or on
+/// its way. `config` is the avatar's, once fetched, and `mode` how it is to
+/// be drawn.
 pub fn absence(
-    active: ActiveRenderer,
-    renderer_error: Option<&str>,
-    loaded: bool,
-    sync_error: Option<&str>,
+    drawn: bool,
+    config: Option<&AvatarConfig>,
+    mode: DisplayMode,
+    cannot_draw: Option<&str>,
+    cannot_fetch: Option<&str>,
 ) -> Option<Absence> {
-    if let Some(error) = renderer_error {
-        return Some(Absence::CannotDraw(error.to_owned()));
-    }
-    if active != ActiveRenderer::Placeholder {
+    if drawn {
         return None;
     }
-    Some(match sync_error {
-        Some(error) if !loaded => Absence::NotFetched(error.to_owned()),
-        _ => Absence::NotSetUp,
-    })
+    if config.is_some_and(|config| choose(config, mode).is_none()) {
+        return Some(Absence::NotSetUp);
+    }
+    if let Some(why) = cannot_draw {
+        return Some(Absence::CannotDraw(why.to_owned()));
+    }
+    cannot_fetch
+        .filter(|_| config.is_none())
+        .map(|why| Absence::NotFetched(why.to_owned()))
 }
 
 #[cfg(test)]
@@ -86,28 +91,33 @@ mod tests {
 
     #[test]
     fn the_bubble_says_why_no_character_shows() {
-        use ActiveRenderer::{Placeholder, Sprite};
-        // A renderer drawing: nothing to say.
-        assert_eq!(absence(Sprite, None, true, None), None);
-        assert_eq!(absence(Sprite, None, true, Some("offline")), None);
-        // A renderer that cannot draw says why, whatever the sync did.
+        let auto = DisplayMode::Auto;
+        let sprite = AvatarConfig {
+            sprite: Some(Default::default()),
+            ..Default::default()
+        };
+        // Drawn: nothing to say, even if the avatar has since broken.
+        assert_eq!(absence(true, Some(&sprite), auto, Some("bad"), None), None);
+        assert_eq!(absence(true, None, auto, None, Some("offline")), None);
+        // On its way.
+        assert_eq!(absence(false, Some(&sprite), auto, None, None), None);
+        assert_eq!(absence(false, None, auto, None, None), None);
         assert_eq!(
-            absence(Sprite, Some("bad png"), true, Some("offline")),
-            Some(Absence::CannotDraw("bad png".into()))
+            absence(false, Some(&sprite), auto, Some("no GPU"), Some("offline")),
+            Some(Absence::CannotDraw("no GPU".into()))
         );
-        // The placeholder: why there is no avatar.
+        // No avatar, or none for the mode.
         assert_eq!(
-            absence(Placeholder, None, true, None),
+            absence(false, Some(&AvatarConfig::default()), auto, None, None),
             Some(Absence::NotSetUp)
         );
         assert_eq!(
-            absence(Placeholder, None, false, Some("offline")),
+            absence(false, Some(&sprite), DisplayMode::Vrm, Some("none"), None),
+            Some(Absence::NotSetUp)
+        );
+        assert_eq!(
+            absence(false, None, auto, None, Some("offline")),
             Some(Absence::NotFetched("offline".into()))
-        );
-        // A sync failing after one succeeded keeps the avatar it had.
-        assert_eq!(
-            absence(Placeholder, None, true, Some("offline")),
-            Some(Absence::NotSetUp)
         );
     }
 

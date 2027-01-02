@@ -6,14 +6,11 @@ mod bridge;
 mod state;
 
 use std::sync::Mutex;
-use std::time::Duration;
 
 use bevy::prelude::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::avatar::AvatarState;
-use crate::companion::CompanionPrefs;
-use crate::{GuiRuntime, GuiWaker};
+use crate::avatar::AvatarViewClient;
 
 pub use bridge::{BridgeEvent, RpcBridge};
 pub use state::{ChatEntry, ChatRole, ChatState, Session, TurnState};
@@ -34,43 +31,28 @@ impl BridgeEventQueue {
     }
 }
 
-/// Set when a session opens: the avatar should be synced now rather than
-/// at the next poll. Whoever syncs clears it.
+/// Set when the avatar's config should be fetched now rather than at the
+/// next poll: a session opened, or the avatar changed. Whoever fetches it
+/// clears it.
 #[derive(Resource, Default)]
 pub struct SyncRequested(pub bool);
 
-/// Drains every event the tokio side has produced this frame and
-/// folds it into `ChatState`; the avatar's cues and the end of a turn go
-/// to `AvatarState`, which reverts [`CompanionPrefs::revert_secs`] after a
-/// turn. Idempotent if the queue is empty.
-// A bevy system: each argument is a resource it reads or writes.
-#[allow(clippy::too_many_arguments)]
+/// Drains every event the tokio side has produced this frame and folds it
+/// into `ChatState`. A new connection is also one for the avatar. Idempotent
+/// if the queue is empty.
 pub(crate) fn drain_bridge_events(
     mut state: ResMut<ChatState>,
-    mut avatar: ResMut<AvatarState>,
     queue: Res<BridgeEventQueue>,
+    view: Res<AvatarViewClient>,
     mut sync: ResMut<SyncRequested>,
-    prefs: Option<Res<CompanionPrefs>>,
-    time: Res<Time<Real>>,
-    runtime: Res<GuiRuntime>,
-    waker: Res<GuiWaker>,
 ) {
     let Ok(mut rx) = queue.0.lock() else {
         return;
     };
-    let revert_secs =
-        prefs.map_or_else(|| CompanionPrefs::default().revert_secs, |p| p.revert_secs);
-    let revert_after = Duration::from_secs(revert_secs.into());
     while let Ok(evt) = rx.try_recv() {
-        match &evt {
-            BridgeEvent::SessionReady { .. } => sync.0 = true,
-            BridgeEvent::ChatText { .. } | BridgeEvent::ChatError { .. } => {
-                avatar.turn_finished(time.elapsed(), revert_after);
-                // An idle window draws no frame on its own, so wake it when
-                // the revert is due.
-                waker.wake_in(&runtime, revert_after);
-            }
-            _ => {}
+        if matches!(evt, BridgeEvent::SessionReady { .. }) {
+            sync.0 = true;
+            view.retry();
         }
         state.apply(evt);
     }

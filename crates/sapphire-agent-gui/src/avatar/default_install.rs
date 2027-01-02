@@ -8,11 +8,12 @@
 use std::sync::{Arc, Mutex};
 
 use bevy::prelude::*;
+use sapphire_agent_core::render::{DisplayMode, choose};
 use sapphire_agent_core::{ChatClient, DefaultAvatarAnswer, InstallProgress};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
-use super::AvatarAssets;
+use super::AvatarConfigState;
 use crate::Waker;
 use crate::chat::{ChatBridge, SyncRequested};
 
@@ -27,7 +28,7 @@ pub(crate) enum Flow {
     Asking,
     /// The agent is downloading the default avatar.
     Loading { received: u64, total: Option<u64> },
-    /// Installed; the avatar is syncing to the GUI before the normal screen.
+    /// Installed; the avatar's config is fetched before the normal screen.
     Reloading,
     /// The download failed; the screen stays blocked until retry or continue.
     Failed { message: String },
@@ -160,7 +161,7 @@ impl Flow {
 }
 
 /// Whether the avatar resync asked for at the answer has finished: a sync
-/// completed since `captured` ([`AvatarAssets::syncs`] then). Whether it
+/// completed since `captured` ([`AvatarConfigState::syncs`] then). Whether it
 /// changed the avatar or failed does not matter; either way the wait ends
 /// rather than block the GUI.
 fn resync_finished(captured: u64, current: u64) -> bool {
@@ -196,7 +197,7 @@ pub(crate) struct DefaultAvatar {
     client: Option<Arc<ChatClient>>,
     /// Bumped with each new connection.
     generation: u64,
-    /// [`AvatarAssets::syncs`] when the install was answered, for
+    /// [`AvatarConfigState::syncs`] when the install was answered, for
     /// [`Flow::Reloading`] to wait past.
     reload_from: u64,
     runtime: Handle,
@@ -253,7 +254,7 @@ impl DefaultAvatar {
             // A failed read counts as an avatar: an unrelated error must not
             // block the GUI on the loading screen.
             let has_avatar = match client.avatar_manifest().await {
-                Ok(m) => m.config.vrm.is_some() || m.config.sprite.is_some(),
+                Ok(m) => choose(&m.config, DisplayMode::Auto).is_some(),
                 Err(e) => {
                     tracing::warn!("cannot read the avatar manifest: {e:#}");
                     true
@@ -330,12 +331,12 @@ impl DefaultAvatar {
     }
 }
 
-/// Every frame, before the renderer is chosen: restarts the flow on a new
+/// Every frame: restarts the flow on a new
 /// connection, folds in what the jobs reported, and asks for a resync once
 /// the default avatar is installed.
 pub(crate) fn drive_default_avatar(
     bridge: Res<ChatBridge>,
-    assets: Option<Res<AvatarAssets>>,
+    assets: Option<Res<AvatarConfigState>>,
     mut default_avatar: ResMut<DefaultAvatar>,
     mut sync: ResMut<SyncRequested>,
 ) {
@@ -354,7 +355,7 @@ pub(crate) fn drive_default_avatar(
 /// screen once the resync after the install has finished, in the frame it
 /// lands.
 pub(crate) fn finish_default_reload(
-    assets: Option<Res<AvatarAssets>>,
+    assets: Option<Res<AvatarConfigState>>,
     mut default_avatar: ResMut<DefaultAvatar>,
 ) {
     if *default_avatar.flow() != Flow::Reloading {

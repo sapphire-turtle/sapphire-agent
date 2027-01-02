@@ -41,31 +41,7 @@ bevy = { version = "0.20", default-features = false, features = [
     # input + render path doesn't wire up correctly (window paints
     # black, no UI visible).
     "bevy_picking",
-    # The renderers: the sprite renderer's 2D sprites and image formats, and
-    # the VRM renderer's PBR scene, glTF loading and animation. bevy_vrm1
-    # enables the last three itself; listing them keeps this crate honest.
-    "bevy_sprite",
-    "bevy_image",
-    "png",
-    "webp",
-    "bevy_pbr",
-    "bevy_gltf",
-    "bevy_animation",
-    # Sprite drawing, without relying on bevy_egui's feature unification.
-    "bevy_sprite_render",
-    # VRM files commonly embed JPEG textures.
-    "jpeg",
-    # Camera3d's default tonemapping needs its lookup tables.
-    "tonemapping_luts",
-    # tonemapping_luts stores the tables as KTX2 ...
-    "ktx2",
-    # ... compressed with zstd; `zstd` alone is a marker, and the pure-Rust
-    # decoder keeps a C toolchain out of the build.
-    "zstd_rust",
 ] }
-
-# VRM 1.0 models and VRMA animations for the 3D renderer (plan 4-3D).
-bevy_vrm1 = "0.11"
 
 # Immediate-mode UI inside the bevy app — drives every panel until /
 # unless we eventually replace specific panels with native bevy_ui.
@@ -85,7 +61,7 @@ egui_extras = { version = "0.37", features = ["svg"] }
 # The agent client is async but bevy's scheduler is sync, so the GUI keeps
 # its own runtime. Multi-threaded so an in-flight turn doesn't hold up a
 # reconnect.
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
 
 # Error handling
 anyhow.workspace = true
@@ -97,16 +73,16 @@ toml = "1"
 # Logging
 tracing = "0.1"
 
-# The avatar cache: files are named by their sha256, and the source of the
-# files is a trait object (the agent today, a bundled set later).
-sha2 = "0.11"
+# The avatar: its pictures come packed with LZ4, what the GUI needs of the
+# agent for it is a trait tests replace, and uploads carry a hash in their
+# names.
+lz4_flex = "0.14"
 async-trait = "0.1"
+sha2 = "0.11"
 
-# The VRM renderer's blink timing (plan 4-3D).
-fastrand = "2"
-
-# Per-app cache directory, from the same place the framework's apps use.
+# Per-app config directory, from the same place the framework's apps use.
 corundum-framework-platform = "0.13.0"
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"

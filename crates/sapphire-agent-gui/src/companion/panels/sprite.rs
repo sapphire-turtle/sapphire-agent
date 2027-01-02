@@ -5,18 +5,14 @@
 //! egui; the panel only wires them to buttons and to the file picker.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use bevy::math::UVec2;
 use bevy_egui::egui;
 use sapphire_agent_core::{AvatarConfig, SPRITE_EXPRESSIONS, SpriteConfig, SpritePose};
 
-use super::header::{file_size, image_info};
-use super::load::LeftOut;
-use super::resolve::same_canvas;
+use super::header::image_info;
+use super::{PanelContext, RendererPanel, short_hash};
 use crate::avatar::OpTicket;
-use crate::avatar::assets::sha256_hex;
-use crate::companion::character_page::{PanelContext, RendererPanel};
 use crate::companion::file_pick::{FileFilter, PickTicket};
 
 /// The source name under which this panel's ops report their errors.
@@ -82,8 +78,7 @@ pub(crate) fn with_image(
 /// old paths, and a case-insensitive filesystem folds names together);
 /// the same bytes land on the same path, which is harmless.
 pub(crate) fn upload_path(pose: &str, slot: Slot, bytes: &[u8], ext: &str) -> String {
-    let hash = sha256_hex(bytes);
-    format!("sprite/{pose}/{}-{}.{ext}", slot.key(), &hash[..8])
+    format!("sprite/{pose}/{}-{}.{ext}", slot.key(), short_hash(bytes))
 }
 
 /// Removes the image of expression `key` from `pose`; the file stays.
@@ -170,40 +165,13 @@ pub(crate) fn check_canvas(
     path: &str,
     size: UVec2,
 ) -> Result<(), String> {
-    let Some((ref_path, ref_size)) = reference else {
-        return Ok(());
-    };
-    same_canvas(&[(ref_path.to_owned(), ref_size), (path.to_owned(), size)]).map(|_| ())
-}
-
-/// The size of an image in the avatar to hold a new one to: the default
-/// pose's base, else any other image that reads, never `except`.
-fn canvas_reference(
-    config: Option<&AvatarConfig>,
-    files: Option<&BTreeMap<String, PathBuf>>,
-    except: &str,
-) -> Option<(String, UVec2)> {
-    let (config, files) = (config?, files?);
-    let sprite = config.sprite.as_ref()?;
-    let default_base = sprite
-        .poses
-        .get(&sprite.default_pose)
-        .map(|p| p.base.as_str());
-    let paths = default_base
-        .into_iter()
-        .chain(config.paths().into_iter().filter(|p| {
-            let p = p.to_ascii_lowercase();
-            p.ends_with(".png") || p.ends_with(".webp")
-        }));
-    for path in paths {
-        if path == except {
-            continue;
-        }
-        if let Some(Ok(size)) = files.get(path).map(|file| file_size(file)) {
-            return Some((path.to_owned(), size));
-        }
+    match reference {
+        Some((reference, canvas)) if canvas != size => Err(format!(
+            "{path} is {}×{}, but {reference} is {}×{}",
+            size.x, size.y, canvas.x, canvas.y
+        )),
+        _ => Ok(()),
     }
-    None
 }
 
 /// What a pending file pick is for.
@@ -226,18 +194,9 @@ pub(crate) struct SpritePanel {
     renaming: Option<(String, String)>,
     /// What this panel refused itself; the page shows the ops' errors.
     error: Option<String>,
-    /// The images the renderer left out, as it last loaded them.
-    left_out: LeftOut,
 }
 
 impl SpritePanel {
-    pub(crate) fn new(left_out: LeftOut) -> Self {
-        Self {
-            left_out,
-            ..Self::default()
-        }
-    }
-
     fn poll(&mut self, cx: &PanelContext<'_>) {
         if let Some(ticket) = &self.op
             && cx.ops.result(ticket).is_some()
@@ -277,12 +236,8 @@ impl SpritePanel {
     ) -> Result<(), String> {
         let (size, ext) = image_info(&bytes)?;
         let path = upload_path(&target.pose, target.slot, &bytes, ext);
-        let reference = canvas_reference(cx.config, cx.files, &path);
-        check_canvas(
-            reference.as_ref().map(|(p, s)| (p.as_str(), *s)),
-            &path,
-            size,
-        )?;
+        let canvas = cx.canvas.filter(|(of, _)| *of != path);
+        check_canvas(canvas.map(|(of, size)| (of.as_str(), *size)), &path, size)?;
         let PickTarget { pose, slot } = target;
         let stored = path.clone();
         // A refusal on the agent's newer config (the pose is gone) is the
@@ -337,9 +292,6 @@ impl RendererPanel for SpritePanel {
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
-        if let Some(note) = left_out_note(&self.left_out.snapshot()) {
-            ui.colored_label(ui.visuals().warn_fg_color, note);
-        }
         let sprite = cx.config.and_then(|c| c.sprite.as_ref());
         let no_poses = sprite.is_none_or(|s| s.poses.is_empty());
         match sprite {
@@ -387,18 +339,6 @@ impl RendererPanel for SpritePanel {
             ui.weak("Saving…");
         }
     }
-}
-
-/// The note on the images the renderer left out, `None` when none were.
-fn left_out_note(left_out: &BTreeMap<String, String>) -> Option<String> {
-    if left_out.is_empty() {
-        return None;
-    }
-    let each: Vec<String> = left_out
-        .iter()
-        .map(|(path, why)| format!("{path} ({why})"))
-        .collect();
-    Some(format!("Left out: {}", each.join("; ")))
 }
 
 impl SpritePanel {
@@ -650,19 +590,6 @@ mod tests {
         // Already clear: nothing to do, no error.
         clear_expression(&mut config, "arms", "happy").unwrap();
         assert!(clear_expression(&mut config, "gone", "happy").is_err());
-    }
-
-    #[test]
-    fn the_left_out_note_names_each_image_and_why() {
-        assert_eq!(left_out_note(&BTreeMap::new()), None);
-        let left_out = BTreeMap::from([
-            ("a.png".to_string(), "3×3, not 2×4".to_string()),
-            ("b.png".to_string(), "did not load".to_string()),
-        ]);
-        assert_eq!(
-            left_out_note(&left_out).unwrap(),
-            "Left out: a.png (3×3, not 2×4); b.png (did not load)"
-        );
     }
 
     #[test]

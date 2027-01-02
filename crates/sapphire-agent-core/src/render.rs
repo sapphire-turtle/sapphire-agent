@@ -35,16 +35,17 @@ pub enum Framing {
     Full,
 }
 
-/// Which kind of avatar a view asks for.
+/// Which kind of avatar a view asks for. The aliases are how the desktop's
+/// preferences once wrote it.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DisplayMode {
     #[default]
-    #[serde(rename = "auto")]
+    #[serde(rename = "auto", alias = "Auto")]
     Auto,
-    #[serde(rename = "vrm")]
+    #[serde(rename = "vrm", alias = "Vrm")]
     Vrm,
     /// The puppet when the config has one, else the sprite.
-    #[serde(rename = "2d")]
+    #[serde(rename = "2d", alias = "Sprite")]
     TwoD,
 }
 

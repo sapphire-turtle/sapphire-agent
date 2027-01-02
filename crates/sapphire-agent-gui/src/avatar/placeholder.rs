@@ -1,26 +1,10 @@
 //! The stand-in when there is no avatar to draw: a neutral silhouette,
 //! painted by egui in `Order::Background`, beneath the companion overlay.
-//! It follows the renderer contract like the real renderers, declaring no
-//! cues so the agent offers no avatar tools.
-//!
-//! It draws while it is the chosen renderer, and also while the chosen one
-//! reports a [`RendererError`] ([`stands_in`]): that renderer then draws
-//! nothing and the silhouette's bounds stand for the avatar's.
 
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 
-use super::{ActiveRenderer, AvatarBounds, DeclaredAvatar, RendererError};
-
-/// Run condition: the placeholder draws, being the chosen renderer or
-/// standing in for one that cannot draw.
-pub fn stands_in(active: Res<ActiveRenderer>, error: Res<RendererError>) -> bool {
-    stands_in_for(*active, error.0.is_some())
-}
-
-fn stands_in_for(active: ActiveRenderer, renderer_failed: bool) -> bool {
-    active == ActiveRenderer::Placeholder || renderer_failed
-}
+use super::AvatarBounds;
 
 /// Share of the window's height the silhouette stands.
 const HEIGHT: f32 = 0.8;
@@ -61,11 +45,7 @@ impl Silhouette {
 }
 
 /// Paints the silhouette and reports where it is.
-pub(crate) fn draw(
-    mut contexts: EguiContexts,
-    mut bounds: ResMut<AvatarBounds>,
-    mut declared: ResMut<DeclaredAvatar>,
-) {
+pub(crate) fn draw(mut contexts: EguiContexts, mut bounds: ResMut<AvatarBounds>) {
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
     };
@@ -82,31 +62,12 @@ pub(crate) fn draw(
             painter.rect_filled(shape.body, shape.body.width() * 0.25, color);
         });
 
-    let rect = Some(Rect::new(
-        shape.bounds.min.x,
-        shape.bounds.min.y,
-        shape.bounds.max.x,
-        shape.bounds.max.y,
-    ));
-    if bounds.0 != rect {
-        bounds.0 = rect;
-    }
-    if declared.0.is_some() {
-        declared.0 = None;
-    }
+    bounds.follow(shape.bounds);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_placeholder_stands_in_for_a_renderer_that_cannot_draw() {
-        assert!(stands_in_for(ActiveRenderer::Placeholder, false));
-        assert!(!stands_in_for(ActiveRenderer::Sprite, false));
-        assert!(stands_in_for(ActiveRenderer::Sprite, true));
-        assert!(stands_in_for(ActiveRenderer::Vrm, true));
-    }
 
     #[test]
     fn the_silhouette_stands_centred_on_the_bottom_at_80_percent_height() {

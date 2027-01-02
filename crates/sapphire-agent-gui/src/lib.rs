@@ -5,8 +5,8 @@
 //! `DefaultPlugins` and its window, then this plugin. It brings egui
 //! ([`bevy_egui::EguiPlugin`]) and the camera it draws with, a tokio
 //! runtime for the agent client ([`GuiRuntime`]), a [`Waker`] that lets
-//! that runtime wake bevy's event loop, the chat ([`chat`]), the avatar and
-//! its renderers ([`avatar`]), the companion overlay over it
+//! that runtime wake bevy's event loop, the chat ([`chat`]), the avatar
+//! ([`avatar`]), the companion overlay over it
 //! ([`companion`]) and the framework's settings ([`settings`]), whose
 //! theme and language apply to the whole GUI.
 //!
@@ -26,6 +26,16 @@ use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
 pub use app::{GuiRuntime, GuiWaker, Waker};
 pub use sapphire_framework_gui::client::AppIdentity;
 pub use settings::GuiSettings;
+
+/// How long to wait before trying to reach the agent again after this many
+/// failures in a row: 1, 2, then every 5 seconds.
+pub(crate) fn retry_in(failures: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(match failures {
+        0 => 1,
+        1 => 2,
+        _ => 5,
+    })
+}
 
 /// The GUI as one bevy plugin. Add it after `DefaultPlugins`.
 pub struct AgentGuiPlugin {
@@ -116,17 +126,8 @@ impl Plugin for AgentGuiPlugin {
             .and_then(|d| d.take());
         let file_picker =
             companion::FilePicker::new(dialog, runtime.handle().clone(), waker.clone());
-        let panels = app
-            .world()
-            .get_resource::<companion::character_page::RendererPanels>()
-            .map(|p| p.take())
-            .unwrap_or_default();
         let shared = companion::character_page::CharacterShared::new(
-            companion::character_page::CharacterModel::new(
-                ops.clone(),
-                file_picker.clone(),
-                panels,
-            ),
+            companion::character_page::CharacterModel::new(ops.clone(), file_picker.clone()),
         );
 
         // Without settings (no client config) the chat still works.
@@ -140,7 +141,12 @@ impl Plugin for AgentGuiPlugin {
             app.insert_non_send(settings);
         }
 
-        let avatar_sync = avatar::AvatarSync::new(runtime.handle().clone(), waker.clone());
+        let config_sync = avatar::ConfigSync::new(runtime.handle().clone(), waker.clone());
+        let avatar_view = avatar::AvatarViewClient::new(
+            runtime.handle(),
+            bridge.view_server_lookup(),
+            waker.clone(),
+        );
         let default_avatar = avatar::DefaultAvatar::new(runtime.handle().clone(), waker.clone());
 
         app.insert_resource(shared)
@@ -148,7 +154,8 @@ impl Plugin for AgentGuiPlugin {
             .insert_resource(file_picker)
             .insert_resource(GuiRuntime(runtime))
             .insert_resource(GuiWaker(waker))
-            .insert_resource(avatar_sync)
+            .insert_resource(config_sync)
+            .insert_resource(avatar_view)
             .insert_resource(default_avatar)
             .insert_resource(chat::SyncRequested::default())
             .insert_resource(chat::ChatState::new())

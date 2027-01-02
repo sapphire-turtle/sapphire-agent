@@ -1,15 +1,10 @@
 //! Image headers: the pixel size of a PNG or WebP, read without decoding
-//! it. The panel checks an upload against the canvas with it, and the
-//! loader takes each image's size from its cached file, so the decoded
-//! pixels need not stay in the main world.
-
-use std::io::Read;
-use std::path::Path;
+//! it, to check an upload against the sprite's other images.
 
 use bevy::math::UVec2;
 
 /// The most header bytes [`image_info`] needs: VP8 and VP8X end at 30.
-const HEADER_LEN: u64 = 32;
+pub(crate) const HEADER_LEN: usize = 32;
 
 /// The pixel size and file extension of a PNG or WebP, read from its
 /// header only.
@@ -67,13 +62,14 @@ pub(crate) fn image_info(bytes: &[u8]) -> Result<(UVec2, &'static str), String> 
     Ok((size, ext))
 }
 
-/// The pixel size of the PNG or WebP in `file`, from its header only.
-pub(crate) fn file_size(file: &Path) -> Result<UVec2, String> {
-    let mut head = Vec::new();
-    std::fs::File::open(file)
-        .and_then(|f| f.take(HEADER_LEN).read_to_end(&mut head))
-        .map_err(|e| format!("cannot read it: {e}"))?;
-    image_info(&head).map(|(size, _)| size)
+/// The start of a PNG of this size.
+#[cfg(test)]
+pub(crate) fn png_header(width: u32, height: u32) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    png.extend(width.to_be_bytes());
+    png.extend(height.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0]);
+    png
 }
 
 #[cfg(test)]
@@ -82,7 +78,7 @@ mod tests {
 
     #[test]
     fn image_info_reads_png_and_webp_headers() {
-        let png = crate::avatar::sprite::load::tests::png(3, 5);
+        let png = png_header(3, 5);
         assert_eq!(image_info(&png), Ok((UVec2::new(3, 5), "png")));
 
         let riff = |chunk: &[u8]| {
@@ -129,22 +125,11 @@ mod tests {
 
     #[test]
     fn zero_sized_images_are_refused() {
-        let mut png = crate::avatar::sprite::load::tests::png(3, 5);
+        let mut png = png_header(3, 5);
         png[16..20].copy_from_slice(&0u32.to_be_bytes());
         assert!(image_info(&png).is_err());
-        let mut png = crate::avatar::sprite::load::tests::png(3, 5);
+        let mut png = png_header(3, 5);
         png[20..24].copy_from_slice(&0u32.to_be_bytes());
         assert!(image_info(&png).is_err());
-    }
-
-    #[test]
-    fn file_size_reads_the_cached_files_header() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("a.png");
-        std::fs::write(&file, crate::avatar::sprite::load::tests::png(3, 5)).unwrap();
-        assert_eq!(file_size(&file), Ok(UVec2::new(3, 5)));
-        std::fs::write(&file, b"not an image at all, but long enough").unwrap();
-        assert!(file_size(&file).is_err());
-        assert!(file_size(&dir.path().join("gone.png")).is_err());
     }
 }

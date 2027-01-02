@@ -286,6 +286,11 @@ impl ChatClient {
         Self { client }
     }
 
+    /// Wait until the agent is gone: every call from then on fails.
+    pub async fn closed(&self) {
+        self.client.closed().await;
+    }
+
     /// Resume the session with public id `session`, or reserve a new one.
     pub async fn open(&self, session: Option<&str>) -> Result<Opened> {
         let result: Value = self
@@ -449,6 +454,21 @@ impl ChatClient {
         }
     }
 
+    /// The first `len` bytes of an avatar file, or all of a shorter one.
+    pub async fn avatar_head(&self, path: &str, len: usize) -> Result<Vec<u8>> {
+        let result: Value = self
+            .client
+            .call(
+                AVATAR_READ,
+                json!({ "path": path, "offset": 0, "len": len }),
+            )
+            .await
+            .map_err(|e| anyhow!(e))?;
+        base64::engine::general_purpose::STANDARD
+            .decode(result["data"].as_str().unwrap_or_default())
+            .context("avatar chunk is not valid base64")
+    }
+
     /// Put `bytes` at `path` in the avatar folder.
     pub async fn avatar_upload(&self, path: &str, bytes: &[u8]) -> Result<()> {
         use sha2::{Digest as _, Sha256};
@@ -507,6 +527,15 @@ impl ChatClient {
             .call(AVATAR_VIEW_OPEN, serde_json::to_value(spec)?)
             .await
             .map_err(|e| anyhow!(e))
+    }
+
+    /// [`view_open`](Self::view_open), and connect to what it opened: the
+    /// view's id, and the stream its [`render::ViewEvent`]s come from.
+    pub async fn watch_view(&self, spec: &render::ViewSpec) -> Result<(String, RawStream)> {
+        let opened = self.view_open(spec).await?;
+        let endpoint = Endpoint::for_app(&opened.endpoint)?;
+        let stream = open_view_stream(&endpoint, &opened.token).await?;
+        Ok((opened.view_id, stream))
     }
 
     /// Change a view this client opened.

@@ -29,12 +29,11 @@ sapphire-agent-cli = { path = "../crates/sapphire-agent-cli", version = "0.16.1"
 clap.workspace = true
 anyhow.workspace = true
 
-# Game engine — needed up front for the eventual 3D character work
-# (the desktop companion's avatar). For the chat-only first cut we use only
-# the windowing + render essentials, but pinning bevy now keeps us from
-# rewriting the runtime later. Default features are deliberately
-# avoided: bevy ships ~70 of them, including audio and asset loaders we
-# don't need yet, and pulling them all in slows the cold build by minutes.
+# The window and what egui is drawn with. The character is not drawn here:
+# the agent draws it and this shows the pictures. Default features are
+# deliberately avoided: bevy ships ~70 of them, including audio and asset
+# loaders we don't need, and pulling them all in slows the cold build by
+# minutes.
 bevy = { version = "0.20", default-features = false, features = [
     "bevy_winit",
     "bevy_window",
