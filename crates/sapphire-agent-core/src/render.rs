@@ -203,6 +203,9 @@ pub enum ViewEvent {
     Loaded {
         renderer: Renderer,
         caps: AvatarCaps,
+        /// Why the picture is still the old one after the avatar changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        problem: Option<String>,
     },
     Unavailable {
         reason: String,

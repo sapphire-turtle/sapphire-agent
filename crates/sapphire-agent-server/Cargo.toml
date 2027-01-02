@@ -35,6 +35,8 @@ tokio = { workspace = true, features = [
     "fs",
     "signal",
     "net",
+    "io-util",
+    "process",
 ] }
 
 # HTTP client (Anthropic API + tool HTTP calls)
@@ -108,7 +110,7 @@ jiff = { version = "1", features = ["serde"] }
 rand = "0.9"
 
 # Time-ordered unique IDs for session files
-uuid = { version = "1", features = ["v7", "serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
 # Local-first workspace framework: file indexing, FTS, vector search.
 # The facade crate (bevy-style) fronts the internal sapphire-framework-*

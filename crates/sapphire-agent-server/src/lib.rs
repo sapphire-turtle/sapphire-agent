@@ -21,6 +21,7 @@ mod app_server;
 mod attachment_store;
 mod autonomous;
 mod autonomous_config;
+mod avatar_hub;
 mod avatar_store;
 mod background;
 mod channel;
