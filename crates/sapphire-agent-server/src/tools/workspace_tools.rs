@@ -755,9 +755,30 @@ fn search_path_prefix(own: &WorkspaceState, input: &Value) -> Result<Option<std:
 /// with backslash separators, so a literal `"notes/a.md"` never appears in the
 /// output there; joining with `std::path::MAIN_SEPARATOR` keeps the assertion
 /// platform-independent instead of pinning it to POSIX.
+///
+/// The root is passed in because on Windows the stored path and the root can
+/// disagree about the verbatim prefix: `Workspace::from_root` canonicalises,
+/// so the root is `C:\...` while a document indexed straight into the db
+/// keeps the tempdir's `\\?\C:\...` form. Stripping the root alone then
+/// leaves the verbatim prefix on the tail, and an assertion against
+/// `rel_tail` fails on Windows only.
 #[cfg(test)]
-fn rel_tail(rel: &str) -> String {
+fn rel_tail(rel: &str, root: &std::path::Path) -> String {
     let sep = std::path::MAIN_SEPARATOR.to_string();
+    // Owned, not borrowed: the root arrives as a temporary `Cow<str>` from
+    // `to_string_lossy`, and a borrow of it would not outlive the call.
+    let strip_verbatim = |p: &str| -> String {
+        p.strip_prefix(r"\\?\\")
+            .or_else(|| p.strip_prefix(r"\\.\\"))
+            .unwrap_or(p)
+            .to_string()
+    };
+    let root = strip_verbatim(&root.to_string_lossy()).replace(['\\', '/'], "/");
+    let path = strip_verbatim(rel).replace(['\\', '/'], "/");
+    let rel = path
+        .strip_prefix(root.trim_end_matches('/'))
+        .unwrap_or(&path)
+        .trim_start_matches('/');
     rel.split('/').collect::<Vec<&str>>().join(&sep)
 }
 
@@ -1250,16 +1271,22 @@ mod tests {
             .execute(&json!({"query": "zibroflax blooms"}))
             .await
             .unwrap();
-        let a = rel_tail("notes/a.md");
+        let a = rel_tail("notes/a.md", &root(&state));
         assert!(out.contains(&a), "{out}");
         assert!(out.contains("zibroflax blooms in spring"), "{out}");
         // b.md is indexed and matches "zibroflax" alone, so its absence here is
         // the phrase filter working, not an empty index.
-        assert!(!out.contains(&rel_tail("notes/b.md")), "{out}");
+        assert!(
+            !out.contains(&rel_tail("notes/b.md", &root(&state))),
+            "{out}"
+        );
         // ...and it does come back once the phrase is dropped, which is what
         // makes the line above mean something.
         let both = tool.execute(&json!({"query": "zibroflax"})).await.unwrap();
-        assert!(both.contains(&rel_tail("notes/b.md")), "{both}");
+        assert!(
+            both.contains(&rel_tail("notes/b.md", &root(&state))),
+            "{both}"
+        );
         assert!(both.contains("zibroflax wilted by autumn"), "{both}");
     }
 
@@ -1304,8 +1331,8 @@ mod tests {
             .execute(&json!({"query": "quaple", "limit": 10}))
             .await
             .unwrap();
-        let m = rel_tail("memory/default/hit.md");
-        let sess = rel_tail("sessions/default/hit.md");
+        let m = rel_tail("memory/default/hit.md", &root(&state));
+        let sess = rel_tail("sessions/default/hit.md", &root(&state));
         assert!(global.contains(&m), "{global}");
         assert!(global.contains(&sess), "{global}");
 
@@ -1353,10 +1380,13 @@ mod tests {
         })
         .await;
         assert!(
-            own.contains(&rel_tail("memory/default/knowledge/own.md")),
+            own.contains(&rel_tail("memory/default/knowledge/own.md", &root(&state))),
             "a hidden hit took the slot: {own}"
         );
-        assert!(own.contains(&rel_tail("notes/public.md")), "{own}");
+        assert!(
+            own.contains(&rel_tail("notes/public.md", &root(&state))),
+            "{own}"
+        );
         assert!(!own.contains("secret"), "{own}");
         assert!(!own.contains("mom/s.jsonl"), "{own}");
 
@@ -1493,7 +1523,7 @@ mod tests {
         })
         .await;
         assert!(
-            own.contains(&rel_tail("data/sessions/default/s.jsonl")),
+            own.contains(&rel_tail("data/sessions/default/s.jsonl", &root(&state))),
             "{own}"
         );
         assert!(!own.contains("mom"), "{own}");
