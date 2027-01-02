@@ -624,13 +624,15 @@ fn search_path_prefix(own: &WorkspaceState, input: &Value) -> Result<Option<std:
             // paths use: `rel` arrives with `/` because that is what a caller
             // types, but on Windows the stored paths carry `\`, so a prefix
             // ending in `/` matches nothing there (#522's review).
-            let seps = [std::path::MAIN_SEPARATOR, '/'];
-            let mut joined = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-            let tail = joined.to_string_lossy().to_string();
-            if !seps.iter().any(|c| tail.ends_with(*c)) {
-                joined.push(std::path::MAIN_SEPARATOR.to_string());
+            let sep = std::path::MAIN_SEPARATOR_STR;
+            let mut joined = root
+                .join(rel.replace('/', sep))
+                .to_string_lossy()
+                .to_string();
+            if !joined.ends_with(sep) && !joined.ends_with('/') {
+                joined.push_str(sep);
             }
-            Ok(Some(joined))
+            Ok(Some(std::path::PathBuf::from(joined)))
         }
         Some(other) => anyhow::bail!("path must be a string, got {other}"),
     }
