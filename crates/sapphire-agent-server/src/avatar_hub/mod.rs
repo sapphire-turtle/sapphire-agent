@@ -5,14 +5,16 @@
 //! for the first view, stops it some time after the last, and starts it again
 //! when it crashes ([`life`]).
 
+mod changes;
 #[cfg(test)]
 pub(crate) mod fake;
 mod life;
 mod worker;
 
-pub(crate) use worker::{Exe, Launch, Link};
+pub(crate) use worker::{Exe, Launch};
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
@@ -26,6 +28,8 @@ use tracing::{debug, info, warn};
 
 use life::{Life, Next};
 use worker::Heard;
+
+use crate::config::AvatarRenderConfig;
 
 /// How often a worker is asked whether it is still there.
 const PING: Duration = Duration::from_secs(3);
@@ -73,6 +77,7 @@ enum Command {
     Update(u32, ViewSpec),
     Close(u32),
     Cue(ToWorker),
+    /// The avatar's files changed.
     Reload,
 }
 
@@ -85,10 +90,29 @@ pub(crate) struct AvatarHub {
 }
 
 impl AvatarHub {
+    /// The hub that `[avatar_render]` asks for. Nothing is started yet.
+    pub fn from_config(config: &AvatarRenderConfig, avatar_dir: PathBuf) -> Arc<Self> {
+        if !config.enabled {
+            let reason = "drawing the avatar is turned off: `avatar_render.enabled` is false";
+            return Self::disabled(reason.into());
+        }
+        let exe = Exe {
+            avatar_dir: avatar_dir.clone(),
+            allow_software: config.allow_software,
+        };
+        Self::new(Arc::new(exe), avatar_dir)
+    }
+
     /// Must be called in a tokio runtime.
-    pub fn new(launch: Arc<dyn Launch>) -> Arc<Self> {
+    pub fn new(launch: Arc<dyn Launch>, avatar_dir: PathBuf) -> Arc<Self> {
         let (commands, inbox) = mpsc::unbounded_channel();
-        tokio::spawn(Task::new(launch).run(inbox));
+        let watched = watch::Sender::new(false);
+        tokio::spawn(changes::follow(
+            avatar_dir,
+            watched.subscribe(),
+            commands.downgrade(),
+        ));
+        tokio::spawn(Task::new(launch, watched).run(inbox));
         Self::with(Ok(commands))
     }
 
@@ -133,11 +157,6 @@ impl AvatarHub {
         self.views().insert(view.id.clone(), view.handle.clone());
         self.send(Command::Open(view.handle.shared.clone(), spec));
         view
-    }
-
-    /// The avatar's files changed.
-    pub fn reload(&self) {
-        self.send(Command::Reload);
     }
 
     /// An open view.
@@ -300,12 +319,14 @@ struct Task {
     seats: BTreeMap<u32, Seat>,
     /// Since when nobody watches.
     idle: Instant,
+    /// Whether somebody does.
+    watched: watch::Sender<bool>,
     told: Told,
     heard: (mpsc::Sender<Heard>, mpsc::Receiver<Heard>),
 }
 
 impl Task {
-    fn new(launch: Arc<dyn Launch>) -> Self {
+    fn new(launch: Arc<dyn Launch>, watched: watch::Sender<bool>) -> Self {
         let now = Instant::now();
         Self {
             launch,
@@ -315,6 +336,7 @@ impl Task {
             life: Life::default(),
             seats: BTreeMap::new(),
             idle: now,
+            watched,
             told: Told::default(),
             heard: mpsc::channel(16),
         }
@@ -484,6 +506,7 @@ impl Task {
                     missing: None,
                 };
                 self.seats.insert(view, seat);
+                self.watched.send_replace(true);
                 match &self.worker {
                     Worker::Running(_) => self.to_worker(open),
                     Worker::Off => {
@@ -512,6 +535,7 @@ impl Task {
                 if self.seats.remove(&view).is_some() {
                     self.to_worker(ToWorker::Close { view });
                     self.idle = Instant::now();
+                    self.watched.send_replace(!self.seats.is_empty());
                 }
             }
             Command::Cue(cue) => {
@@ -933,8 +957,8 @@ mod tests {
     async fn a_handle_of_a_closed_view_does_nothing() {
         let mut stage = Stage::new();
         let (view, mut worker, id) = loaded(&mut stage).await;
-        let _other = stage.hub.open(spec(300));
-        let (other, _) = worker.opened().await;
+        let other = stage.hub.open(spec(300));
+        worker.opened().await;
         let handle = view.handle();
         let name = view.id.clone();
         assert!(stage.hub.view(&name).is_some());
@@ -944,9 +968,9 @@ mod tests {
         handle.update(spec(100));
         handle.cue(|view| ToWorker::Neutral { view });
         assert_eq!(worker.next().await, ToWorker::Close { view: id });
-        stage.hub.reload();
-        assert_eq!(worker.next().await, ToWorker::Reload);
-        assert_ne!(other, id);
+        // Nothing of it comes before this.
+        other.handle().update(spec(400));
+        assert!(matches!(worker.next().await, ToWorker::Update { .. }));
     }
 
     #[tokio::test(start_paused = true)]
@@ -959,15 +983,55 @@ mod tests {
         assert!(worker.is_killed());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn changed_files_reload_an_open_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stage = Stage::of(dir.path());
+        let (view, mut worker, _) = loaded(&mut stage).await;
+        worker.idle(s(3)).await;
+        std::fs::write(dir.path().join("avatar.toml"), "prefer = \"vrm\"").unwrap();
+        assert_eq!(worker.next().await, ToWorker::Reload);
+        // Changed while nobody watched.
+        drop(view);
+        assert!(matches!(worker.next().await, ToWorker::Close { .. }));
+        worker.idle(s(3)).await;
+        std::fs::write(dir.path().join("avatar.toml"), "").unwrap();
+        worker.idle(s(3)).await;
+        let _view = stage.hub.open(spec(200));
+        assert!(matches!(worker.next().await, ToWorker::Open { .. }));
+        assert_eq!(worker.next().await, ToWorker::Reload);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_ends_giving_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stage = Stage::of(dir.path());
+        let view = stage.hub.open(spec(200));
+        for _ in 0..3 {
+            drop(stage.worker().await);
+        }
+        status(&view, is_unavailable).await;
+        sleep(s(20)).await;
+        assert_eq!(stage.launched(), 3);
+        std::fs::write(dir.path().join("avatar.toml"), "").unwrap();
+        let mut worker = stage.ready_worker().await;
+        let (id, _) = worker.opened().await;
+        worker.loaded(id).await;
+        status(&view, is_loaded).await;
+    }
+
     #[tokio::test]
     async fn a_disabled_hub_says_so() {
-        let hub = AvatarHub::disabled("off: avatar_render.enabled".into());
+        let config = crate::config::AvatarRenderConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        let hub = AvatarHub::from_config(&config, "avatar".into());
         let view = hub.open(spec(200));
-        assert_eq!(
-            *view.status().borrow(),
-            Status::Unavailable("off: avatar_render.enabled".into())
-        );
+        let Status::Unavailable(reason) = view.status().borrow().clone() else {
+            panic!("a disabled hub draws");
+        };
+        assert!(reason.contains("avatar_render.enabled"), "{reason}");
         view.handle().cue(|view| ToWorker::Neutral { view });
-        hub.reload();
     }
 }

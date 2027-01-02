@@ -174,6 +174,9 @@ pub struct Config {
     /// Ambient (always-on) audio capture ingest configuration.
     #[serde(default)]
     pub ambient: AmbientConfig,
+    /// Drawing the avatar for the desktop app and other displays.
+    #[serde(default)]
+    pub avatar_render: AvatarRenderConfig,
     /// Removed when tokens moved to the workgroup's external devices; kept
     /// only so a leftover `[keys]` block reaches `Config::migration_errors`
     /// and fails loudly with instructions. Never read otherwise.
@@ -512,6 +515,27 @@ pub struct CliConfig {
     /// the way `[acp].stdio_session_profile` names stdio ACP's.
     #[serde(default)]
     pub profile: Option<String>,
+}
+
+/// `[avatar_render]` — the process that draws the avatar. It starts when
+/// something shows the avatar, never with the server.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct AvatarRenderConfig {
+    /// `false`: never draw.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Draw on the CPU when the host has no GPU. Slow, and busy all the time.
+    #[serde(default)]
+    pub allow_software: bool,
+}
+
+impl Default for AvatarRenderConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allow_software: false,
+        }
+    }
 }
 
 /// Image cache settings. See [`Config::image_cache`] for an overview
@@ -4164,6 +4188,15 @@ devices = ["a3f9k2p"]
             "migration errors: {:?}",
             cfg.migration_errors()
         );
+    }
+
+    #[test]
+    fn avatar_render_defaults_to_on_without_software() {
+        let render = parse(MINIMAL).avatar_render;
+        assert!(render.enabled && !render.allow_software);
+        let text = format!("{MINIMAL}\n[avatar_render]\nallow_software = true\n");
+        let render = parse(&text).avatar_render;
+        assert!(render.enabled && render.allow_software);
     }
 
     #[test]

@@ -45,17 +45,6 @@ impl Life {
         Next::After(DELAYS[self.in_a_row.min(DELAYS.len()) - 1])
     }
 
-    /// Whether another try is due after giving up.
-    pub fn retry(&mut self, now: Duration) -> Next {
-        match self.given_up {
-            Some(at) if now.saturating_sub(at) < REST => Next::GiveUp,
-            _ => {
-                self.given_up = None;
-                Next::After(Duration::ZERO)
-            }
-        }
-    }
-
     /// The avatar's files changed, which may have been what crashed it.
     pub fn changed(&mut self) {
         *self = Self::default();
@@ -91,7 +80,7 @@ mod tests {
         life.crashed(s(10));
         life.crashed(s(100));
         assert_eq!(life.crashed(s(309)), Next::GiveUp);
-        assert_eq!(life.retry(s(310)), Next::GiveUp);
+        assert_eq!(life.rests_until(), Some(s(909)));
     }
 
     #[test]
@@ -109,15 +98,14 @@ mod tests {
             for at in 0..3 {
                 life.crashed(s(at));
             }
-            assert_eq!(life.retry(s(601)), Next::GiveUp);
+            assert_eq!(life.rests_until(), Some(s(602)));
             life
         };
         let mut life = gave_up();
-        assert_eq!(life.retry(s(602)), Next::After(s(0)));
         assert_eq!(life.crashed(s(603)), Next::After(s(1)));
         let mut life = gave_up();
         life.changed();
-        assert_eq!(life.retry(s(3)), Next::After(s(0)));
+        assert_eq!(life.rests_until(), None);
         assert_eq!(life.crashed(s(4)), Next::After(s(1)));
     }
 }

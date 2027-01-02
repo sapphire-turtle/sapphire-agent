@@ -88,7 +88,7 @@ pub(crate) fn validate_path(path: &str) -> Result<(), AvatarError> {
 
 /// Hidden or in-flight names never belong in the manifest: a copy in
 /// progress is partial, and the workspace sync must not mistake it for a file.
-fn is_transient(name: &str) -> bool {
+pub(crate) fn is_transient(name: &str) -> bool {
     name.starts_with('.') || name.ends_with(".uploading")
 }
 

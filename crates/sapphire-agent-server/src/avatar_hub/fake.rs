@@ -1,6 +1,7 @@
 //! A render worker that tests play the part of.
 
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -13,7 +14,8 @@ use sapphire_agent_core::render::{
 use tokio::io::DuplexStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use super::{AvatarHub, Launch, Link};
+use super::worker::Link;
+use super::{AvatarHub, Launch};
 
 /// Starts [`FakeWorker`]s and hands them to the test.
 pub(crate) struct FakeLaunch {
@@ -70,10 +72,15 @@ pub(crate) struct Stage {
 }
 
 impl Stage {
+    /// A stage for an avatar that has no files.
     pub fn new() -> Self {
+        Self::of("no such folder".as_ref())
+    }
+
+    pub fn of(avatar_dir: &Path) -> Self {
         let (launch, started, count) = launcher();
         Self {
-            hub: AvatarHub::new(launch),
+            hub: AvatarHub::new(launch, avatar_dir.to_owned()),
             started,
             count,
         }

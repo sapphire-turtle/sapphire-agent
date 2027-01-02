@@ -983,3 +983,14 @@ enabled = false
 # cannot open a session. The workspace layer may set it too.
 #[cli]
 #profile = "default"
+
+# ---------------------------------------------------------------------------
+# [avatar_render] — drawing the character
+# ---------------------------------------------------------------------------
+# The agent draws the character (the workspace's avatar/ folder) in a process
+# of its own, which starts when the desktop app shows it and stops a minute
+# after nothing does. It needs a GPU; without one the agent runs as usual and
+# the app says why there is no character.
+#[avatar_render]
+#enabled = true           # false: never draw
+#allow_software = false   # true: without a GPU, draw on the CPU (slow)

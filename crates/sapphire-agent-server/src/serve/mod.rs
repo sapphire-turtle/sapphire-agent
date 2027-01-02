@@ -205,6 +205,8 @@ pub struct ServeState {
     /// consult_room` is configured and its channels are up. Empty until
     /// then (and forever on a host without one): `ask_human` reads it.
     consult: std::sync::OnceLock<Arc<crate::consult::Consult>>,
+    /// Draws the avatar for whoever shows it.
+    pub(crate) avatar_hub: Arc<crate::avatar_hub::AvatarHub>,
 }
 
 impl ServeState {
@@ -230,6 +232,10 @@ impl ServeState {
         background: Arc<crate::background::BackgroundTasks>,
     ) -> Self {
         let converse_hub = converse_hub::ConverseHub::new(config.ambient.live_converse());
+        let avatar_hub = crate::avatar_hub::AvatarHub::from_config(
+            &config.avatar_render,
+            workspace.dir().join("avatar"),
+        );
         Self {
             config,
             registry,
@@ -264,6 +270,7 @@ impl ServeState {
             shell_runs: Arc::new(crate::tools::background_shell::ShellRuns::new()),
             acp_terminals: Arc::new(std::sync::Mutex::new(HashMap::new())),
             consult: std::sync::OnceLock::new(),
+            avatar_hub,
         }
     }
 
@@ -4632,6 +4639,7 @@ rooms    = []
             shell_runs: Default::default(),
             acp_terminals: Default::default(),
             consult: Default::default(),
+            avatar_hub: crate::avatar_hub::AvatarHub::disabled("a test draws nothing".into()),
         })
     }
 }
