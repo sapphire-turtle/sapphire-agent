@@ -11,10 +11,11 @@ use std::time::{Duration, Instant};
 use bevy::animation::RepeatAnimation;
 use bevy::asset::{LoadState, RecursiveDependencyLoadState};
 use bevy::camera::primitives::Aabb;
-use bevy::camera::visibility::RenderLayers;
+use bevy::camera::visibility::{NoCpuCulling, RenderLayers};
 use bevy::ecs::system::SystemParam;
 use bevy::gltf::Gltf;
 use bevy::mesh::VertexAttributeValues;
+use bevy::mesh::morph::MeshMorphWeights;
 use bevy::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
 use bevy::prelude::*;
 use bevy_vrm1::prelude::*;
@@ -246,7 +247,7 @@ impl Plugin for VrmRenderer {
             .add_systems(Startup, light)
             .add_systems(
                 Update,
-                (prepare, enter, settle, place, act)
+                (prepare, enter, settle, place, keep_morphs, act)
                     .chain()
                     .in_set(Tick::Draw),
             )
@@ -494,6 +495,23 @@ fn place(
         {
             commands.entity(mesh).insert(layers.0.clone());
         }
+    }
+}
+
+/// Keep faces movable. Bevy gives a mesh its morph targets only from the
+/// second time it takes it up, and drops them whenever no camera sees the
+/// mesh, which here is between any two pictures (bevyengine/bevy#25966). So
+/// these meshes stay in sight, and are taken up anew each tick.
+fn keep_morphs(
+    mut commands: Commands,
+    new: Query<Entity, (With<MeshMorphWeights>, Without<NoCpuCulling>)>,
+    mut kept: Query<&mut NoCpuCulling, With<MeshMorphWeights>>,
+) {
+    for mesh in &new {
+        commands.entity(mesh).insert(NoCpuCulling);
+    }
+    for mut mesh in &mut kept {
+        mesh.set_changed();
     }
 }
 

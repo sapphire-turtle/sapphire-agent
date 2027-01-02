@@ -157,6 +157,31 @@ fn views_do_not_see_each_other() {
     assert!(smile.visible, "no smile: {smile:?}");
 }
 
+/// The worker ticks faster than this view is drawn, as a release build does
+/// at any rate: its model is out of sight between two pictures.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_face_moves_in_a_view_drawn_now_and_then() {
+    let dir = avatar();
+    let mut worker = Worker::start(dir.path());
+    let spec = ViewSpec {
+        max_fps: 5,
+        ..face()
+    };
+    open(&mut worker, 1, spec);
+    loaded(&worker, 1);
+    let before = worker.still((320, 240)).remove(&1).unwrap();
+    worker.send(&ToWorker::Expression {
+        view: 1,
+        name: "happy".into(),
+        intensity: 1.0,
+    });
+    std::thread::sleep(Duration::from_millis(600));
+    let after = worker.still((320, 240)).remove(&1).unwrap();
+    let smile = before.differing(&after);
+    assert!(smile.visible, "no smile: {smile:?}");
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn a_broken_model_does_not_stop_the_others() {
