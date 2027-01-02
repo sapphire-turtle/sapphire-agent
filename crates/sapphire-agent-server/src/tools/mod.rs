@@ -10,6 +10,7 @@ pub mod builtin_tools;
 pub mod client_exec;
 pub mod client_tools;
 pub mod config_tools;
+pub mod device_tools;
 pub mod page_tools;
 pub mod policy;
 pub mod random_tools;

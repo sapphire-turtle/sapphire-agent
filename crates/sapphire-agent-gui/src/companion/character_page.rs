@@ -1,100 +1,45 @@
 //! The "Character" page of the settings (spec §7, §9): how the companion
-//! is drawn on this device, and the sections the renderers add for the
-//! avatar's own files.
+//! is drawn on this device, and a section for each kind of avatar
+//! ([`panels`]).
 //!
 //! [`Settings`](sapphire_framework_gui::Settings) owns its pages as plain
 //! trait objects, so the page ([`CharacterPage`]) shares a
 //! [`CharacterModel`] with bevy through a mutex. [`refresh`] copies the
-//! resources into the model every frame (reading them only, so renderers
-//! that watch them see no change) and hands back what the page edited.
+//! resources into the model every frame and hands back what the page edited.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bevy::prelude::*;
 use bevy_egui::egui;
 use sapphire_agent_core::AvatarConfig;
+use sapphire_agent_core::render::{Renderer, choose};
 use sapphire_framework_gui::SettingsSection;
 
+use super::panels::{self, PanelContext, RendererPanel};
 use super::{CompanionPrefs, FilePicker};
 use crate::avatar::{
-    ActiveRenderer, AvatarAssets, AvatarOps, DefaultAvatar, DisplayMode, Flow, OpsStatus,
+    ActiveRenderer, AvatarConfigState, AvatarOps, DefaultAvatar, DisplayMode, Flow, OpsStatus,
     RendererError,
 };
-
-/// A renderer's section of the Character page: the settings for the
-/// avatar files it draws. A renderer plugin registers one in `build` with
-/// [`RendererPanelApp::add_renderer_panel`], whatever order the plugins
-/// are added in.
-///
-/// Change the avatar only through [`AvatarOps::apply`]: it uploads first,
-/// edits the agent's current config rather than the possibly stale
-/// [`PanelContext::config`], and reports under the panel's `source` name.
-/// The edit returns `Err(why)` when the change no longer fits that config
-/// (another device renamed or removed what it edits), and nothing is set.
-/// The page itself shows the renderer's error and every source's op
-/// errors, so a panel need not repeat them.
-pub trait RendererPanel: Send {
-    /// The section's heading.
-    fn title(&self) -> &str;
-    fn ui(&mut self, ui: &mut egui::Ui, cx: &mut PanelContext<'_>);
-}
-
-/// What a [`RendererPanel`] sees and can do.
-pub struct PanelContext<'a> {
-    /// The avatar's config as the agent last had it, once synced.
-    pub config: Option<&'a AvatarConfig>,
-    /// Each avatar path the config references and the cached file holding
-    /// its bytes.
-    pub files: Option<&'a BTreeMap<String, PathBuf>>,
-    /// Uploads and config changes to the agent: use [`AvatarOps::apply`].
-    pub ops: &'a AvatarOps,
-    /// Asks the user for a file through the host's dialog.
-    pub file_picker: &'a FilePicker,
-}
-
-/// The renderers' panels, collected before the settings page takes them.
-#[derive(Resource, Default)]
-pub struct RendererPanels(Mutex<Vec<Box<dyn RendererPanel>>>);
-
-impl RendererPanels {
-    fn push(&self, panel: Box<dyn RendererPanel>) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(panel);
-    }
-
-    pub(crate) fn take(&self) -> Vec<Box<dyn RendererPanel>> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
-    }
-}
-
-/// Registers [`RendererPanel`]s on an [`App`].
-pub trait RendererPanelApp {
-    /// Adds `panel` to the Character page. Safe in any plugin order: the
-    /// collection is created if it is not there yet.
-    fn add_renderer_panel(&mut self, panel: Box<dyn RendererPanel>) -> &mut Self;
-}
-
-impl RendererPanelApp for App {
-    fn add_renderer_panel(&mut self, panel: Box<dyn RendererPanel>) -> &mut Self {
-        self.world_mut()
-            .get_resource_or_init::<RendererPanels>()
-            .push(panel);
-        self
-    }
-}
 
 /// The display mode whose button is marked "(in use)" while `active`
 /// draws; none while the placeholder stands in.
 fn in_use(active: ActiveRenderer) -> Option<DisplayMode> {
-    match active {
-        ActiveRenderer::Vrm => Some(DisplayMode::Vrm),
-        ActiveRenderer::Sprite => Some(DisplayMode::Sprite),
-        ActiveRenderer::Placeholder => None,
-    }
+    Some(match active.0? {
+        Renderer::Vrm => DisplayMode::Vrm,
+        Renderer::Puppet | Renderer::Sprite => DisplayMode::TwoD,
+    })
+}
+
+/// The heading of `panel`'s section, marked while it is what `active` draws
+/// with.
+fn heading(panel: &dyn RendererPanel, active: ActiveRenderer) -> String {
+    let mark = if active.0 == Some(panel.renderer()) {
+        " (in use)"
+    } else {
+        ""
+    };
+    format!("{}{mark}", panel.title())
 }
 
 /// What the page shows and edits, apart from egui and bevy.
@@ -102,7 +47,7 @@ pub(crate) struct CharacterModel {
     prefs: CompanionPrefs,
     edited: bool,
     config: Option<AvatarConfig>,
-    files: Option<BTreeMap<String, PathBuf>>,
+    canvas: Option<(String, UVec2)>,
     generation: Option<u64>,
     /// The renderer's error.
     error: Option<String>,
@@ -128,11 +73,11 @@ impl Default for CharacterModel {
             prefs: CompanionPrefs::default(),
             edited: false,
             config: None,
-            files: None,
+            canvas: None,
             generation: None,
             error: None,
             sync_error: None,
-            active: ActiveRenderer::Placeholder,
+            active: ActiveRenderer(None),
             offer_default: false,
             default_requested: false,
             ops: None,
@@ -143,15 +88,11 @@ impl Default for CharacterModel {
 }
 
 impl CharacterModel {
-    pub(crate) fn new(
-        ops: AvatarOps,
-        file_picker: FilePicker,
-        panels: Vec<Box<dyn RendererPanel>>,
-    ) -> Self {
+    pub(crate) fn new(ops: AvatarOps, file_picker: FilePicker) -> Self {
         Self {
             ops: Some(ops),
             file_picker: Some(file_picker),
-            panels,
+            panels: panels::all(),
             ..Self::default()
         }
     }
@@ -181,7 +122,7 @@ impl CharacterModel {
     pub(crate) fn refresh(
         &mut self,
         prefs: &CompanionPrefs,
-        assets: &AvatarAssets,
+        avatar: &AvatarConfigState,
         error: Option<&str>,
         active: ActiveRenderer,
         default_flow: &Flow,
@@ -189,16 +130,16 @@ impl CharacterModel {
         if !self.edited && self.prefs != *prefs {
             self.prefs = prefs.clone();
         }
-        if self.generation != Some(assets.generation) {
-            self.generation = Some(assets.generation);
-            self.config = assets.loaded.as_ref().map(|l| l.config.clone());
-            self.files = assets.loaded.as_ref().map(|l| l.files.clone());
+        if self.generation != Some(avatar.generation) {
+            self.generation = Some(avatar.generation);
+            self.config.clone_from(&avatar.config);
+            self.canvas.clone_from(&avatar.canvas);
         }
         if self.error.as_deref() != error {
             self.error = error.map(str::to_owned);
         }
-        if self.sync_error != assets.error {
-            self.sync_error.clone_from(&assets.error);
+        if self.sync_error != avatar.error {
+            self.sync_error.clone_from(&avatar.error);
         }
         self.active = active;
         self.offer_default = *default_flow == (Flow::Done { offer: true });
@@ -214,7 +155,7 @@ impl CharacterModel {
             for (mode, label) in [
                 (DisplayMode::Auto, "Auto"),
                 (DisplayMode::Vrm, "3D"),
-                (DisplayMode::Sprite, "2D"),
+                (DisplayMode::TwoD, "2D"),
             ] {
                 ui.radio_value(&mut prefs.display_mode, mode, label);
                 if used == Some(mode) {
@@ -245,11 +186,19 @@ impl CharacterModel {
                 format!("Cannot fetch the character from the agent: {error}"),
             );
         }
-        if let Some(error) = &self.error {
-            ui.colored_label(
-                ui.visuals().error_fg_color,
-                format!("Cannot draw the character: {error}"),
-            );
+        // Beside the section it is about, if that is known.
+        let about = self
+            .config
+            .as_ref()
+            .and_then(|config| choose(config, self.prefs.display_mode));
+        let error = self
+            .error
+            .as_ref()
+            .map(|error| format!("Cannot draw the character: {error}"));
+        if about.is_none()
+            && let Some(error) = &error
+        {
+            ui.colored_label(ui.visuals().error_fg_color, error);
         }
         if let Some(ops) = &self.ops {
             let OpsStatus { busy, errors } = ops.status();
@@ -272,28 +221,33 @@ impl CharacterModel {
         ui.separator();
         let Self {
             config,
-            files,
+            canvas,
             ops,
             file_picker,
             panels,
+            active,
             ..
         } = self;
-        if panels.is_empty() {
-            ui.weak("No renderer sections yet");
-        }
         let (Some(ops), Some(file_picker)) = (ops.as_ref(), file_picker.as_ref()) else {
             return;
         };
         for panel in panels {
-            ui.collapsing(panel.title().to_owned(), |ui| {
-                let mut cx = PanelContext {
-                    config: config.as_ref(),
-                    files: files.as_ref(),
-                    ops,
-                    file_picker,
-                };
-                panel.ui(ui, &mut cx);
-            });
+            egui::CollapsingHeader::new(heading(panel.as_ref(), *active))
+                .id_salt(panel.title())
+                .show(ui, |ui| {
+                    let mut cx = PanelContext {
+                        config: config.as_ref(),
+                        canvas: canvas.as_ref(),
+                        ops,
+                        file_picker,
+                    };
+                    panel.ui(ui, &mut cx);
+                });
+            if about == Some(panel.renderer())
+                && let Some(error) = &error
+            {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
         }
     }
 }
@@ -338,12 +292,11 @@ impl SettingsSection for CharacterPage {
 
 /// Every frame: hands the page's edits to the prefs (and its "Get the
 /// default avatar" to the flow) and shows the page the resources as they
-/// are. Only reads the resources the renderers watch, and writes the prefs
-/// only when the page edited them.
+/// are. Writes the prefs only when the page edited them.
 pub(crate) fn refresh(
     shared: Res<CharacterShared>,
     mut prefs: ResMut<CompanionPrefs>,
-    assets: Res<AvatarAssets>,
+    avatar: Res<AvatarConfigState>,
     error: Res<RendererError>,
     active: Res<ActiveRenderer>,
     mut default_avatar: ResMut<DefaultAvatar>,
@@ -357,7 +310,7 @@ pub(crate) fn refresh(
     }
     model.refresh(
         &prefs,
-        &assets,
+        &avatar,
         error.0.as_deref(),
         *active,
         default_avatar.flow(),
@@ -380,7 +333,7 @@ mod tests {
 
     #[test]
     fn refresh_keeps_a_pending_edit_and_picks_up_new_prefs_when_idle() {
-        let (assets, active) = (AvatarAssets::default(), ActiveRenderer::Placeholder);
+        let (assets, active) = (AvatarConfigState::default(), ActiveRenderer(None));
         let mut model = CharacterModel::default();
 
         model.edit_prefs(|p| p.revert_secs = 90);
@@ -401,26 +354,23 @@ mod tests {
     #[test]
     fn the_page_shows_why_the_avatar_did_not_sync() {
         let mut model = CharacterModel::default();
-        let mut assets = AvatarAssets::default();
+        let mut assets = AvatarConfigState::default();
         assets.apply(Err(anyhow::anyhow!("offline")));
         model.refresh(
             &CompanionPrefs::default(),
             &assets,
             None,
-            ActiveRenderer::Placeholder,
+            ActiveRenderer(None),
             &Flow::new(),
         );
         assert_eq!(model.sync_error.as_deref(), Some("offline"));
 
-        assets.apply(Ok(crate::avatar::LoadedAvatar {
-            config: Default::default(),
-            files: Default::default(),
-        }));
+        assets.apply(Ok(Default::default()));
         model.refresh(
             &CompanionPrefs::default(),
             &assets,
             None,
-            ActiveRenderer::Placeholder,
+            ActiveRenderer(None),
             &Flow::new(),
         );
         assert_eq!(model.sync_error, None, "a sync that succeeds clears it");
@@ -440,8 +390,8 @@ mod tests {
     #[test]
     fn the_page_offers_the_default_avatar_only_when_the_flow_does() {
         let mut model = CharacterModel::default();
-        let (prefs, assets) = (CompanionPrefs::default(), AvatarAssets::default());
-        let active = ActiveRenderer::Placeholder;
+        let (prefs, assets) = (CompanionPrefs::default(), AvatarConfigState::default());
+        let active = ActiveRenderer(None);
         model.refresh(&prefs, &assets, None, active, &Flow::Done { offer: false });
         assert!(!model.offer_default);
         model.refresh(&prefs, &assets, None, active, &Flow::Done { offer: true });
@@ -451,5 +401,27 @@ mod tests {
         model.default_requested = true;
         assert!(model.take_default_request(), "the click is handed over");
         assert!(!model.take_default_request(), "once");
+    }
+
+    #[test]
+    fn the_page_shows_which_renderer_draws() {
+        let by = |renderer| ActiveRenderer(Some(renderer));
+        assert_eq!(in_use(ActiveRenderer(None)), None);
+        assert_eq!(in_use(by(Renderer::Vrm)), Some(DisplayMode::Vrm));
+        // Auto and 2D may be drawn either way; the section says which.
+        assert_eq!(in_use(by(Renderer::Puppet)), Some(DisplayMode::TwoD));
+        assert_eq!(in_use(by(Renderer::Sprite)), Some(DisplayMode::TwoD));
+        let headings = |active| -> Vec<String> {
+            let panels = panels::all();
+            panels.iter().map(|p| heading(p.as_ref(), active)).collect()
+        };
+        assert_eq!(
+            headings(by(Renderer::Puppet)),
+            ["3D", "2D puppet (in use)", "2D images"]
+        );
+        assert_eq!(
+            headings(ActiveRenderer(None)),
+            ["3D", "2D puppet", "2D images"]
+        );
     }
 }

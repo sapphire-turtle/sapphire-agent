@@ -16,9 +16,9 @@
 //!   `client` is the [`ClientCaps`] the client declares for this turn; both
 //!   are left out when empty. While the turn runs, [`PROGRESS`]
 //!   `{session_id, kind, ..}` notifies each tool call starting
-//!   (`kind: "tool_start"`, `"tool_end"`, with `id` and `name`), and the
-//!   avatar cues the reply carries (`"expression"` with `expression` and
-//!   `intensity?`, `"action"` with `action`, `"pose"` with `pose`); see [`parse_progress`].
+//!   or ending (`kind: "tool_start"`, `"tool_end"`, with `id` and `name`);
+//!   see [`parse_progress`]. The avatar's cues act on the view that
+//!   `client` names.
 //! - [`HISTORY`] `{session_id}` answers `{messages}`.
 //! - [`SESSIONS`] answers `{sessions}`.
 //! - The avatar's files, kept in the workspace's `avatar/` folder, move in
@@ -28,17 +28,22 @@
 //!   answers `{upload_id}`, then [`AVATAR_WRITE_CHUNK`]
 //!   `{upload_id, offset, data}` per piece and [`AVATAR_WRITE_COMMIT`]
 //!   `{upload_id}` to put the file in place; [`AVATAR_SET_MANIFEST`] takes an
-//!   [`AvatarConfig`] (`{vrm?, sprite?}`); [`AVATAR_REMOVE`] `{path}` deletes
+//!   [`AvatarConfig`] (`{prefer?, vrm?, puppet?, sprite?}`); [`AVATAR_REMOVE`] `{path}` deletes
 //!   a file.
+//! - The agent draws the avatar, and a client watches it: [`AVATAR_VIEW_OPEN`]
+//!   takes a [`render::ViewSpec`] and answers a [`render::ViewOpened`], whose
+//!   socket carries [`render::ViewEvent`]s until it closes.
 //!
 //! There is no token: the IPC endpoint admits only the OS user that runs
 //! the server, and the agent's `[cli].profile` names the room profile.
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use base64::Engine as _;
-use sapphire_framework::ipc::{Client, ClientInfo, Notification, codes};
+use sapphire_framework::ipc::{Client, ClientInfo, Endpoint, Notification, RawStream, codes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+pub mod render;
 
 /// The app name the agent's IPC endpoint is registered under.
 pub const APP: &str = "sapphire-agent";
@@ -54,7 +59,10 @@ pub const APP: &str = "sapphire-agent";
 /// `sapphire-agent.avatar.*`.
 /// 4: added `sapphire-agent.avatar.install_default` and its `install_progress`
 /// notification.
-pub const APP_API: u32 = 4;
+/// 5: added `sapphire-agent.avatar.view_open`, `view_update` and
+/// `view_close`; `client.avatar` of `chat.send` names a view, and
+/// `chat.progress` carries tool calls only.
+pub const APP_API: u32 = 5;
 
 /// Open (resume or reserve) a session.
 pub const OPEN: &str = "sapphire-agent.chat.open";
@@ -83,6 +91,15 @@ pub const AVATAR_INSTALL_DEFAULT: &str = "sapphire-agent.avatar.install_default"
 /// Notification: download progress of an `AVATAR_INSTALL_DEFAULT` request.
 pub const AVATAR_INSTALL_PROGRESS: &str = "sapphire-agent.avatar.install_progress";
 
+/// Watch the avatar: takes a [`render::ViewSpec`], answers
+/// [`render::ViewOpened`].
+pub const AVATAR_VIEW_OPEN: &str = "sapphire-agent.avatar.view_open";
+/// Resize a view, or have the character look somewhere: takes a
+/// [`render::ViewUpdate`].
+pub const AVATAR_VIEW_UPDATE: &str = "sapphire-agent.avatar.view_update";
+/// Close a view: takes `{view_id}`. Closing its socket does the same.
+pub const AVATAR_VIEW_CLOSE: &str = "sapphire-agent.avatar.view_close";
+
 /// The agent's answer to `AVATAR_INSTALL_DEFAULT`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -103,26 +120,28 @@ pub struct InstallProgress {
     pub received: u64,
     pub total: Option<u64>,
 }
-/// Notification: progress in a [`SEND`] turn (a tool call, an avatar cue).
+/// Notification: progress in a [`SEND`] turn (a tool call).
 pub const PROGRESS: &str = "sapphire-agent.chat.progress";
 
 /// [`PROGRESS`] `kind`: a tool call started.
 pub const KIND_TOOL_START: &str = "tool_start";
 /// [`PROGRESS`] `kind`: a tool call ended.
 pub const KIND_TOOL_END: &str = "tool_end";
-/// [`PROGRESS`] `kind`: the reply sets the avatar's expression.
-pub const KIND_EXPRESSION: &str = "expression";
-/// [`PROGRESS`] `kind`: the reply makes the avatar perform an action.
-pub const KIND_ACTION: &str = "action";
-/// [`PROGRESS`] `kind`: the reply switches the avatar's stance.
-pub const KIND_POSE: &str = "pose";
 
 /// What a client can do, declared on each [`SEND`] turn.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct ClientCaps {
-    /// Present when the client shows an avatar.
+    /// Present when the client shows the avatar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub avatar: Option<AvatarCaps>,
+    pub avatar: Option<AvatarView>,
+}
+
+/// The view of the avatar a client shows, which the turn's cues go to. What
+/// they may be is what the view has loaded.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AvatarView {
+    /// From [`render::ViewOpened`].
+    pub view_id: String,
 }
 
 /// The cues an avatar can play.
@@ -190,9 +209,6 @@ pub(crate) fn send_params(session_id: &str, turn: &Turn) -> Value {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChatEvent {
     Tool(ToolEvent),
-    Expression { name: String, intensity: f32 },
-    Action { name: String },
-    Pose { name: String },
 }
 
 /// Read a [`PROGRESS`] notification's `params`. `None` for another
@@ -211,16 +227,6 @@ pub fn parse_progress(session_id: &str, params: &Value) -> Option<ChatEvent> {
     match params["kind"].as_str()? {
         KIND_TOOL_START => Some(tool(true)),
         KIND_TOOL_END => Some(tool(false)),
-        KIND_EXPRESSION => Some(ChatEvent::Expression {
-            name: params["expression"].as_str()?.to_owned(),
-            intensity: params["intensity"].as_f64().map_or(1.0, |i| i as f32),
-        }),
-        KIND_ACTION => Some(ChatEvent::Action {
-            name: params["action"].as_str()?.to_owned(),
-        }),
-        KIND_POSE => Some(ChatEvent::Pose {
-            name: params["pose"].as_str()?.to_owned(),
-        }),
         _ => None,
     }
 }
@@ -254,7 +260,7 @@ impl ChatClient {
     /// `kind` names the client in the server's logs (`"chat"`,
     /// `"desktop"`); `version` is the client's own.
     pub async fn connect(kind: &str, version: &str) -> Result<Self> {
-        let endpoint = sapphire_framework::ipc::Endpoint::for_app(APP)?;
+        let endpoint = Endpoint::for_app(APP)?;
         let info = ClientInfo {
             kind: kind.to_owned(),
             version: version.to_owned(),
@@ -278,6 +284,11 @@ impl ChatClient {
     /// Wrap a connection that has already been handshaken.
     pub fn from_client(client: Client) -> Self {
         Self { client }
+    }
+
+    /// Wait until the agent is gone: every call from then on fails.
+    pub async fn closed(&self) {
+        self.client.closed().await;
     }
 
     /// Resume the session with public id `session`, or reserve a new one.
@@ -443,6 +454,21 @@ impl ChatClient {
         }
     }
 
+    /// The first `len` bytes of an avatar file, or all of a shorter one.
+    pub async fn avatar_head(&self, path: &str, len: usize) -> Result<Vec<u8>> {
+        let result: Value = self
+            .client
+            .call(
+                AVATAR_READ,
+                json!({ "path": path, "offset": 0, "len": len }),
+            )
+            .await
+            .map_err(|e| anyhow!(e))?;
+        base64::engine::general_purpose::STANDARD
+            .decode(result["data"].as_str().unwrap_or_default())
+            .context("avatar chunk is not valid base64")
+    }
+
     /// Put `bytes` at `path` in the avatar folder.
     pub async fn avatar_upload(&self, path: &str, bytes: &[u8]) -> Result<()> {
         use sha2::{Digest as _, Sha256};
@@ -495,6 +521,43 @@ impl ChatClient {
         Ok(())
     }
 
+    /// Have the agent draw the avatar for this client.
+    pub async fn view_open(&self, spec: &render::ViewSpec) -> Result<render::ViewOpened> {
+        self.client
+            .call(AVATAR_VIEW_OPEN, serde_json::to_value(spec)?)
+            .await
+            .map_err(|e| anyhow!(e))
+    }
+
+    /// [`view_open`](Self::view_open), and connect to what it opened: the
+    /// view's id, and the stream its [`render::ViewEvent`]s come from.
+    pub async fn watch_view(&self, spec: &render::ViewSpec) -> Result<(String, RawStream)> {
+        let opened = self.view_open(spec).await?;
+        let endpoint = Endpoint::for_app(&opened.endpoint)?;
+        let stream = open_view_stream(&endpoint, &opened.token).await?;
+        Ok((opened.view_id, stream))
+    }
+
+    /// Change a view this client opened.
+    pub async fn view_update(&self, update: &render::ViewUpdate) -> Result<()> {
+        let _: Value = self
+            .client
+            .call(AVATAR_VIEW_UPDATE, serde_json::to_value(update)?)
+            .await
+            .map_err(|e| anyhow!(e))?;
+        Ok(())
+    }
+
+    /// Close a view this client opened.
+    pub async fn view_close(&self, view_id: &str) -> Result<()> {
+        let _: Value = self
+            .client
+            .call(AVATAR_VIEW_CLOSE, json!({ "view_id": view_id }))
+            .await
+            .map_err(|e| anyhow!(e))?;
+        Ok(())
+    }
+
     /// Delete the avatar file at `path`.
     pub async fn avatar_remove(&self, path: &str) -> Result<()> {
         let _: Value = self
@@ -504,6 +567,19 @@ impl ChatClient {
             .map_err(|e| anyhow!(e))?;
         Ok(())
     }
+}
+
+/// Connect to the socket of a view that [`ChatClient::view_open`] opened.
+/// `endpoint` is the one [`render::ViewOpened::endpoint`] names, and
+/// [`render::ViewEvent`]s are all that comes.
+pub async fn open_view_stream(endpoint: &Endpoint, token: &str) -> Result<RawStream> {
+    use tokio::io::AsyncWriteExt as _;
+    let mut stream = sapphire_framework::ipc::connect_raw(endpoint)
+        .await
+        .context("connecting to the avatar's view")?;
+    render::write_message_async(&mut stream, &token, &[]).await?;
+    stream.flush().await?;
+    Ok(stream)
 }
 
 /// The most one avatar file may weigh, in bytes.
@@ -517,13 +593,19 @@ pub const AVATAR_CHUNK: usize = 1024 * 1024;
 pub const SPRITE_EXPRESSIONS: [&str; 5] = ["happy", "angry", "sad", "relaxed", "surprised"];
 
 /// What `<workspace>/avatar/avatar.toml` says. `[vrm]` names a 3D model and
-/// its gestures, `[sprite]` a set of still images; either may be absent, and
-/// a companion shows whichever it can. Every path is `/`-separated and
+/// its gestures, `[puppet]` an ayatsuri_2d puppet, `[sprite]` a set of still
+/// images; any may be absent, and a companion shows whichever it can. Every path is `/`-separated and
 /// relative to `avatar/`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct AvatarConfig {
+    /// The renderer to use when the config has it and a view leaves the
+    /// choice open; see [`render::choose`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer: Option<render::Renderer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vrm: Option<VrmConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub puppet: Option<PuppetConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sprite: Option<SpriteConfig>,
 }
@@ -539,10 +621,30 @@ pub struct VrmConfig {
     pub actions: std::collections::BTreeMap<String, String>,
 }
 
+/// The `[puppet]` section. `model` is a file; the values of `idle`, `actions`
+/// and `expressions` name animations and expressions inside it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PuppetConfig {
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle: Option<String>,
+    /// What a `face` view shows: x, y, width, height in canvas pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<[u32; 4]>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub actions: std::collections::BTreeMap<String, String>,
+    /// Keyed by [`SPRITE_EXPRESSIONS`].
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub expressions: std::collections::BTreeMap<String, String>,
+}
+
 /// The `[sprite]` section: named poses, one of which shows by default.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct SpriteConfig {
     pub default_pose: String,
+    /// What a `face` view shows: x, y, width, height in image pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<[u32; 4]>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub poses: std::collections::BTreeMap<String, SpritePose>,
 }
@@ -564,6 +666,7 @@ impl AvatarConfig {
             out.extend(vrm.idle.as_deref());
             out.extend(vrm.actions.values().map(String::as_str));
         }
+        out.extend(self.puppet.as_ref().map(|p| p.model.as_str()));
         if let Some(sprite) = &self.sprite {
             for pose in sprite.poses.values() {
                 out.push(pose.base.as_str());
@@ -591,6 +694,9 @@ impl AvatarConfig {
                     return Err(format!("vrm.actions.{name} is empty"));
                 }
             }
+        }
+        if let Some(puppet) = &self.puppet {
+            puppet.check()?;
         }
         let Some(sprite) = &self.sprite else {
             return Ok(());
@@ -626,6 +732,37 @@ impl AvatarConfig {
                 if path.is_empty() {
                     return Err(format!("sprite.poses.{name}.expressions.{key} is empty"));
                 }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PuppetConfig {
+    fn check(&self) -> Result<(), String> {
+        if self.model.is_empty() {
+            return Err("puppet.model is empty".into());
+        }
+        if self.idle.as_deref() == Some("") {
+            return Err("puppet.idle is empty".into());
+        }
+        for (name, animation) in &self.actions {
+            if name.is_empty() {
+                return Err("puppet.actions has an empty action name".into());
+            }
+            if animation.is_empty() {
+                return Err(format!("puppet.actions.{name} is empty"));
+            }
+        }
+        for (key, expression) in &self.expressions {
+            if !SPRITE_EXPRESSIONS.contains(&key.as_str()) {
+                return Err(format!(
+                    "puppet.expressions.{key} is not one of {}",
+                    SPRITE_EXPRESSIONS.join(", ")
+                ));
+            }
+            if expression.is_empty() {
+                return Err(format!("puppet.expressions.{key} is empty"));
             }
         }
         Ok(())
@@ -702,34 +839,6 @@ mod tests {
                 name: "risky".into()
             }))
         );
-        assert_eq!(
-            parse_progress(
-                s,
-                &json!({"session_id":"s1","kind":"expression","expression":"happy","intensity":0.5})
-            ),
-            Some(ChatEvent::Expression {
-                name: "happy".into(),
-                intensity: 0.5
-            })
-        );
-        assert_eq!(
-            parse_progress(
-                s,
-                &json!({"session_id":"s1","kind":"action","action":"peace"})
-            ),
-            Some(ChatEvent::Action {
-                name: "peace".into()
-            })
-        );
-        assert_eq!(
-            parse_progress(
-                s,
-                &json!({"session_id":"s1","kind":"pose","pose":"arms_crossed"})
-            ),
-            Some(ChatEvent::Pose {
-                name: "arms_crossed".into()
-            })
-        );
     }
 
     #[test]
@@ -737,27 +846,13 @@ mod tests {
         assert_eq!(
             parse_progress(
                 "s1",
-                &json!({"session_id":"s2","kind":"action","action":"peace"})
+                &json!({"session_id":"s2","kind":"tool_end","id":"c1","name":"risky"})
             ),
             None
         );
         assert_eq!(
             parse_progress("s1", &json!({"session_id":"s1","kind":"audio"})),
             None
-        );
-    }
-
-    #[test]
-    fn an_expression_without_intensity_is_full() {
-        assert_eq!(
-            parse_progress(
-                "s1",
-                &json!({"session_id":"s1","kind":"expression","expression":"sad"})
-            ),
-            Some(ChatEvent::Expression {
-                name: "sad".into(),
-                intensity: 1.0
-            })
         );
     }
 
@@ -773,10 +868,8 @@ mod tests {
     fn attachments_and_caps_are_sent_when_present() {
         let attachments = [Attachment::from_bytes("image/png", b"abc")];
         let client = ClientCaps {
-            avatar: Some(AvatarCaps {
-                expressions: vec!["happy".into()],
-                actions: vec![],
-                poses: vec![],
+            avatar: Some(AvatarView {
+                view_id: "v1".into(),
             }),
         };
         let turn = Turn {
@@ -790,7 +883,7 @@ mod tests {
                 "session_id": "s1",
                 "content": "hi",
                 "attachments": [{"mime": "image/png", "data": "YWJj"}],
-                "client": {"avatar": {"expressions": ["happy"], "actions": [], "poses": []}},
+                "client": {"avatar": {"view_id": "v1"}},
             })
         );
     }
@@ -847,7 +940,9 @@ happy = "sprite/normal-happy.png"
             sprite: Some(SpriteConfig {
                 default_pose: default.into(),
                 poses: poses.into_iter().map(|(k, p)| (k.to_string(), p)).collect(),
+                ..Default::default()
             }),
+            ..Default::default()
         };
         assert!(
             sprite("normal", vec![])
@@ -892,6 +987,7 @@ happy = "sprite/normal-happy.png"
                 actions: [("peace".to_string(), action.to_string())].into(),
             }),
             sprite: None,
+            ..Default::default()
         };
         assert!(
             vrm("", None, "a")
@@ -923,7 +1019,9 @@ happy = "sprite/normal-happy.png"
                     },
                 )]
                 .into(),
+                ..Default::default()
             }),
+            ..Default::default()
         };
         assert!(
             sprite("", "h")
@@ -938,5 +1036,83 @@ happy = "sprite/normal-happy.png"
                 .contains("sprite.poses.normal.expressions.happy")
         );
         assert_eq!(sprite("b", "h").check(), Ok(()));
+    }
+
+    const PUPPET: &str = r#"
+[puppet]
+model = "puppet/safina.aom"
+idle  = "idle"
+face  = [100, 0, 400, 300]
+[puppet.actions]
+wave = "wave"
+[puppet.expressions]
+happy = "smile"
+"#;
+
+    #[test]
+    fn choose_follows_the_spec() {
+        use render::{DisplayMode, Renderer, choose};
+        let sprite = "[sprite]\ndefault_pose = \"n\"\n[sprite.poses.n]\nbase = \"n.png\"\n";
+        let vrm = "[vrm]\nmodel = \"m.vrm\"\n";
+        let parse = |t: String| toml::from_str::<AvatarConfig>(&t).unwrap();
+
+        let all = parse(format!("{vrm}{PUPPET}{sprite}"));
+        assert_eq!(choose(&all, DisplayMode::Auto), Some(Renderer::Vrm));
+        assert_eq!(choose(&all, DisplayMode::Vrm), Some(Renderer::Vrm));
+        assert_eq!(choose(&all, DisplayMode::TwoD), Some(Renderer::Puppet));
+
+        let prefers = parse(format!("prefer = \"puppet\"\n{vrm}{PUPPET}{sprite}"));
+        assert_eq!(choose(&prefers, DisplayMode::Auto), Some(Renderer::Puppet));
+        assert_eq!(choose(&prefers, DisplayMode::Vrm), Some(Renderer::Vrm));
+
+        let absent = parse(format!("prefer = \"puppet\"\n{sprite}"));
+        assert_eq!(choose(&absent, DisplayMode::Auto), Some(Renderer::Sprite));
+        assert_eq!(choose(&absent, DisplayMode::TwoD), Some(Renderer::Sprite));
+        assert_eq!(choose(&absent, DisplayMode::Vrm), None);
+        assert_eq!(choose(&AvatarConfig::default(), DisplayMode::Auto), None);
+    }
+
+    #[test]
+    fn a_puppet_config_parses_and_checks() {
+        let cfg: AvatarConfig = toml::from_str(PUPPET).unwrap();
+        assert_eq!(cfg.check(), Ok(()));
+        assert_eq!(cfg.paths(), ["puppet/safina.aom"]);
+        assert_eq!(
+            toml::from_str::<AvatarConfig>(&toml::to_string(&cfg).unwrap()).unwrap(),
+            cfg
+        );
+
+        let broken = |change: fn(&mut PuppetConfig)| {
+            let mut cfg = cfg.clone();
+            change(cfg.puppet.as_mut().unwrap());
+            cfg.check().unwrap_err()
+        };
+        assert!(broken(|p| p.model.clear()).contains("puppet.model"));
+        assert!(broken(|p| p.idle = Some(String::new())).contains("puppet.idle"));
+        fn key(k: &str, v: &str) -> (String, String) {
+            (k.to_string(), v.to_string())
+        }
+        assert!(broken(|p| p.actions = [key("wave", "")].into()).contains("puppet.actions.wave"));
+        assert!(broken(|p| p.actions = [key("", "wave")].into()).contains("puppet.actions"));
+        assert!(
+            broken(|p| p.expressions = [key("smug", "x")].into())
+                .contains("puppet.expressions.smug")
+        );
+        assert!(
+            broken(|p| p.expressions = [key("happy", "")].into())
+                .contains("puppet.expressions.happy")
+        );
+    }
+
+    #[test]
+    fn preferences_and_a_face_survive_a_rewrite() {
+        let cfg: AvatarConfig = toml::from_str(
+            "prefer = \"sprite\"\n[sprite]\ndefault_pose = \"n\"\nface = [1, 2, 3, 4]\n\
+             [sprite.poses.n]\nbase = \"n.png\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.sprite.as_ref().unwrap().face, Some([1, 2, 3, 4]));
+        let again = toml::from_str::<AvatarConfig>(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(again, cfg);
     }
 }

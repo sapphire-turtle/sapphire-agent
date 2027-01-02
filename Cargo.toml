@@ -9,6 +9,7 @@ members = [
     "crates/sapphire-agent-cli",
     "crates/sapphire-agent-core",
     "crates/sapphire-agent-gui",
+    "crates/sapphire-agent-render",
     "crates/sapphire-agent-server",
 ]
 # The ESP32-S3 recorder firmware is its own nested workspace (own lockfile and

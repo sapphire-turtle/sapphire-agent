@@ -5,18 +5,18 @@
 //! the default avatar's loading screen while it downloads.
 //!
 //! Each part is an egui area of its own above `Order::Background`, so the
-//! renderer's avatar shows through everywhere else.
+//! avatar shows through everywhere else.
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
-use sapphire_agent_core::ClientCaps;
 use sapphire_framework_gui::i18n::Message;
 
+use super::anchor;
 use super::bubble::{self, Absence, BubbleContent};
 use super::{CompanionPrefs, CompanionRequest, Gesture, Overlay, OverlayInput, Speech};
 use crate::avatar::{
-    ActiveRenderer, AvatarAssets, AvatarBounds, AvatarState, DeclaredAvatar, DefaultAvatar, Flow,
+    ActiveRenderer, AvatarBounds, AvatarConfigState, AvatarViewClient, DefaultAvatar, Flow,
     RendererError,
 };
 use crate::chat::{ChatBridge, ChatEntry, ChatRole, ChatState, Session, TurnState};
@@ -47,17 +47,15 @@ fn icon_image<'a>(ui: &egui::Ui, src: egui::ImageSource<'a>) -> egui::Image<'a> 
         .tint(ui.visuals().text_color())
 }
 
-/// The avatar as the overlay sees it: where it is, who draws it and what
-/// to declare with a turn. `state` stays a `Mut` so the frame marks it
-/// changed only when a turn actually starts: renderers react to a change.
+/// The avatar as the overlay sees it: the view a turn names, where it is,
+/// whether it is drawn and why not.
 #[derive(SystemParam)]
 pub(crate) struct Avatar<'w> {
-    declared: Res<'w, DeclaredAvatar>,
-    state: ResMut<'w, AvatarState>,
+    view: Res<'w, AvatarViewClient>,
     bounds: Res<'w, AvatarBounds>,
     active: Res<'w, ActiveRenderer>,
     error: Res<'w, RendererError>,
-    assets: Res<'w, AvatarAssets>,
+    config: Res<'w, AvatarConfigState>,
 }
 
 /// The overlay's own state, beyond what [`Overlay`] holds.
@@ -78,12 +76,13 @@ pub(crate) fn ui(
     mut contexts: EguiContexts,
     mut chat: ResMut<ChatState>,
     bridge: Res<ChatBridge>,
-    mut avatar: Avatar,
+    avatar: Avatar,
     mut parts: Parts,
     mut requests: MessageWriter<CompanionRequest>,
     mut settings: Option<NonSendMut<GuiSettings>>,
     mut default_avatar: ResMut<DefaultAvatar>,
     mut input_was_open: Local<bool>,
+    mut stands: Local<Option<egui::Rect>>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
@@ -106,8 +105,11 @@ pub(crate) fn ui(
 
     let screen = ctx.content_rect();
     let body = avatar.bounds.0.map(|b| {
-        egui::Rect::from_min_max(egui::pos2(b.min.x, b.min.y), egui::pos2(b.max.x, b.max.y))
+        let now =
+            egui::Rect::from_min_max(egui::pos2(b.min.x, b.min.y), egui::pos2(b.max.x, b.max.y));
+        anchor::steady(*stands, now, screen.center().x)
     });
+    *stands = body;
     let mut next = *parts.overlay;
     let failed = match &chat.session {
         Session::Failed { message } => Some(message.clone()),
@@ -121,12 +123,14 @@ pub(crate) fn ui(
         parts.time.elapsed(),
     );
     let absence = bubble::absence(
-        *avatar.active,
+        avatar.active.0.is_some(),
+        avatar.config.config.as_ref(),
+        parts.prefs.display_mode,
         avatar.error.0.as_deref(),
-        avatar.assets.loaded.is_some(),
-        avatar.assets.error.as_deref(),
+        avatar.config.error.as_deref(),
     )
-    .filter(|_| chat.turn == TurnState::Idle && content.is_none());
+    // Without the agent there is no avatar either, which goes without saying.
+    .filter(|_| chat.turn == TurnState::Idle && content.is_none() && failed.is_none());
     if content.is_some() || absence.is_some() || failed.is_some() || layout.banner {
         let (at, pivot) = match body {
             Some(body) => (
@@ -231,11 +235,7 @@ pub(crate) fn ui(
                         if (send.clicked() || enter_pressed)
                             && let Some(text) = chat.take_submission()
                         {
-                            avatar.state.turn_started();
-                            let caps = ClientCaps {
-                                avatar: avatar.declared.0.clone(),
-                            };
-                            bridge.submit_chat(text, caps);
+                            bridge.submit_chat(text, avatar.view.caps());
                             // Keep typing: the input stays open for the next line.
                             edit.request_focus();
                         }

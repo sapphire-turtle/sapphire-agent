@@ -21,9 +21,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine as _;
+use sapphire_agent_core::render::ToWorker;
 use sapphire_agent_core::{
-    Attachment, ClientCaps, HISTORY, KIND_ACTION, KIND_EXPRESSION, KIND_POSE, KIND_TOOL_END,
-    KIND_TOOL_START, OPEN, PROGRESS, SEND, SESSIONS,
+    Attachment, ClientCaps, HISTORY, KIND_TOOL_END, KIND_TOOL_START, OPEN, PROGRESS, SEND, SESSIONS,
 };
 use sapphire_framework::ipc::{PeerHandle, RequestCtx, Router, RpcError, codes};
 use serde::Deserialize;
@@ -34,6 +34,7 @@ use super::{
     ServeState, TurnHost, open_session, run_llm_turn, session_history, session_list,
     spawn_session_title,
 };
+use crate::avatar_hub::{AvatarHub, ViewHandle};
 use crate::avatar_store::AvatarStore;
 use crate::default_avatar::DefaultInstaller;
 use crate::provider::ChatMessage;
@@ -50,6 +51,8 @@ pub struct ChatTunnel {
     state: Arc<OnceLock<Arc<ServeState>>>,
     /// The avatar's files, opened with the agent in [`attach`](Self::attach).
     avatar: Arc<OnceLock<Arc<AvatarStore>>>,
+    /// Draws it; filled in [`attach`](Self::attach) too.
+    hub: Arc<OnceLock<Arc<AvatarHub>>>,
     /// Installs the default avatar; filled once the agent is built.
     default_avatar: Arc<OnceLock<Arc<DefaultInstaller>>>,
     /// Why there is no agent, on a server that came up without one.
@@ -167,6 +170,7 @@ impl ChatTunnel {
     /// Start answering, with the agent now built.
     pub fn attach(&self, state: Arc<ServeState>) {
         let store = AvatarStore::new(state.workspace.dir().join("avatar"), avatar_staging_dir());
+        let _ = self.hub.set(Arc::clone(&state.avatar_hub));
         if self.state.set(state).is_err() {
             warn!("chat tunnel: attached twice; keeping the first agent");
         }
@@ -192,6 +196,8 @@ impl ChatTunnel {
         let send = self.clone();
         let history = self.clone();
         let sessions = self.clone();
+        let router =
+            super::avatar_view::register(router, Arc::clone(&self.hub), self.agentless.clone());
         let router = super::avatar_ipc::register(
             router,
             Arc::clone(&self.avatar),
@@ -276,11 +282,19 @@ impl ChatTunnel {
             )));
         }
 
+        let view = params
+            .client
+            .avatar
+            .and_then(|avatar| state.avatar_hub.view(&avatar.view_id));
+        let avatar = view.as_ref().and_then(|view| {
+            let caps = view.caps()?;
+            Some(AvatarTurn::new(caps, Arc::new(view.clone())))
+        });
+        let _turn = view.map(TurnOnView::start);
         let host = Arc::new(IpcProgress {
             peer: ctx.peer,
             session_id: params.session_id.clone(),
-            client: params.client,
-            avatar: OnceLock::new(),
+            avatar,
             error: Mutex::new(None),
         });
         let outcome = run_llm_turn(
@@ -325,61 +339,50 @@ impl ChatTunnel {
 struct IpcProgress {
     peer: PeerHandle,
     session_id: String,
-    /// What the client declared on this turn.
-    client: ClientCaps,
-    /// The turn's avatar, built from `client` on first ask. Held rather
-    /// than rebuilt per ask: the `AvatarTurn` carries the turn's one
-    /// gesture, and an `IpcProgress` lives exactly one [`SEND`].
-    avatar: OnceLock<Option<Arc<AvatarTurn>>>,
+    /// The turn's avatar: what the client's view had loaded when it began.
+    /// Held rather than rebuilt per ask: the `AvatarTurn` carries the turn's
+    /// one gesture, and an `IpcProgress` lives exactly one [`SEND`].
+    avatar: Option<Arc<AvatarTurn>>,
     /// What [`TurnHost::turn_error`] reported, for the answer to carry.
     error: Mutex<Option<String>>,
 }
 
-/// Where an [`AvatarTurn`]'s cues go: [`PROGRESS`] notifications to the
-/// client that declared the avatar. Its own type rather than
-/// [`IpcProgress`] itself, which holds the `AvatarTurn` and so cannot also
-/// be held by it.
-struct IpcAvatarSink {
-    peer: PeerHandle,
-    session_id: String,
-}
-
+/// Cues move the character on the server; the client sees it in the picture.
 #[async_trait::async_trait]
-impl AvatarSink for IpcAvatarSink {
+impl AvatarSink for ViewHandle {
     async fn expression(&self, name: &str, intensity: f32) {
-        // Best effort, as for tool events.
-        let _ = self
-            .peer
-            .notify(
-                PROGRESS,
-                json!({
-                    "session_id": self.session_id,
-                    "kind": KIND_EXPRESSION,
-                    "expression": name,
-                    "intensity": intensity,
-                }),
-            )
-            .await;
+        let name = name.to_owned();
+        self.cue(|view| ToWorker::Expression {
+            view,
+            name,
+            intensity,
+        });
     }
 
     async fn action(&self, name: &str) {
-        let _ = self
-            .peer
-            .notify(
-                PROGRESS,
-                json!({ "session_id": self.session_id, "kind": KIND_ACTION, "action": name }),
-            )
-            .await;
+        let name = name.to_owned();
+        self.cue(|view| ToWorker::Action { view, name });
     }
 
     async fn pose(&self, name: &str) {
-        let _ = self
-            .peer
-            .notify(
-                PROGRESS,
-                json!({ "session_id": self.session_id, "kind": KIND_POSE, "pose": name }),
-            )
-            .await;
+        let name = name.to_owned();
+        self.cue(|view| ToWorker::Pose { view, name });
+    }
+}
+
+/// Tells a view that a turn runs, and when it is over, however it ends.
+struct TurnOnView(ViewHandle);
+
+impl TurnOnView {
+    fn start(view: ViewHandle) -> Self {
+        view.cue(|view| ToWorker::TurnStarted { view });
+        Self(view)
+    }
+}
+
+impl Drop for TurnOnView {
+    fn drop(&mut self) {
+        self.0.cue(|view| ToWorker::TurnFinished { view });
     }
 }
 
@@ -411,25 +414,19 @@ impl TurnHost for IpcProgress {
     }
 
     fn avatar(&self) -> Option<Arc<AvatarTurn>> {
-        self.avatar
-            .get_or_init(|| {
-                let caps = self.client.avatar.clone()?;
-                let sink = IpcAvatarSink {
-                    peer: self.peer.clone(),
-                    session_id: self.session_id.clone(),
-                };
-                Some(AvatarTurn::new(caps, Arc::new(sink)))
-            })
-            .clone()
+        self.avatar.clone()
     }
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::avatar_hub::fake::{FakeWorker, Stage, spec};
+    use crate::avatar_hub::{Status, View};
     use crate::provider::ContentPart;
     use crate::provider::{ChatResponse, ToolCall};
-    use sapphire_agent_core::{APP_API, ChatClient, ChatEvent, Turn};
+    use sapphire_agent_core::render::{FromWorker, Renderer, ToWorker};
+    use sapphire_agent_core::{APP_API, AvatarView, ChatClient, ChatEvent, Turn};
     use sapphire_framework::ipc::{Client, ClientInfo, Connection, ManagedBy, ServerInfo, serve};
 
     const APP: &str = "sapphire-agent";
@@ -443,8 +440,13 @@ pub(super) mod tests {
     /// The same, as the bare IPC client, for calls the typed client cannot
     /// make (a field it has no type for).
     async fn connected_raw(tunnel: &ChatTunnel) -> Client {
+        connected_to(tunnel.router(Router::new())).await
+    }
+
+    /// A client of these methods, in process.
+    pub(in crate::serve) async fn connected_to(router: Router) -> Client {
         let (server_end, client_end) = Connection::pair();
-        let router = Arc::new(tunnel.router(Router::new()));
+        let router = Arc::new(router);
         let server_info = ServerInfo {
             version: "test".into(),
             api: 1,
@@ -599,85 +601,29 @@ pub(super) mod tests {
             .collect()
     }
 
-    /// The model's `set_expression` reaches the client that declared the
-    /// avatar as an expression event, and only the tools its declaration
-    /// supports were offered.
-    #[tokio::test]
-    async fn an_expression_tool_call_reaches_the_client_as_an_event() {
-        let (state, log) = ServeState::for_test_scripted_with_log(
-            false,
-            vec![
-                call_tool("set_expression", json!({"expression": "happy"})),
-                reply_text("done"),
-            ],
-        );
-        state
-            .tools
-            .register_tool(Box::new(crate::tools::avatar_tools::SetExpressionTool))
-            .await;
-        state
-            .tools
-            .register_tool(Box::new(crate::tools::avatar_tools::PlayActionTool))
-            .await;
+    /// A tunnel whose agent has the avatar tools and answers `responses`,
+    /// a client of it, and the hub whose worker the test plays.
+    async fn with_avatar(
+        responses: Vec<ChatResponse>,
+    ) -> (ChatClient, Stage, crate::serve::ChatLog) {
+        let (mut state, log) = ServeState::for_test_scripted_with_log(false, responses);
+        let stage = Stage::new();
+        Arc::get_mut(&mut state).unwrap().avatar_hub = stage.hub.clone();
+        use crate::tools::avatar_tools::*;
+        state.tools.register_tool(Box::new(SetExpressionTool)).await;
+        state.tools.register_tool(Box::new(PlayActionTool)).await;
+        state.tools.register_tool(Box::new(SetPoseTool)).await;
         let tunnel = ChatTunnel::default();
         tunnel.attach(state);
-        let chat = connected(&tunnel).await;
-
-        let opened = chat.open(None).await.unwrap();
-        let client = ClientCaps {
-            avatar: Some(sapphire_agent_core::AvatarCaps {
-                expressions: vec!["neutral".into(), "happy".into()],
-                actions: vec![],
-                poses: vec![],
-            }),
-        };
-        let turn = Turn {
-            content: "hi",
-            attachments: &[],
-            client: &client,
-        };
-        let mut expressions = Vec::new();
-        let reply = chat
-            .send(&opened.session_id, turn, |e| {
-                if let ChatEvent::Expression { name, intensity } = e {
-                    expressions.push((name, intensity));
-                }
-            })
-            .await
-            .unwrap();
-        assert_eq!(reply, "done");
-        assert_eq!(expressions, [("happy".to_owned(), 1.0)]);
-        // No actions declared, so no `play_action` to offer.
-        assert_eq!(avatar_tools_offered(&log), ["set_expression"]);
+        (connected(&tunnel).await, stage, log)
     }
 
-    /// A declared stance is what makes `set_pose` offered.
-    #[tokio::test]
-    async fn a_declared_pose_offers_set_pose() {
-        let (state, log) =
-            ServeState::for_test_scripted_with_log(false, vec![reply_text("hello back")]);
-        state
-            .tools
-            .register_tool(Box::new(crate::tools::avatar_tools::SetExpressionTool))
-            .await;
-        state
-            .tools
-            .register_tool(Box::new(crate::tools::avatar_tools::PlayActionTool))
-            .await;
-        state
-            .tools
-            .register_tool(Box::new(crate::tools::avatar_tools::SetPoseTool))
-            .await;
-        let tunnel = ChatTunnel::default();
-        tunnel.attach(state);
-        let chat = connected(&tunnel).await;
-
+    /// Run a turn of a client that shows this view.
+    async fn turn_with(chat: &ChatClient, view_id: &str) -> anyhow::Result<String> {
         let opened = chat.open(None).await.unwrap();
         let client = ClientCaps {
-            avatar: Some(sapphire_agent_core::AvatarCaps {
-                expressions: vec!["neutral".into()],
-                actions: vec![],
-                poses: vec!["normal".into()],
+            avatar: Some(AvatarView {
+                view_id: view_id.to_owned(),
             }),
         };
         let turn = Turn {
@@ -685,8 +631,112 @@ pub(super) mod tests {
             attachments: &[],
             client: &client,
         };
-        chat.send(&opened.session_id, turn, |_| {}).await.unwrap();
+        chat.send(&opened.session_id, turn, |_| {}).await
+    }
+
+    /// A view with everything loaded, and its worker.
+    async fn loaded_view(stage: &mut Stage) -> (View, FakeWorker, u32) {
+        let view = stage.hub.open(spec(200));
+        let mut worker = stage.ready_worker().await;
+        let (id, _) = worker.opened().await;
+        worker.loaded(id).await;
+        let mut status = view.status();
+        let loaded = |s: &Status| matches!(s, Status::Loaded { .. });
+        status.wait_for(loaded).await.unwrap();
+        (view, worker, id)
+    }
+
+    /// The model's `set_expression` moves the character in the client's view.
+    #[tokio::test]
+    async fn an_expression_tool_call_reaches_the_view() {
+        let (chat, mut stage, _) = with_avatar(vec![
+            call_tool("set_expression", json!({"expression": "happy"})),
+            reply_text("done"),
+        ])
+        .await;
+        let (view, mut worker, id) = loaded_view(&mut stage).await;
+        assert_eq!(turn_with(&chat, &view.id).await.unwrap(), "done");
+        assert_eq!(worker.next().await, ToWorker::TurnStarted { view: id });
+        let happy = ToWorker::Expression {
+            view: id,
+            name: "happy".into(),
+            intensity: 1.0,
+        };
+        assert_eq!(worker.next().await, happy);
+        assert_eq!(worker.next().await, ToWorker::TurnFinished { view: id });
+    }
+
+    /// What can be asked of the character is what the worker loaded.
+    #[tokio::test]
+    async fn tools_offered_are_those_of_the_loaded_avatar() {
+        let (chat, mut stage, log) = with_avatar(vec![reply_text("x")]).await;
+        let view = stage.hub.open(spec(200));
+        let mut worker = stage.ready_worker().await;
+        let (id, _) = worker.opened().await;
+        worker
+            .say(FromWorker::Loaded {
+                view: id,
+                renderer: Renderer::Vrm,
+                caps: sapphire_agent_core::AvatarCaps {
+                    expressions: vec!["neutral".into()],
+                    actions: vec![],
+                    poses: vec!["normal".into()],
+                },
+            })
+            .await;
+        let loaded = |s: &Status| matches!(s, Status::Loaded { .. });
+        view.status().wait_for(loaded).await.unwrap();
+        turn_with(&chat, &view.id).await.unwrap();
         assert_eq!(avatar_tools_offered(&log), ["set_expression", "set_pose"]);
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_view_offers_no_avatar_tools() {
+        let (chat, mut stage, log) = with_avatar(vec![reply_text("x")]).await;
+        let view = stage.hub.open(spec(200));
+        let mut worker = stage.ready_worker().await;
+        let (id, _) = worker.opened().await;
+        let reason = "no avatar is set up".into();
+        worker.say(FromWorker::ViewError { view: id, reason }).await;
+        let failed = |s: &Status| matches!(s, Status::Unavailable(_));
+        view.status().wait_for(failed).await.unwrap();
+        turn_with(&chat, &view.id).await.unwrap();
+        assert!(avatar_tools_offered(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_view_id_is_a_turn_without_an_avatar() {
+        let (chat, _stage, log) = with_avatar(vec![reply_text("x")]).await;
+        assert_eq!(turn_with(&chat, "gone").await.unwrap(), "x");
+        assert!(avatar_tools_offered(&log).is_empty());
+    }
+
+    /// The window was closed, or the worker crashed, while the model thought.
+    #[tokio::test]
+    async fn a_view_closed_during_the_turn_does_not_fail_it() {
+        let (chat, mut stage, _) = with_avatar(vec![
+            call_tool("set_expression", json!({"expression": "happy"})),
+            reply_text("done"),
+        ])
+        .await;
+        let (view, mut worker, id) = loaded_view(&mut stage).await;
+        let view_id = view.id.clone();
+        let close = async {
+            assert_eq!(worker.next().await, ToWorker::TurnStarted { view: id });
+            drop(view);
+        };
+        let (reply, ()) = tokio::join!(turn_with(&chat, &view_id), close);
+        assert_eq!(reply.unwrap(), "done");
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_still_finishes_on_the_view() {
+        // A provider out of answers fails.
+        let (chat, mut stage, _) = with_avatar(Vec::new()).await;
+        let (view, mut worker, id) = loaded_view(&mut stage).await;
+        assert!(turn_with(&chat, &view.id).await.is_err());
+        assert_eq!(worker.next().await, ToWorker::TurnStarted { view: id });
+        assert_eq!(worker.next().await, ToWorker::TurnFinished { view: id });
     }
 
     /// A client that declared nothing is offered neither avatar tool.
@@ -790,7 +840,7 @@ pub(super) mod tests {
                 json!({
                     "session_id": opened["session_id"],
                     "content": "hi",
-                    "client": { "future": 1, "avatar": { "expressions": ["happy"], "actions": [], "x": 2 } },
+                    "client": { "future": 1, "avatar": { "view_id": "v", "x": 2 } },
                 }),
             )
             .await

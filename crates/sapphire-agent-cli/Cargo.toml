@@ -1,26 +1,32 @@
 [package]
 name = "sapphire-agent-cli"
 # Released together with the two editions that run it, `sapphire-agent-headless`
-# and `sapphire-agent-desktop` (release-plz.toml). Published as the CLI binary
-# up to 0.8.0, so this name resumes at 0.12.0.
+# and `sapphire-agent-desktop` (release-plz.toml). On crates.io up to 0.16.
 version = "0.16.1"
 edition.workspace = true
 description = "The command line of sapphire-agent's two editions, the headless one and the desktop app: its commands, the framework's and its own, which run the agent or talk to it"
 license.workspace = true
 repository.workspace = true
+# The render crate depends on ayatsuri_2d, which is only in git; crates.io
+# refuses that.
+publish = false
 homepage = "https://github.com/fluo10/sapphire-agent"
 keywords = ["ai", "agent", "anthropic", "matrix", "discord"]
 categories = ["command-line-utilities"]
 
 [features]
-default = ["redb-store", "voice-sherpa"]
+default = ["redb-store", "voice-sherpa", "render"]
 # The server's features, passed through so an edition built with
 # `--no-default-features` can leave them out (see sapphire-agent-server).
 redb-store = ["sapphire-agent-server/redb-store"]
 voice-sherpa = ["sapphire-agent-server/voice-sherpa"]
+# Compile in `render-worker`, which draws the avatar with bevy. Without it the
+# command answers that rendering is unavailable.
+render = ["dep:sapphire-agent-render"]
 
 [dependencies]
 sapphire-agent-server = { path = "../sapphire-agent-server", version = "0.16.1", default-features = false }
+sapphire-agent-render = { path = "../sapphire-agent-render", optional = true }
 # The local chat protocol and its client, for `chat`.
 sapphire-agent-core = { path = "../sapphire-agent-core", version = "0.13.0" }
 # The framework's verbs (`serve`, `status`, `workspace`, …), which sit beside

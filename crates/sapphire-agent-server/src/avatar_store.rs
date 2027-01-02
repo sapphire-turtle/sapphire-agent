@@ -88,7 +88,7 @@ pub(crate) fn validate_path(path: &str) -> Result<(), AvatarError> {
 
 /// Hidden or in-flight names never belong in the manifest: a copy in
 /// progress is partial, and the workspace sync must not mistake it for a file.
-fn is_transient(name: &str) -> bool {
+pub(crate) fn is_transient(name: &str) -> bool {
     name.starts_with('.') || name.ends_with(".uploading")
 }
 
@@ -614,6 +614,7 @@ mod tests {
                 .iter()
                 .map(|(k, p)| (k.to_string(), p.clone()))
                 .collect(),
+            ..Default::default()
         }
     }
 
@@ -647,6 +648,7 @@ mod tests {
                 actions: [("peace".to_string(), "actions/peace.vrma".to_string())].into(),
             }),
             sprite: None,
+            ..Default::default()
         };
         f.store.set_config(&cfg).unwrap();
         let m = f.store.manifest().unwrap();
@@ -673,6 +675,7 @@ mod tests {
                     pose("sprite/normal.png", &[("happy", "sprite/h.png")]),
                 )],
             )),
+            ..Default::default()
         };
         let Err(AvatarError::Invalid(m)) = f.store.set_config(&cfg) else {
             panic!("a missing expression image is refused");
@@ -689,6 +692,7 @@ mod tests {
         let cfg = AvatarConfig {
             vrm: None,
             sprite: Some(sprite("x", &[("normal", pose("n.png", &[]))])),
+            ..Default::default()
         };
         let Err(AvatarError::Invalid(m)) = f.store.set_config(&cfg) else {
             panic!("a default pose outside the poses is refused");
@@ -707,6 +711,7 @@ mod tests {
             .set_config(&AvatarConfig {
                 vrm: Some(vrm("m.vrm")),
                 sprite: Some(sprite("normal", &[("normal", pose("p.png", &[]))])),
+                ..Default::default()
             })
             .unwrap();
         for used in ["m.vrm", "p.png"] {

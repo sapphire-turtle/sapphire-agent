@@ -1,0 +1,56 @@
+[package]
+name = "sapphire-agent-render"
+version = "0.1.0"
+edition.workspace = true
+description = "Draws sapphire-agent's avatar without a window: the body of the `render-worker` process"
+license.workspace = true
+repository.workspace = true
+# A library inside the two editions' binaries; the puppet runtime it uses is
+# only in git, which crates.io refuses.
+publish = false
+
+[dependencies]
+# The messages the worker speaks, and the avatar's config.
+sapphire-agent-core = { path = "../sapphire-agent-core", version = "0.13.0" }
+anyhow.workspace = true
+serde_json.workspace = true
+toml = "1.0"
+tracing = "0.1"
+# No window: neither `bevy_winit`, `x11` nor `wayland` belongs here.
+bevy = { version = "0.20", default-features = false, features = [
+    "bevy_render",
+    "bevy_window",
+    "bevy_core_pipeline",
+    "bevy_image",
+    "bevy_pbr",
+    "bevy_gltf",
+    "bevy_animation",
+    "bevy_sprite",
+    "bevy_sprite_render",
+    # Not used, but the desktop enables it, and `bevy_sprite` then wants the
+    # text plugin: on here too, so that the tests draw what the desktop does.
+    "bevy_text",
+    "png",
+    "jpeg",
+    "multi_threaded",
+    # Without it a VRM scene panics on a type nothing registered.
+    "reflect_auto_register",
+] }
+# VRM models and their VRMA clips.
+bevy_vrm1 = "0.11"
+# The 2D puppet: the MIT part of ayatsuri_2d, which is not on crates.io
+# (Ayatsuri2D/ayatsuri_2d#129). Its other crates are GPL-3.0.
+ayatsuri-core = { git = "https://github.com/Ayatsuri2D/ayatsuri_2d", tag = "v0.6.6" }
+ayatsuri-format = { git = "https://github.com/Ayatsuri2D/ayatsuri_2d", tag = "v0.6.6" }
+bytemuck = { version = "1", features = ["derive"] }
+# Asks for a GPU before bevy does, which panics without one. The version bevy
+# is built on.
+wgpu = "30"
+# Irregular blinks.
+fastrand = "2"
+pollster = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+lz4_flex = "0.14"
+
+[dev-dependencies]
+tempfile = "3"

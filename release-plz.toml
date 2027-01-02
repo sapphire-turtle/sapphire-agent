@@ -23,10 +23,17 @@ changelog_config = "./cliff.toml"
 
 # The headless edition: the `sapphire-agent` binary without the GUI. A new
 # crate at 0.12.0; up to 0.11.2 the binary was published as `sapphire-agent`.
+#
+# Neither it nor the two libraries below go to crates.io after 0.16: the render
+# crate they reach depends on ayatsuri_2d, which is only in git, and cargo
+# refuses to publish that. `git_only` and `publish` are explained at
+# sapphire-agent-desktop.
 [[package]]
 name = "sapphire-agent-headless"
 version_group = "app"
 changelog_path = "./headless/CHANGELOG.md"
+git_only = true
+publish = false
 git_tag_enable = true
 git_release_enable = true
 git_tag_name = "v{{ version }}"
@@ -34,15 +41,26 @@ git_release_name = "v{{ version }}"
 
 # The command line both editions run, and the app server it starts — the
 # agent itself. They move with the editions: nothing outside this workspace
-# builds on them. Both names were published as binaries up to 0.8.0, so they
-# resume at 0.12.0.
+# builds on them.
 [[package]]
 name = "sapphire-agent-cli"
 version_group = "app"
+git_only = true
+publish = false
+git_tag_name = "v{{ version }}"
 
 [[package]]
 name = "sapphire-agent-server"
 version_group = "app"
+git_only = true
+publish = false
+git_tag_name = "v{{ version }}"
+
+# Inside the editions' binaries, like the GUI below: its changes ship as
+# theirs.
+[[package]]
+name = "sapphire-agent-render"
+release = false
 
 [[package]]
 name = "sapphire-agent-core"

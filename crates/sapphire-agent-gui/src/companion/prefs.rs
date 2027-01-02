@@ -112,7 +112,7 @@ mod tests {
         let path = dir.path().join("sub").join("companion.toml");
 
         let prefs = CompanionPrefs {
-            display_mode: DisplayMode::Sprite,
+            display_mode: DisplayMode::TwoD,
             revert_secs: 45,
             show_buttons: true,
             window: Some(WindowPlacement {
@@ -140,6 +140,25 @@ mod tests {
             CompanionPrefs::load(&dir.path().join("missing.toml")),
             CompanionPrefs::default()
         );
+    }
+
+    #[test]
+    fn old_display_modes_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("companion.toml");
+        for (old, mode) in [
+            ("Auto", DisplayMode::Auto),
+            ("Vrm", DisplayMode::Vrm),
+            ("Sprite", DisplayMode::TwoD),
+        ] {
+            std::fs::write(
+                &path,
+                format!("display_mode = \"{old}\"\nrevert_secs = 90\n"),
+            )
+            .unwrap();
+            let prefs = CompanionPrefs::load(&path);
+            assert_eq!((prefs.display_mode, prefs.revert_secs), (mode, 90), "{old}");
+        }
     }
 
     #[test]

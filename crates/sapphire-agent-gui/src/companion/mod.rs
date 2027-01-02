@@ -2,14 +2,14 @@
 //! drawn over the avatar, and the gestures that open them (spec §5).
 //!
 //! The overlay is transparent: no panel covers the window, so whatever
-//! the active renderer draws shows beneath, and the bubble, the input box,
+//! the avatar's picture shows beneath, and the bubble, the input box,
 //! the history and the menu are each an egui area of their own. Only the
 //! settings, while open, fill the window.
 //!
 //! - [`gesture`]: what the pointer means (pure).
 //! - [`bubble`]: what the bubble says and for how long (pure).
 //! - [`prefs`]: the companion's preferences on this device.
-//! - [`file_pick`]: the host's file dialog, for renderer panels.
+//! - [`file_pick`]: the host's file dialog, for the Character page.
 //! - `view`: the egui of it all.
 //!
 //! Each frame, [`pointer_input`] turns the mouse and keyboard into
@@ -18,10 +18,12 @@
 //! acts on them: the desktop presenter moves the window on `StartDrag`,
 //! and the GUI exits on `Quit`.
 
+mod anchor;
 pub mod bubble;
 pub mod character_page;
 pub mod file_pick;
 pub mod gesture;
+pub(crate) mod panels;
 pub mod prefs;
 pub(crate) mod view;
 
@@ -167,7 +169,6 @@ impl Plugin for CompanionPlugin {
             .init_resource::<PointerWanted>()
             .init_resource::<CursorOverride>()
             .init_resource::<Speech>()
-            .init_resource::<character_page::RendererPanels>()
             .add_systems(
                 Update,
                 (

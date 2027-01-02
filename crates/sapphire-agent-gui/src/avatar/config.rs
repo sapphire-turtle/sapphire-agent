@@ -1,240 +1,170 @@
-//! Fetching the avatar's files from the agent and keeping them in a local
-//! cache, named by their sha256 and their extension (`<sha256>.<ext>`).
-//!
-//! Pure of bevy except for the [`AvatarAssets`] `Resource` derive and the
-//! [`AssetPath`] [`LoadedAvatar::asset_path`] hands out. The files come
-//! from an [`AvatarSource`] so the agent is not the only place an avatar
-//! can come from.
+//! The avatar's config as the agent has it, for the settings page, and the
+//! changes the page makes to it ([`AvatarOps`]).
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use anyhow::{Context as _, Result, anyhow, bail};
-use bevy::asset::AssetPath;
-use bevy::asset::io::AssetSourceId;
-use bevy::prelude::Resource;
-use sapphire_agent_core::{AvatarConfig, AvatarFile, AvatarManifest, ChatClient};
-use sha2::{Digest as _, Sha256};
+use anyhow::{Context as _, Result, anyhow};
+use bevy::math::UVec2;
+use bevy::prelude::{Local, Real, Res, ResMut, Resource, Time};
+use sapphire_agent_core::{AvatarConfig, ChatClient};
 use tokio::runtime::Handle;
+use tokio::sync::mpsc;
 
-/// Where an avatar and its files come from. The agent is the source today;
-/// this is the one place another (a bundled avatar) plugs in.
-#[async_trait::async_trait]
-pub trait AvatarSource: Send + Sync {
-    /// The avatar's config and the files it has.
-    async fn manifest(&self) -> Result<AvatarManifest>;
-    /// One file, by its avatar-relative path.
-    async fn fetch(&self, path: &str) -> Result<Vec<u8>>;
-}
+use crate::Waker;
+use crate::chat::{ChatBridge, SyncRequested};
+use crate::companion::panels::header::{HEADER_LEN, image_info};
 
-#[async_trait::async_trait]
-impl AvatarSource for ChatClient {
-    async fn manifest(&self) -> Result<AvatarManifest> {
-        self.avatar_manifest().await
-    }
-    async fn fetch(&self, path: &str) -> Result<Vec<u8>> {
-        self.avatar_download(path).await
-    }
-}
-
-/// Lowercase hex sha256, as the agent's manifest writes it.
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-/// Whether `s` is a hash this cache would have written: it names a file
-/// inside the cache directory and nothing else.
-fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// The bevy asset source the cache is served under:
-/// `companion-avatar://<cache name>`. The host registers it with
-/// [`super::register_asset_source`].
-pub const ASSET_SOURCE: &str = "companion-avatar";
-
-/// The cache's name for the file at the avatar-relative `path` whose bytes
-/// hash to `sha256`: the hash, then the path's extension in lowercase,
-/// which bevy picks a loader by (`model.VRM` → `<sha256>.vrm`). An
-/// extension other than ASCII letters and digits is left off. `None` when
-/// `sha256` is not one, so a name never leaves the cache directory.
-pub fn cache_name(sha256: &str, path: &str) -> Option<String> {
-    if !is_sha256_hex(sha256) {
-        return None;
-    }
-    let extension = std::path::Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .map(str::to_ascii_lowercase);
-    Some(match extension {
-        Some(extension) => format!("{sha256}.{extension}"),
-        None => sha256.to_owned(),
-    })
-}
-
-/// A directory of files each named by the sha256 of its bytes and the
-/// extension of the avatar path they came from ([`cache_name`]).
-pub struct Cache {
-    dir: PathBuf,
-}
-
-impl Cache {
-    pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
-    }
-
-    /// `<app cache>/companion-avatar`, or `None` where the platform has no
-    /// cache directory.
-    pub fn default_dir() -> Option<PathBuf> {
-        Some(
-            corundum_framework_platform::dirs::AppDirs::new(sapphire_agent_core::APP)?
-                .cache()
-                .join("companion-avatar"),
-        )
-    }
-
-    /// Where the file at avatar `path` with these bytes is kept; `None`
-    /// when `sha256` is not a sha256.
-    pub fn path_of(&self, sha256: &str, path: &str) -> Option<PathBuf> {
-        cache_name(sha256, path).map(|name| self.dir.join(name))
-    }
-
-    pub fn has(&self, sha256: &str, path: &str) -> bool {
-        self.path_of(sha256, path).is_some_and(|p| p.is_file())
-    }
-
-    /// Store `bytes`, the file at avatar `path`, under `expected_sha256`;
-    /// refuses bytes that hash to something else. Written to a temporary
-    /// file and renamed, so a half-written file never has a hash name.
-    pub fn put(&self, expected_sha256: &str, path: &str, bytes: &[u8]) -> Result<PathBuf> {
-        let Some(name) = cache_name(expected_sha256, path) else {
-            bail!("{expected_sha256:?} is not a sha256");
-        };
-        let actual = sha256_hex(bytes);
-        if actual != expected_sha256 {
-            bail!("hash is {actual}, expected {expected_sha256}");
-        }
-        std::fs::create_dir_all(&self.dir)
-            .with_context(|| format!("cannot create {}", self.dir.display()))?;
-        let tmp = self.dir.join(format!(".{name}.{}.tmp", std::process::id()));
-        let written = std::fs::File::create(&tmp).and_then(|mut f| {
-            f.write_all(bytes)?;
-            f.sync_all()
-        });
-        let dest = self.dir.join(name);
-        let done = written.and_then(|()| std::fs::rename(&tmp, &dest));
-        if let Err(e) = done {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("cannot write {}", dest.display()));
-        }
-        Ok(dest)
-    }
-}
-
-/// The files the config references whose bytes the cache lacks, once per
-/// distinct cache name. Files the config does not reference are not
-/// wanted.
-pub fn missing<'a>(manifest: &'a AvatarManifest, cache: &Cache) -> Vec<&'a AvatarFile> {
-    let wanted = manifest.config.paths();
-    let mut seen = std::collections::BTreeSet::new();
-    manifest
-        .files
-        .iter()
-        .filter(|f| wanted.contains(&f.path.as_str()))
-        .filter(|f| !cache.has(&f.sha256, &f.path))
-        .filter(|f| seen.insert(cache_name(&f.sha256, &f.path).unwrap_or_else(|| f.sha256.clone())))
-        .collect()
-}
-
-/// An avatar whose every referenced file is in the cache.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LoadedAvatar {
+/// The avatar's config as last fetched from the agent.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Fetched {
     pub config: AvatarConfig,
-    /// Each referenced avatar path and the cached file holding its bytes.
-    pub files: BTreeMap<String, PathBuf>,
+    /// The image the sprite's others have to match in size, and that size:
+    /// the default pose's base. `None` when there is none to read.
+    pub canvas: Option<(String, UVec2)>,
 }
 
-impl LoadedAvatar {
-    /// Where bevy's `AssetServer` loads the file at the avatar-relative
-    /// `path` from: `companion-avatar://<sha256>.<ext>`, the cached copy
-    /// under [`ASSET_SOURCE`]. `None` when the config does not reference
-    /// `path`. Load through this, not the absolute [`Self::files`] path:
-    /// bevy refuses paths outside its approved sources.
-    pub fn asset_path(&self, path: &str) -> Option<AssetPath<'static>> {
-        let name = self.files.get(path)?.file_name()?.to_str()?;
-        Some(
-            AssetPath::from_path_buf(PathBuf::from(name))
-                .with_source(AssetSourceId::from(ASSET_SOURCE))
-                .into_owned(),
-        )
-    }
+async fn fetch(source: &dyn AvatarEditor) -> Result<Fetched> {
+    let config = source.config().await?;
+    let base = config
+        .sprite
+        .as_ref()
+        .and_then(|s| s.poses.get(&s.default_pose))
+        .map(|pose| pose.base.clone());
+    let canvas = match base {
+        Some(path) => {
+            let head = source.head(&path, HEADER_LEN).await;
+            head.ok()
+                .and_then(|head| image_info(&head).ok())
+                .map(|(size, _)| (path, size))
+        }
+        None => None,
+    };
+    Ok(Fetched { config, canvas })
 }
 
-/// Bring the cache up to date with `source` and describe the avatar it now
-/// holds. Fails, caching nothing wrong, if a file cannot be fetched or its
-/// bytes do not hash to what the manifest says.
-pub async fn sync(source: &dyn AvatarSource, cache: &Cache) -> Result<LoadedAvatar> {
-    let manifest = source.manifest().await?;
-    for file in missing(&manifest, cache) {
-        let bytes = source
-            .fetch(&file.path)
-            .await
-            .with_context(|| format!("cannot fetch {}", file.path))?;
-        cache
-            .put(&file.sha256, &file.path, &bytes)
-            .with_context(|| format!("cannot cache {}", file.path))?;
-    }
-    let mut files = BTreeMap::new();
-    for path in manifest.config.paths() {
-        let file = manifest
-            .files
-            .iter()
-            .find(|f| f.path == path)
-            .ok_or_else(|| anyhow!("the avatar config names {path}, which the agent lacks"))?;
-        let cached = cache
-            .path_of(&file.sha256, &file.path)
-            .ok_or_else(|| anyhow!("the agent's hash of {path} is not a sha256"))?;
-        files.insert(path.to_owned(), cached);
-    }
-    Ok(LoadedAvatar {
-        config: manifest.config,
-        files,
-    })
-}
-
-/// What the renderers read: the last avatar that synced.
+/// The avatar's config, for whoever shows or edits it.
 #[derive(Resource, Default)]
-pub struct AvatarAssets {
-    pub loaded: Option<LoadedAvatar>,
-    /// Why the latest sync failed; `loaded` is then still the last good one.
+pub struct AvatarConfigState {
+    /// `None` until the agent has answered once.
+    pub config: Option<AvatarConfig>,
+    /// See [`Fetched::canvas`].
+    pub canvas: Option<(String, UVec2)>,
+    /// Why the latest fetch failed; `config` is then still the last one.
     pub error: Option<String>,
-    /// Bumps whenever `loaded` changes, so a renderer knows to reload.
+    /// Bumps whenever `config` or `canvas` changes.
     pub generation: u64,
-    /// Bumps on every finished sync, whether it changed anything or failed,
-    /// so a waiter knows a sync it asked for has landed.
+    /// Bumps on every finished fetch, whether it changed anything or failed,
+    /// so a waiter knows one it asked for has landed.
     pub syncs: u64,
 }
 
-impl AvatarAssets {
-    pub fn apply(&mut self, result: Result<LoadedAvatar>) {
+impl AvatarConfigState {
+    pub fn apply(&mut self, result: Result<Fetched>) {
         self.syncs += 1;
         match result {
-            Ok(avatar) => {
+            Ok(Fetched { config, canvas }) => {
                 self.error = None;
-                if self.loaded.as_ref() != Some(&avatar) {
-                    self.loaded = Some(avatar);
+                if self.config.as_ref() != Some(&config) || self.canvas != canvas {
+                    self.config = Some(config);
+                    self.canvas = canvas;
                     self.generation += 1;
                 }
             }
             Err(e) => self.error = Some(format!("{e:#}")),
         }
+    }
+}
+
+/// How often the agent is asked for the config though nothing says that it
+/// changed.
+const POLL_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Fetches the config on the GUI's runtime and hands it to [`drain_sync`].
+/// One fetch runs at a time.
+#[derive(Resource)]
+pub struct ConfigSync {
+    runtime: Handle,
+    waker: Waker,
+    in_flight: Arc<AtomicBool>,
+    tx: mpsc::UnboundedSender<Result<Fetched>>,
+    rx: Mutex<mpsc::UnboundedReceiver<Result<Fetched>>>,
+}
+
+impl ConfigSync {
+    pub fn new(runtime: Handle, waker: Waker) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self {
+            runtime,
+            waker,
+            in_flight: Arc::new(AtomicBool::new(false)),
+            tx,
+            rx: Mutex::new(rx),
+        }
+    }
+
+    /// Fetches from `source` unless a fetch is already running. Returns
+    /// whether one was started; on `false` the caller keeps its request and
+    /// retries.
+    pub fn submit(&self, source: Arc<dyn AvatarEditor>) -> bool {
+        if self.in_flight.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let in_flight = Arc::clone(&self.in_flight);
+        let tx = self.tx.clone();
+        let waker = Arc::clone(&self.waker);
+        self.runtime.spawn(async move {
+            let result = fetch(source.as_ref()).await;
+            in_flight.store(false, Ordering::Release);
+            let _ = tx.send(result);
+            waker();
+        });
+        true
+    }
+
+    fn try_recv(&self) -> Option<Result<Fetched>> {
+        self.rx.lock().ok()?.try_recv().ok()
+    }
+}
+
+/// Whether a fetch is wanted: one was requested, or [`POLL_INTERVAL`] of
+/// real time passed since the last one started. Measured on the wall clock
+/// (`Time<Real>`), not frames, because the GUI idles between wakes.
+fn wanted(now: Duration, last_started: Duration, requested: bool) -> bool {
+    requested || now.saturating_sub(last_started) >= POLL_INTERVAL
+}
+
+/// Starts a fetch when one is [`wanted`]; needs the live connection, so it
+/// waits for one. A request stays pending until a fetch actually starts, so
+/// one made during a running fetch is retried on later frames.
+pub(crate) fn poll_sync(
+    time: Res<Time<Real>>,
+    mut last_started: Local<Duration>,
+    mut requested: ResMut<SyncRequested>,
+    bridge: Res<ChatBridge>,
+    sync: Res<ConfigSync>,
+) {
+    let now = time.elapsed();
+    if !wanted(now, *last_started, requested.0) {
+        return;
+    }
+    if let Some(client) = bridge.client()
+        && sync.submit(client)
+    {
+        requested.0 = false;
+        *last_started = now;
+    }
+}
+
+/// Folds finished fetches into [`AvatarConfigState`].
+pub(crate) fn drain_sync(sync: Res<ConfigSync>, mut state: ResMut<AvatarConfigState>) {
+    while let Some(result) = sync.try_recv() {
+        if let Err(e) = &result {
+            tracing::warn!("cannot fetch the avatar's config: {e:#}");
+        }
+        state.apply(result);
     }
 }
 
@@ -244,6 +174,8 @@ impl AvatarAssets {
 pub trait AvatarEditor: Send + Sync {
     /// Stores `bytes` at the avatar-relative `path`.
     async fn upload(&self, path: &str, bytes: &[u8]) -> Result<()>;
+    /// The first `len` bytes of the file at `path`, or all of a shorter one.
+    async fn head(&self, path: &str, len: usize) -> Result<Vec<u8>>;
     /// The agent's avatar config as it is now.
     async fn config(&self) -> Result<AvatarConfig>;
     /// Replaces the agent's avatar config. The agent refuses one that
@@ -255,6 +187,9 @@ pub trait AvatarEditor: Send + Sync {
 impl AvatarEditor for ChatClient {
     async fn upload(&self, path: &str, bytes: &[u8]) -> Result<()> {
         self.avatar_upload(path, bytes).await
+    }
+    async fn head(&self, path: &str, len: usize) -> Result<Vec<u8>> {
+        self.avatar_head(path, len).await
     }
     async fn config(&self) -> Result<AvatarConfig> {
         Ok(self.avatar_manifest().await?.config)
@@ -335,13 +270,13 @@ impl Drop for Finish {
 /// Changes to the agent's avatar made from the GUI. Renderer panels make
 /// theirs with [`apply`](Self::apply): it runs on the GUI's runtime
 /// through the live client, reports per source, and on success asks for a
-/// sync so the manifest is refetched.
+/// sync so the config is fetched again.
 #[derive(Clone, Resource)]
 pub struct AvatarOps {
     runtime: Handle,
     client: ClientLookup,
     sync_request: Arc<AtomicBool>,
-    waker: Option<crate::Waker>,
+    waker: Option<Waker>,
     inner: Arc<Mutex<OpsInner>>,
     /// Held for a whole op, so ops never interleave.
     serial: Arc<tokio::sync::Mutex<()>>,
@@ -364,7 +299,7 @@ impl AvatarOps {
 
     /// Wakes the GUI when an op finishes, so an idle window repaints its
     /// status.
-    pub fn with_waker(mut self, waker: crate::Waker) -> Self {
+    pub fn with_waker(mut self, waker: Waker) -> Self {
         self.waker = Some(waker);
         self
     }
@@ -466,36 +401,10 @@ impl AvatarOps {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-    use std::time::Duration;
-
-    use sapphire_agent_core::{AvatarConfig, AvatarFile, AvatarManifest, SpriteConfig, SpritePose};
+    use sapphire_agent_core::{SpriteConfig, SpritePose};
 
     use super::*;
-
-    struct FakeSource {
-        manifest: AvatarManifest,
-        files: HashMap<String, Vec<u8>>,
-        fetches: Mutex<Vec<String>>,
-    }
-
-    #[async_trait::async_trait]
-    impl AvatarSource for FakeSource {
-        async fn manifest(&self) -> anyhow::Result<AvatarManifest> {
-            Ok(self.manifest.clone())
-        }
-        async fn fetch(&self, path: &str) -> anyhow::Result<Vec<u8>> {
-            self.fetches.lock().unwrap().push(path.to_owned());
-            self.files
-                .get(path)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("no such file {path}"))
-        }
-    }
-
-    fn sha(bytes: &[u8]) -> String {
-        sha256_hex(bytes)
-    }
+    use crate::companion::panels::header::png_header;
 
     fn config_of(paths: &[&str]) -> AvatarConfig {
         let mut pose = SpritePose {
@@ -513,130 +422,8 @@ mod tests {
         AvatarConfig {
             vrm: None,
             sprite: Some(sprite),
+            ..Default::default()
         }
-    }
-
-    fn file(path: &str, bytes: &[u8]) -> AvatarFile {
-        AvatarFile {
-            path: path.to_owned(),
-            size: bytes.len() as u64,
-            sha256: sha(bytes),
-        }
-    }
-
-    #[tokio::test]
-    async fn sync_fetches_only_referenced_files_missing_from_the_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = Cache::new(dir.path().to_path_buf());
-        cache.put(&sha(b"B"), "b.png", b"B").unwrap();
-        let source = FakeSource {
-            manifest: AvatarManifest {
-                config: config_of(&["a.png", "b.png"]),
-                files: vec![
-                    file("a.png", b"A"),
-                    file("b.png", b"B"),
-                    file("unused.png", b"U"),
-                ],
-            },
-            files: HashMap::from([
-                ("a.png".to_owned(), b"A".to_vec()),
-                ("b.png".to_owned(), b"B".to_vec()),
-                ("unused.png".to_owned(), b"U".to_vec()),
-            ]),
-            fetches: Mutex::new(Vec::new()),
-        };
-        let loaded = sync(&source, &cache).await.unwrap();
-        assert_eq!(*source.fetches.lock().unwrap(), vec!["a.png".to_owned()]);
-        assert_eq!(loaded.files.len(), 2);
-        for path in loaded.files.values() {
-            assert!(path.exists());
-        }
-        assert_eq!(std::fs::read(&loaded.files["a.png"]).unwrap(), b"A");
-    }
-
-    #[test]
-    fn a_cache_name_is_the_hash_and_the_lowercase_extension() {
-        let h = sha(b"x");
-        assert_eq!(cache_name(&h, "body/model.VRM"), Some(format!("{h}.vrm")));
-        assert_eq!(
-            cache_name(&h, "pose.dir/base.png"),
-            Some(format!("{h}.png"))
-        );
-        // No extension, or one bevy could not pick a loader by: the hash alone.
-        assert_eq!(cache_name(&h, "pose.dir/base"), Some(h.clone()));
-        assert_eq!(cache_name(&h, "base."), Some(h.clone()));
-        assert_eq!(cache_name(&h, "base.p g"), Some(h.clone()));
-        // Never a name outside the cache.
-        assert_eq!(cache_name("../../etc/passwd", "a.png"), None);
-        assert_eq!(cache_name(&h.to_uppercase(), "a.png"), None);
-    }
-
-    #[tokio::test]
-    async fn cached_files_keep_their_extension_and_load_from_the_asset_source() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = Cache::new(dir.path().to_path_buf());
-        let source = FakeSource {
-            manifest: AvatarManifest {
-                config: config_of(&["poses/Base.PNG", "happy"]),
-                files: vec![file("poses/Base.PNG", b"A"), file("happy", b"H")],
-            },
-            files: HashMap::from([
-                ("poses/Base.PNG".to_owned(), b"A".to_vec()),
-                ("happy".to_owned(), b"H".to_vec()),
-            ]),
-            fetches: Mutex::new(Vec::new()),
-        };
-        let loaded = sync(&source, &cache).await.unwrap();
-        let base = format!("{}.png", sha(b"A"));
-        assert_eq!(loaded.files["poses/Base.PNG"], dir.path().join(&base));
-        assert!(cache.has(&sha(b"A"), "poses/Base.PNG"));
-
-        let asset = loaded.asset_path("poses/Base.PNG").unwrap();
-        assert_eq!(asset.to_string(), format!("companion-avatar://{base}"));
-        assert_eq!(asset.get_full_extension(), Some("png"));
-        assert_eq!(
-            loaded.asset_path("happy").unwrap().to_string(),
-            format!("companion-avatar://{}", sha(b"H"))
-        );
-        assert_eq!(loaded.asset_path("unreferenced.png"), None);
-    }
-
-    #[tokio::test]
-    async fn a_download_whose_hash_differs_is_not_cached() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = Cache::new(dir.path().to_path_buf());
-        let source = FakeSource {
-            manifest: AvatarManifest {
-                config: config_of(&["a.png"]),
-                files: vec![file("a.png", b"A")],
-            },
-            files: HashMap::from([("a.png".to_owned(), b"tampered".to_vec())]),
-            fetches: Mutex::new(Vec::new()),
-        };
-        let err = sync(&source, &cache).await.unwrap_err();
-        assert!(format!("{err:#}").contains("a.png"), "{err:#}");
-        assert!(!cache.has(&sha(b"A"), "a.png"));
-        assert!(!cache.has(&sha(b"tampered"), "a.png"));
-    }
-
-    #[tokio::test]
-    async fn an_empty_manifest_loads_an_empty_avatar() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = Cache::new(dir.path().to_path_buf());
-        let source = FakeSource {
-            manifest: AvatarManifest::default(),
-            files: HashMap::new(),
-            fetches: Mutex::new(Vec::new()),
-        };
-        let loaded = sync(&source, &cache).await.unwrap();
-        assert_eq!(
-            loaded,
-            LoadedAvatar {
-                config: AvatarConfig::default(),
-                files: Default::default()
-            }
-        );
-        assert!(source.fetches.lock().unwrap().is_empty());
     }
 
     /// An agent whose avatar is a config and a set of file names, which
@@ -669,6 +456,13 @@ mod tests {
             }
             self.state.lock().unwrap().1.push(path.to_owned());
             Ok(())
+        }
+        async fn head(&self, path: &str, len: usize) -> anyhow::Result<Vec<u8>> {
+            let state = self.state.lock().unwrap();
+            anyhow::ensure!(state.1.iter().any(|f| f == path), "no such file {path}");
+            let mut head = png_header(3, 5);
+            head.truncate(len);
+            Ok(head)
         }
         async fn config(&self) -> anyhow::Result<AvatarConfig> {
             self.log.lock().unwrap().push("config".to_owned());
@@ -868,36 +662,61 @@ mod tests {
         );
     }
 
-    #[test]
-    fn assets_keep_the_last_good_avatar_when_a_sync_fails() {
-        let good = LoadedAvatar {
-            config: AvatarConfig::default(),
-            files: Default::default(),
-        };
-        let mut assets = AvatarAssets::default();
-        assets.apply(Ok(good.clone()));
-        assert_eq!(assets.generation, 1);
-        assets.apply(Err(anyhow::anyhow!("offline")));
-        assert_eq!(assets.loaded, Some(good.clone()));
-        assert!(assets.error.is_some());
-        assert_eq!(assets.generation, 1);
-        // The same avatar again changes nothing but clears the error.
-        assets.apply(Ok(good));
-        assert!(assets.error.is_none());
-        assert_eq!(assets.generation, 1);
+    #[tokio::test]
+    async fn the_canvas_is_the_default_poses_base() {
+        let editor = FakeEditor::new(config_of(&["a.png", "b.png"]));
+        let fetched = fetch(editor.as_ref()).await.unwrap();
+        assert_eq!(fetched.canvas, Some(("a.png".into(), UVec2::new(3, 5))));
+
+        // A base that is not there leaves the config readable.
+        editor.state.lock().unwrap().1.clear();
+        let fetched = fetch(editor.as_ref()).await.unwrap();
+        assert_eq!(fetched.canvas, None);
+        assert_eq!(fetched.config, config_of(&["a.png", "b.png"]));
     }
 
     #[test]
-    fn every_finished_sync_counts_even_when_nothing_changes() {
-        let good = LoadedAvatar {
-            config: AvatarConfig::default(),
-            files: Default::default(),
-        };
-        let mut assets = AvatarAssets::default();
-        assets.apply(Ok(good.clone()));
-        assets.apply(Ok(good));
-        assets.apply(Err(anyhow::anyhow!("offline")));
-        assert_eq!(assets.syncs, 3);
-        assert_eq!(assets.generation, 1);
+    fn a_failed_fetch_keeps_the_config_and_says_why() {
+        let mut state = AvatarConfigState::default();
+        state.apply(Ok(Fetched::default()));
+        assert_eq!((state.generation, state.syncs), (1, 1));
+        state.apply(Ok(Fetched::default()));
+        assert_eq!((state.generation, state.syncs), (1, 2), "nothing changed");
+        state.apply(Err(anyhow!("offline")));
+        assert_eq!(state.config, Some(AvatarConfig::default()));
+        assert_eq!(state.error.as_deref(), Some("offline"));
+        assert_eq!((state.generation, state.syncs), (1, 3));
+        state.apply(Ok(Fetched::default()));
+        assert_eq!(state.error, None);
+    }
+
+    #[test]
+    fn the_poll_is_due_after_300_seconds_of_real_time() {
+        let s = Duration::from_secs;
+        assert!(!wanted(s(299), s(0), false));
+        assert!(wanted(s(300), s(0), false));
+        // Measured from the last start, however few frames ran between.
+        assert!(!wanted(s(500), s(300), false));
+        assert!(wanted(s(600), s(300), false));
+        assert!(wanted(s(1), s(0), true));
+    }
+
+    #[test]
+    fn a_request_made_during_a_fetch_survives_and_runs_after_it() {
+        // Not driven: the spawned fetch stays in flight until the runtime runs.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let sync = ConfigSync::new(runtime.handle().clone(), Arc::new(|| {}));
+        let source: Arc<dyn AvatarEditor> = FakeEditor::new(AvatarConfig::default());
+        assert!(sync.submit(Arc::clone(&source)));
+        // `poll_sync` leaves `SyncRequested` set and asks again.
+        assert!(!sync.submit(Arc::clone(&source)));
+        runtime.block_on(async {
+            while sync.in_flight.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        });
+        assert!(sync.submit(source), "runs once the first one is done");
     }
 }

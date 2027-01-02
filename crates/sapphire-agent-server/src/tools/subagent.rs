@@ -194,6 +194,9 @@ pub(crate) fn subagent_tool_specs(
         // that can only refuse is worse than absent. Stripped even when
         // `tools:` names one.
         .filter(|s| !crate::tools::avatar_tools::is_avatar_tool(s.name.as_ref()))
+        // Nor is it the device's conversation: `SubagentHost` answers
+        // `device_turn()` with `None`, so `end_conversation` could only refuse.
+        .filter(|s| !crate::tools::device_tools::is_device_tool(s.name.as_ref()))
         .filter(|s| match &def.tools {
             Some(allowed) => allowed.iter().any(|a| a == s.name.as_ref()),
             None => true,

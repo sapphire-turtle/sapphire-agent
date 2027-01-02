@@ -19,7 +19,10 @@ pub mod acp_permissions;
 pub mod acp_tunnel;
 pub mod agentless;
 pub mod avatar_ipc;
+mod avatar_view;
 pub mod chat_ipc;
+mod converse_hub;
+mod device_turn;
 
 use crate::acp_session::AcpSessionStore;
 use crate::channel::RoomInfo;
@@ -51,7 +54,19 @@ use tracing::{debug, error, info, warn};
 // Shared server state
 // ---------------------------------------------------------------------------
 
-/// Map of `device_id` → (`session_profile`, push channel), populated by
+/// One `voice/subscribe` registration: the device's session profile, its
+/// push channel, and what it declared at subscribe time.
+#[derive(Clone)]
+pub struct VoiceSubscriber {
+    pub session_profile: String,
+    pub tx: mpsc::Sender<crate::voice::VoicePushItem>,
+    /// The device asked to hold conversations (wake by name, live input).
+    pub converse: bool,
+    /// The cues the device's avatar can play, when it declared any.
+    pub avatar: Option<sapphire_agent_core::AvatarCaps>,
+}
+
+/// Map of `device_id` → [`VoiceSubscriber`], populated by
 /// `voice/subscribe`. Heartbeat (and any future server-initiated voice
 /// notifier) looks up subscribers here to deliver TTS audio.
 ///
@@ -60,8 +75,7 @@ use tracing::{debug, error, info, warn};
 /// which session_profile it's bound to when it subscribes, and we keep
 /// that around as the reverse index so heartbeat tasks don't have to
 /// duplicate the value.
-pub type VoiceSubscribers =
-    tokio::sync::Mutex<HashMap<String, (String, mpsc::Sender<crate::voice::VoicePushItem>)>>;
+pub type VoiceSubscribers = tokio::sync::Mutex<HashMap<String, VoiceSubscriber>>;
 
 pub struct ServeState {
     pub(crate) config: Config,
@@ -127,6 +141,11 @@ pub struct ServeState {
     /// by `voice/subscribe`, removed by the per-subscription writer task
     /// when its SSE channel closes (i.e. satellite disconnects).
     pub(crate) voice_subscribers: Arc<VoiceSubscribers>,
+    /// Every device turn goes through here: one turn at a time per
+    /// device, and the conversation tracker of each device that declared
+    /// `converse`. Exists whether or not conversation is enabled, since
+    /// pushes to plain satellites queue through it too.
+    pub(crate) converse_hub: Arc<converse_hub::ConverseHub>,
     /// Bearer token -> device -> room profile. Shared with ambient ingest so
     /// there is exactly one answer to "who is this token" in the process.
     pub(crate) device_auth: Arc<crate::device_auth::DeviceAuth>,
@@ -187,6 +206,8 @@ pub struct ServeState {
     /// consult_room` is configured and its channels are up. Empty until
     /// then (and forever on a host without one): `ask_human` reads it.
     consult: std::sync::OnceLock<Arc<crate::consult::Consult>>,
+    /// Draws the avatar for whoever shows it.
+    pub(crate) avatar_hub: Arc<crate::avatar_hub::AvatarHub>,
 }
 
 impl ServeState {
@@ -211,6 +232,11 @@ impl ServeState {
         subagent_cache: Option<Arc<SubagentCache>>,
         background: Arc<crate::background::BackgroundTasks>,
     ) -> Self {
+        let converse_hub = converse_hub::ConverseHub::new(config.ambient.live_converse());
+        let avatar_hub = crate::avatar_hub::AvatarHub::from_config(
+            &config.avatar_render,
+            workspace.dir().join("avatar"),
+        );
         Self {
             config,
             registry,
@@ -233,6 +259,7 @@ impl ServeState {
             session_room_metadata: tokio::sync::Mutex::new(HashMap::new()),
             voice,
             voice_subscribers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            converse_hub,
             image_cache,
             device_auth,
             open_acp_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -244,6 +271,7 @@ impl ServeState {
             shell_runs: Arc::new(crate::tools::background_shell::ShellRuns::new()),
             acp_terminals: Arc::new(std::sync::Mutex::new(HashMap::new())),
             consult: std::sync::OnceLock::new(),
+            avatar_hub,
         }
     }
 
@@ -629,6 +657,10 @@ async fn rpc_post(
             )
             .await
         }
+        "voice/converse" => {
+            handle_voice_converse(state, req_id, req.params, authenticated_device_id).await
+        }
+        "voice/interrupt" => handle_voice_interrupt(state, req_id, authenticated_device_id).await,
         _ => {
             let body = error_response(req_id, -32601, "Method not found");
             body.into_response()
@@ -1272,6 +1304,17 @@ async fn handle_voice_subscribe(
     }
     // `session_profile` comes from the bearer token resolved in
     // `rpc_post`; clients no longer pass it as a param.
+    let converse = params["converse"].as_bool().unwrap_or(false);
+    let avatar = match params.get("avatar").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => match serde_json::from_value::<sapphire_agent_core::AvatarCaps>(v.clone()) {
+            Ok(caps) => Some(caps),
+            Err(e) => {
+                let body = error_response(req_id, -32602, &format!("Invalid params.avatar: {e}"));
+                return body.into_response();
+            }
+        },
+    };
 
     // Replace any prior subscription for this device (typical case:
     // the same satellite reconnects after a brief network blip). The
@@ -1280,11 +1323,28 @@ async fn handle_voice_subscribe(
     // reconnect, so the freshest value wins — that's the satellite's
     // current binding.
     let (push_tx, push_rx) = mpsc::channel::<crate::voice::VoicePushItem>(32);
-    {
+    let replaced = {
         let mut subs = state.voice_subscribers.lock().await;
-        subs.insert(device_id.clone(), (session_profile.clone(), push_tx));
+        subs.insert(
+            device_id.clone(),
+            VoiceSubscriber {
+                session_profile: session_profile.clone(),
+                tx: push_tx,
+                converse,
+                avatar,
+            },
+        )
+        .is_some()
+    };
+    if replaced {
+        // The old subscription's cleanup will find this one open and
+        // leave it alone, so the old conversation and queue end here: a
+        // reconnect starts idle, whatever it now declares.
+        state.converse_hub.device_gone(&device_id).await;
     }
-    info!("voice/subscribe: registered (device={device_id}, session_profile={session_profile})");
+    info!(
+        "voice/subscribe: registered (device={device_id}, session_profile={session_profile}, converse={converse})"
+    );
 
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(32);
     let cleanup_state = Arc::clone(&state);
@@ -1295,14 +1355,29 @@ async fn handle_voice_subscribe(
         // closed). Remove the subscriber entry — but only if it still
         // points at our (now-dropped) sender, since a subsequent
         // reconnect may have already replaced it.
-        let mut subs = cleanup_state.voice_subscribers.lock().await;
-        if subs
-            .get(&cleanup_device)
-            .map(|(_, tx)| tx.is_closed())
-            .unwrap_or(false)
-            && let Some((rp, _)) = subs.remove(&cleanup_device)
-        {
-            info!("voice/subscribe: unregistered (device={cleanup_device}, session_profile={rp})");
+        let removed = {
+            let mut subs = cleanup_state.voice_subscribers.lock().await;
+            if subs
+                .get(&cleanup_device)
+                .map(|sub| sub.tx.is_closed())
+                .unwrap_or(false)
+            {
+                subs.remove(&cleanup_device)
+            } else {
+                None
+            }
+        };
+        if let Some(sub) = removed {
+            info!(
+                "voice/subscribe: unregistered (device={cleanup_device}, session_profile={})",
+                sub.session_profile
+            );
+            // Its queue and conversation went with it; a reconnect
+            // starts idle.
+            cleanup_state
+                .converse_hub
+                .device_gone(&cleanup_device)
+                .await;
         }
     });
 
@@ -1310,6 +1385,93 @@ async fn handle_voice_subscribe(
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)))
         .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// voice/converse, voice/interrupt — the device's own say over a conversation
+// ---------------------------------------------------------------------------
+
+/// Why `device_id` may not drive a conversation, as the JSON-RPC error to
+/// answer with: conversation is off for the whole server, or the device
+/// holds no `converse: true` subscription.
+async fn converse_refusal(
+    state: &ServeState,
+    req_id: &Value,
+    device_id: &str,
+) -> Option<axum::response::Response> {
+    if !state.config.ambient.conversation_enabled() {
+        return Some(
+            error_response(req_id.clone(), -32602, "conversation is not enabled").into_response(),
+        );
+    }
+    let converses = state
+        .voice_subscribers
+        .lock()
+        .await
+        .get(device_id)
+        .is_some_and(|sub| sub.converse);
+    if !converses {
+        return Some(
+            error_response(
+                req_id.clone(),
+                -32602,
+                "device has no converse subscription",
+            )
+            .into_response(),
+        );
+    }
+    None
+}
+
+fn rpc_result(id: Value, result: Value) -> axum::response::Response {
+    axum::Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
+}
+
+/// `voice/converse {action: "start" | "stop"}`: the device opens or closes
+/// a conversation itself (a button, a gesture) instead of by voice.
+async fn handle_voice_converse(
+    state: Arc<ServeState>,
+    req_id: Value,
+    params: Option<Value>,
+    authenticated_device_id: String,
+) -> axum::response::Response {
+    if let Some(refusal) = converse_refusal(&state, &req_id, &authenticated_device_id).await {
+        return refusal;
+    }
+    let start = match params.as_ref().and_then(|p| p["action"].as_str()) {
+        Some("start") => true,
+        Some("stop") => false,
+        _ => {
+            return error_response(
+                req_id,
+                -32602,
+                "params.action must be \"start\" or \"stop\"",
+            )
+            .into_response();
+        }
+    };
+    // Idempotent; `lib.rs` binds it too, but the hub is useless unbound.
+    state.converse_hub.bind(Arc::downgrade(&state));
+    state
+        .converse_hub
+        .converse(&authenticated_device_id, start)
+        .await;
+    rpc_result(req_id, json!({}))
+}
+
+/// `voice/interrupt`: stop the turn the device is speaking, leaving
+/// anything queued behind it. `interrupted` says whether one was running.
+async fn handle_voice_interrupt(
+    state: Arc<ServeState>,
+    req_id: Value,
+    authenticated_device_id: String,
+) -> axum::response::Response {
+    if let Some(refusal) = converse_refusal(&state, &req_id, &authenticated_device_id).await {
+        return refusal;
+    }
+    state.converse_hub.bind(Arc::downgrade(&state));
+    let interrupted = state.converse_hub.interrupt(&authenticated_device_id).await;
+    rpc_result(req_id, json!({ "interrupted": interrupted }))
 }
 
 /// Forward [`VoicePushItem`]s from the per-subscriber mpsc channel into
@@ -1347,6 +1509,24 @@ async fn translate_voice_pushes(
             crate::voice::VoicePushItem::Error(message) => notification_event(
                 "notifications/voice_push",
                 json!({"kind": "error", "message": message}),
+            ),
+            crate::voice::VoicePushItem::ConversationStarted => notification_event(
+                "notifications/voice_push",
+                json!({"kind": "conversation_started"}),
+            ),
+            crate::voice::VoicePushItem::ConversationEnded => notification_event(
+                "notifications/voice_push",
+                json!({"kind": "conversation_ended"}),
+            ),
+            crate::voice::VoicePushItem::Wake => {
+                notification_event("notifications/voice_push", json!({"kind": "wake"}))
+            }
+            crate::voice::VoicePushItem::Thinking => {
+                notification_event("notifications/voice_push", json!({"kind": "thinking"}))
+            }
+            crate::voice::VoicePushItem::Expression { name, intensity } => notification_event(
+                "notifications/voice_push",
+                json!({"kind": "expression", "name": name, "intensity": intensity}),
             ),
         };
         if sse_tx.send(Ok(evt)).await.is_err() {
@@ -1712,13 +1892,9 @@ pub enum VoicePushError {
 
 /// Server-initiated voice push: run the LLM turn against the voice
 /// session bound to `device_id` and stream the TTS audio to the
-/// satellite subscribed via `voice/subscribe`.
-///
-/// The satellite supplied its current `session_profile` when it
-/// subscribed — that value is the authoritative reverse index, so the
-/// caller never has to duplicate it (a satellite's session_profile can
-/// only change via a fresh subscription, which atomically replaces
-/// the binding).
+/// satellite subscribed via `voice/subscribe`. The turn queues behind
+/// whatever the device is already doing (see [`converse_hub`]);
+/// [`device_turn::run_device_turn`] does the work.
 ///
 /// `task_name` becomes the heartbeat task identifier echoed in the
 /// `PushStart` event so the satellite can label notifications.
@@ -1729,156 +1905,19 @@ pub(crate) async fn push_voice_text_to_subscriber(
     user_text: String,
     task_profile: Option<String>,
 ) -> Result<(), VoicePushError> {
-    // Look up the active subscription up front — if the satellite is
-    // offline, surface that without burning an LLM call. The map also
-    // tells us which session_profile the satellite is bound to.
-    let (session_profile, push_tx) = {
-        let subs = state.voice_subscribers.lock().await;
-        match subs.get(&device_id) {
-            Some((rp, tx)) => (rp.clone(), tx.clone()),
-            None => return Err(VoicePushError::Offline),
-        }
-    };
-    if state.config.session_profile(&session_profile).is_none() {
-        return Err(VoicePushError::NotConfigured);
-    }
-
-    // Resolve / lazily-create the device-default session for this
-    // `(device_id, session_profile)` pair under that profile's memory
-    // namespace, then pin the session_profile so `resolve_voice_pipeline`
-    // and `run_llm_turn` find the right config. See #122.
-    let namespace = state
-        .config
-        .namespace_for_session_profile(&session_profile)
-        .to_string();
-    let session_id = state
-        .device_default_session_store
-        .find_or_create_for_device(
-            &device_id,
-            &session_profile,
-            &namespace,
-            state.config.day_boundary_hour,
-        )
-        .map_err(|e| VoicePushError::Other(format!("device-default lookup: {e}")))?;
-    state
-        .pin_session_profile(&session_id, Some(&session_profile), "")
-        .await;
-
-    let pipeline = match resolve_voice_pipeline(&state, &session_id).await {
-        Ok(p) => p,
-        Err(VoicePipelineLookup::NoVoice) => return Err(VoicePushError::NoVoice),
-        Err(VoicePipelineLookup::NotConfigured) => return Err(VoicePushError::NotConfigured),
-    };
-    let voice_registry = state.voice.as_ref().ok_or(VoicePushError::NoVoice)?.clone();
-    let tts = voice_registry.tts(&pipeline.tts_provider).ok_or_else(|| {
-        VoicePushError::Other(format!(
-            "tts_provider '{}' not instantiated",
-            pipeline.tts_provider
-        ))
-    })?;
-
-    // Notify the satellite that a push is starting so it can mute the
-    // mic before the first audio chunk lands.
-    let _ = push_tx
-        .send(crate::voice::VoicePushItem::Start {
-            task: task_name.clone(),
-        })
-        .await;
-
-    // LLM turn (no SSE response channel — nobody watches this
-    // heartbeat-injected turn's tool_start/tool_end progress).
-    // Heartbeat-injected user line — synthesised by the timer pipeline,
-    // not authored by a human, so no input modality applies.
-    let injected_msg = ChatMessage {
-        role: crate::provider::Role::User,
-        parts: vec![crate::provider::ContentPart::Text(user_text.clone())],
-        input_kind: None,
-        user_id: None,
-    };
-    let outcome = run_llm_turn(
-        Arc::clone(&state),
-        session_id.clone(),
-        injected_msg,
-        match task_profile {
-            Some(session_profile) => Arc::new(AutonomousHost {
-                origin: crate::tools::policy::Origin::Unattended { session_profile },
-                consult: None,
-            }),
-            None => Arc::new(NullProgress),
+    let hub = Arc::clone(&state.converse_hub);
+    hub.bind(Arc::downgrade(&state));
+    drop(state);
+    hub.push(
+        device_id,
+        device_turn::TurnInput::Push {
+            task_name,
+            user_text,
+            task_profile,
         },
-        Some(crate::timer::TimerOrigin::Voice {
-            device_id: device_id.clone(),
-        }),
     )
-    .await;
-    let reply_text = match outcome.text {
-        Some(t) => t,
-        None => {
-            let msg = "LLM turn produced no text".to_string();
-            let _ = push_tx
-                .send(crate::voice::VoicePushItem::Error(msg.clone()))
-                .await;
-            let _ = push_tx.send(crate::voice::VoicePushItem::Done).await;
-            return Err(VoicePushError::Other(msg));
-        }
-    };
-    let _ = push_tx
-        .send(crate::voice::VoicePushItem::AssistantText(
-            reply_text.clone(),
-        ))
-        .await;
-
-    // TTS: stream chunks to the subscriber as soon as they're synthesised.
-    let (pcm_tx, mut pcm_rx) = mpsc::channel::<Vec<i16>>(32);
-    let reply_for_tts = reply_text.clone();
-    let synth_handle =
-        tokio::spawn(async move { tts.synthesize_stream(&reply_for_tts, pcm_tx).await });
-    let mut chunks_emitted = 0usize;
-    while let Some(chunk) = pcm_rx.recv().await {
-        if push_tx
-            .send(crate::voice::VoicePushItem::AudioChunk(chunk))
-            .await
-            .is_err()
-        {
-            // Satellite disconnected mid-stream; abort the synth task.
-            synth_handle.abort();
-            return Err(VoicePushError::Offline);
-        }
-        chunks_emitted += 1;
-    }
-    match synth_handle.await {
-        Ok(Ok(())) if chunks_emitted == 0 => {
-            let msg = format!("TTS provider '{}' produced no audio", pipeline.tts_provider);
-            warn!("{msg}");
-            let _ = push_tx
-                .send(crate::voice::VoicePushItem::Error(msg.clone()))
-                .await;
-            let _ = push_tx.send(crate::voice::VoicePushItem::Done).await;
-            return Err(VoicePushError::Other(msg));
-        }
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            let msg = format!("TTS synthesis failed: {e:#}");
-            error!("{msg}");
-            let _ = push_tx
-                .send(crate::voice::VoicePushItem::Error(msg.clone()))
-                .await;
-            let _ = push_tx.send(crate::voice::VoicePushItem::Done).await;
-            return Err(VoicePushError::Other(msg));
-        }
-        Err(join_err) => {
-            let msg = format!("TTS task panicked: {join_err}");
-            error!("{msg}");
-            let _ = push_tx
-                .send(crate::voice::VoicePushItem::Error(msg.clone()))
-                .await;
-            let _ = push_tx.send(crate::voice::VoicePushItem::Done).await;
-            return Err(VoicePushError::Other(msg));
-        }
-    }
-
-    let _ = push_tx.send(crate::voice::VoicePushItem::Done).await;
-    Ok(())
+    .await
+    .map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -2063,6 +2102,17 @@ pub(crate) trait TurnHost: Send + Sync {
     /// A host must return the same `AvatarTurn` for the whole turn — it
     /// carries the turn's one gesture.
     fn avatar(&self) -> Option<Arc<crate::tools::avatar_tools::AvatarTurn>> {
+        None
+    }
+
+    /// The device conversation this turn belongs to, when it is one.
+    ///
+    /// `None` by default: only a conversation turn on a device that
+    /// declared `converse` answers. `run_llm_turn` offers
+    /// `end_conversation` only when this does, and the tool reads it
+    /// through a task-local, as the avatar tools read `avatar`. A host
+    /// must return the same `DeviceTurn` for the whole turn.
+    fn device_turn(&self) -> Option<Arc<crate::tools::device_tools::DeviceTurn>> {
         None
     }
 
@@ -2404,6 +2454,11 @@ fn turn_tool_predicate(
         if crate::tools::avatar_tools::is_avatar_tool(name) {
             return has_avatar;
         }
+        // Kept here and decided by `device_tools::specialize_specs`,
+        // which knows whether this turn is a device conversation.
+        if crate::tools::device_tools::is_device_tool(name) {
+            return true;
+        }
         if name == crate::tools::ask_human::NAME {
             return has_consult;
         }
@@ -2493,6 +2548,12 @@ pub(crate) fn visible_tool_predicate(
         // speaks for. `run_llm_turn` lets them back in when the turn's
         // client declared one.
         if crate::tools::avatar_tools::is_avatar_tool(name) {
+            return false;
+        }
+
+        // Likewise `end_conversation`: a device conversation is a per-turn
+        // fact, and `run_llm_turn` lets it back in for one.
+        if crate::tools::device_tools::is_device_tool(name) {
             return false;
         }
 
@@ -3021,6 +3082,9 @@ impl TurnLoop<'_> {
                     // no avatar, which is what makes the avatar tools
                     // refuse there.
                     let avatar = progress.avatar();
+                    // And `None` on every turn that is not a device
+                    // conversation, which makes `end_conversation` refuse.
+                    let device_turn = progress.device_turn();
                     // What `tools::subagent::SubagentTool` needs to run a
                     // nested conversation, scoped around every call this
                     // round the same way the timer/ACP task-locals are —
@@ -3050,6 +3114,7 @@ impl TurnLoop<'_> {
                             let turn_ctx = Arc::clone(&turn_ctx);
                             let session_profile = session_profile.clone();
                             let avatar = avatar.clone();
+                            let device_turn = device_turn.clone();
                             let permission_profile = profile.permission.clone();
                             async move {
                                 let fut = crate::tools::workspace_tools::scope_memory_namespace(
@@ -3094,6 +3159,8 @@ impl TurnLoop<'_> {
                                 // is the answer the avatar tools refuse on.
                                 let fut =
                                     crate::tools::avatar_tools::scope_avatar_turn(avatar, fut);
+                                let fut =
+                                    crate::tools::device_tools::scope_device_turn(device_turn, fut);
                                 let fut = scope_turn_context(turn_ctx, fut);
                                 // Both remaining scopes have to wrap
                                 // execution too: the timer tools read one
@@ -3585,6 +3652,7 @@ pub(crate) async fn run_llm_turn(
         &mut tool_specs,
         avatar.as_ref().map(|a| a.caps()),
     );
+    crate::tools::device_tools::specialize_specs(&mut tool_specs, progress.device_turn().is_some());
     // #414: `a2a_send` lists only the remote agents this profile may use.
     crate::tools::a2a_tools::specialize_specs(&mut tool_specs, &state.config, &session_profile);
     // The client's own tools for this session go after the shared ones, and
@@ -4519,6 +4587,7 @@ rooms    = []
                 .expect("test subagent_cache fixture should open"),
         );
 
+        let converse_hub = converse_hub::ConverseHub::new(config.ambient.live_converse());
         Arc::new(Self {
             config: config.clone(),
             registry: Arc::new(registry),
@@ -4560,6 +4629,7 @@ rooms    = []
             voice: None,
             image_cache: None,
             voice_subscribers: Default::default(),
+            converse_hub,
             device_auth,
             open_acp_sessions: Default::default(),
             acp_session_store,
@@ -4570,6 +4640,7 @@ rooms    = []
             shell_runs: Default::default(),
             acp_terminals: Default::default(),
             consult: Default::default(),
+            avatar_hub: crate::avatar_hub::AvatarHub::disabled("a test draws nothing".into()),
         })
     }
 }
@@ -7094,6 +7165,499 @@ type = "mock"
         );
     }
 
+    async fn subscribe_with(params: Value) -> (Arc<ServeState>, Value) {
+        let state = ServeState::for_test(true);
+        let device_id = state
+            .device_auth
+            .resolve("sa-acp-token")
+            .await
+            .expect("fixture token should resolve")
+            .device
+            .id
+            .to_string();
+        let mut params = params;
+        params["device_id"] = json!(device_id);
+        let response = handle_voice_subscribe(
+            Arc::clone(&state),
+            Value::Null,
+            Some(params),
+            "developer".to_string(),
+            device_id.clone(),
+        )
+        .await;
+        // An accepted subscribe answers with an endless SSE stream, so only
+        // an error body is read back; success is checked in the registry.
+        let is_json = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("application/json"));
+        let body = if is_json {
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        } else {
+            json!({"device_id": device_id})
+        };
+        (state, body)
+    }
+
+    #[tokio::test]
+    async fn subscribe_records_converse_and_avatar() {
+        let (state, body) = subscribe_with(json!({
+            "converse": true,
+            "avatar": {"expressions": ["neutral", "happy"]},
+        }))
+        .await;
+        let device_id = body["device_id"].as_str().unwrap();
+        let subs = state.voice_subscribers.lock().await;
+        let sub = subs.get(device_id).expect("registered");
+        assert!(sub.converse);
+        assert_eq!(sub.session_profile, "developer");
+        assert_eq!(
+            sub.avatar.as_ref().unwrap().expressions,
+            vec!["neutral".to_string(), "happy".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn subscribe_without_declarations_is_a_plain_satellite() {
+        let (state, body) = subscribe_with(json!({})).await;
+        let device_id = body["device_id"].as_str().unwrap();
+        let subs = state.voice_subscribers.lock().await;
+        let sub = subs.get(device_id).expect("registered");
+        assert!(!sub.converse);
+        assert!(sub.avatar.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_resubscribe_resets_the_device_in_the_converse_hub() {
+        let state = ServeState::build_for_test_with_config(
+            false,
+            StubProvider::new(Vec::new()),
+            crate::config::ToolRounds::default(),
+            DEFAULT_TEST_ACP_KEEPALIVE_SECS,
+            |config| {
+                config.ambient.enabled = true;
+                config.ambient.converse.wake_names = vec!["サフィーナ".into()];
+            },
+        );
+        let device_id = state
+            .device_auth
+            .resolve("sa-acp-token")
+            .await
+            .expect("fixture token should resolve")
+            .device
+            .id
+            .to_string();
+        let subscribe = |converse: bool| {
+            handle_voice_subscribe(
+                Arc::clone(&state),
+                Value::Null,
+                Some(json!({"device_id": device_id, "converse": converse})),
+                "developer".to_string(),
+                device_id.clone(),
+            )
+        };
+        // Held so the stream stays open.
+        let _first = subscribe(true).await;
+        let hub = Arc::clone(&state.converse_hub);
+        hub.bind(Arc::downgrade(&state));
+        hub.converse(&device_id, true).await;
+        assert_eq!(
+            hub.tracker_state(&device_id),
+            Some(crate::ambient::router::DeviceState::Conversing)
+        );
+
+        let _second = subscribe(false).await;
+        assert_eq!(hub.tracker_state(&device_id), None);
+        // A plain satellite now: no tracker comes back.
+        hub.converse(&device_id, true).await;
+        assert_eq!(hub.tracker_state(&device_id), None);
+    }
+
+    /// `[ambient]` on with one wake name, over the mock voice pipeline.
+    fn converse_state(responses: Vec<crate::provider::ChatResponse>) -> Arc<ServeState> {
+        device_turn::tests::voice_state_with(responses, |config| {
+            config.ambient.enabled = true;
+            config.ambient.converse.wake_names = vec!["さふぃーな".into()];
+        })
+        .0
+    }
+
+    async fn fixture_device_id(state: &ServeState) -> String {
+        state
+            .device_auth
+            .resolve("sa-acp-token")
+            .await
+            .expect("fixture token should resolve")
+            .device
+            .id
+            .to_string()
+    }
+
+    /// Register a subscription for `device_id` and hand back what the
+    /// device would receive.
+    async fn register(
+        state: &ServeState,
+        device_id: &str,
+        converse: bool,
+    ) -> mpsc::Receiver<crate::voice::VoicePushItem> {
+        let (tx, rx) = mpsc::channel(256);
+        state.voice_subscribers.lock().await.insert(
+            device_id.to_string(),
+            VoiceSubscriber {
+                session_profile: "developer".into(),
+                tx,
+                converse,
+                avatar: None,
+            },
+        );
+        rx
+    }
+
+    async fn body_json(response: axum::response::Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn recv_soon(
+        rx: &mut mpsc::Receiver<crate::voice::VoicePushItem>,
+    ) -> Option<crate::voice::VoicePushItem> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the device got an event in time")
+    }
+
+    async fn call_converse(state: &Arc<ServeState>, device_id: &str, params: Value) -> Value {
+        body_json(
+            handle_voice_converse(
+                Arc::clone(state),
+                json!(1),
+                Some(params),
+                device_id.to_string(),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn call_interrupt(state: &Arc<ServeState>, device_id: &str) -> Value {
+        body_json(handle_voice_interrupt(Arc::clone(state), json!(1), device_id.to_string()).await)
+            .await
+    }
+
+    #[tokio::test]
+    async fn converse_start_sends_conversation_started_down_the_subscription() {
+        let state = converse_state(Vec::new());
+        let device_id = fixture_device_id(&state).await;
+        let mut rx = register(&state, &device_id, true).await;
+
+        let v = call_converse(&state, &device_id, json!({"action": "start"})).await;
+        assert_eq!(v["result"], json!({}), "{v}");
+        assert!(matches!(
+            recv_soon(&mut rx).await,
+            Some(crate::voice::VoicePushItem::ConversationStarted)
+        ));
+
+        let v = call_converse(&state, &device_id, json!({"action": "stop"})).await;
+        assert_eq!(v["result"], json!({}), "{v}");
+        assert!(matches!(
+            recv_soon(&mut rx).await,
+            Some(crate::voice::VoicePushItem::ConversationEnded)
+        ));
+
+        let v = call_converse(&state, &device_id, json!({"action": "pause"})).await;
+        assert_eq!(v["error"]["code"], -32602, "{v}");
+    }
+
+    #[tokio::test]
+    async fn converse_without_subscription_is_refused() {
+        let state = converse_state(Vec::new());
+        let device_id = fixture_device_id(&state).await;
+        let expect = "device has no converse subscription";
+
+        // No subscription at all.
+        let v = call_converse(&state, &device_id, json!({"action": "start"})).await;
+        assert_eq!(v["error"]["code"], -32602, "{v}");
+        assert_eq!(v["error"]["message"], expect, "{v}");
+        let v = call_interrupt(&state, &device_id).await;
+        assert_eq!(v["error"]["message"], expect, "{v}");
+
+        // A plain satellite is no better.
+        let _rx = register(&state, &device_id, false).await;
+        let v = call_converse(&state, &device_id, json!({"action": "start"})).await;
+        assert_eq!(v["error"]["message"], expect, "{v}");
+        let v = call_interrupt(&state, &device_id).await;
+        assert_eq!(v["error"]["message"], expect, "{v}");
+    }
+
+    #[tokio::test]
+    async fn interrupt_with_nothing_running_returns_false() {
+        let state = converse_state(Vec::new());
+        let device_id = fixture_device_id(&state).await;
+        let _rx = register(&state, &device_id, true).await;
+        let v = call_interrupt(&state, &device_id).await;
+        assert_eq!(v["result"], json!({"interrupted": false}), "{v}");
+    }
+
+    #[tokio::test]
+    async fn converse_is_refused_when_not_enabled() {
+        // Wake names but `[ambient]` off, then `[ambient]` on but no names.
+        for (ambient, names) in [(false, true), (true, false)] {
+            let state = device_turn::tests::voice_state_with(Vec::new(), |config| {
+                config.ambient.enabled = ambient;
+                if names {
+                    config.ambient.converse.wake_names = vec!["さふぃーな".into()];
+                }
+            })
+            .0;
+            let device_id = fixture_device_id(&state).await;
+            let _rx = register(&state, &device_id, true).await;
+            let v = call_converse(&state, &device_id, json!({"action": "start"})).await;
+            assert_eq!(v["error"]["code"], -32602, "{v}");
+            assert_eq!(v["error"]["message"], "conversation is not enabled", "{v}");
+            let v = call_interrupt(&state, &device_id).await;
+            assert_eq!(v["error"]["code"], -32602, "{v}");
+            assert_eq!(v["error"]["message"], "conversation is not enabled", "{v}");
+        }
+    }
+
+    /// Wake names alone do not make conversation live: with `[ambient]`
+    /// off nothing ticks a conversation to its end, so none may open.
+    #[tokio::test]
+    async fn a_push_opens_no_conversation_when_ambient_is_off() {
+        let state =
+            device_turn::tests::voice_state_with(vec![device_turn::tests::reply("ok")], |config| {
+                config.ambient.enabled = false;
+                config.ambient.converse.wake_names = vec!["さふぃーな".into()];
+            })
+            .0;
+        let device_id = fixture_device_id(&state).await;
+        let mut rx = register(&state, &device_id, true).await;
+        assert!(
+            push_voice_text_to_subscriber(
+                Arc::clone(&state),
+                device_id.clone(),
+                None,
+                "timer fired".into(),
+                None,
+            )
+            .await
+            .is_ok()
+        );
+        let mut items = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            if !matches!(item, crate::voice::VoicePushItem::AudioChunk(_)) {
+                items.push(item);
+            }
+        }
+        assert!(
+            matches!(items.last(), Some(crate::voice::VoicePushItem::Done)),
+            "{items:?}"
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|i| matches!(i, crate::voice::VoicePushItem::ConversationStarted)),
+            "{items:?}"
+        );
+        assert_eq!(state.converse_hub.tracker_state(&device_id), None);
+    }
+
+    fn ingest_request(segment: &str) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::post(format!(
+            "/audio/ingest?segment={segment}&started_at=1787000000000&rate=16000&live=1"
+        ))
+        .header("authorization", "Bearer sa-acp-token")
+        .header("content-type", "audio/L16")
+        // Two seconds, so the speaker embedder runs too.
+        .body(axum::body::Body::from(vec![0u8; 64_000]))
+        .unwrap()
+    }
+
+    fn ingest_routes(
+        state: &ServeState,
+    ) -> (
+        axum::Router,
+        mpsc::Receiver<crate::ambient::ingest::Segment>,
+        mpsc::Sender<crate::ambient::ingest::Segment>,
+        mpsc::Receiver<crate::ambient::ingest::Segment>,
+    ) {
+        use crate::ambient::ingest;
+        let (tx, replay_rx) = mpsc::channel(16);
+        let (live_tx, live_rx) = mpsc::channel(16);
+        let routes = ingest::routes(Arc::new(ingest::AmbientState::new(
+            state.config.ambient.clone(),
+            Arc::clone(&state.device_auth),
+            tx,
+            live_tx.clone(),
+        )));
+        (routes, replay_rx, live_tx, live_rx)
+    }
+
+    /// Ingest names a device by one route and `voice/subscribe` by another;
+    /// the hub joins them, so they must agree for the same token.
+    #[tokio::test]
+    async fn ingest_and_subscribe_resolve_the_same_device_name() {
+        use tower::ServiceExt as _;
+        let state = converse_state(Vec::new());
+        let (routes, _replay, _live_tx, mut live_rx) = ingest_routes(&state);
+        let status = routes
+            .oneshot(ingest_request("seg-1"))
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, StatusCode::OK);
+        let seg = live_rx.recv().await.expect("a live segment was admitted");
+        assert_eq!(seg.device, fixture_device_id(&state).await);
+    }
+
+    /// Wake by name through the whole server side: ingest → worker → hub →
+    /// agent turn → the device's subscription.
+    #[tokio::test]
+    async fn a_wake_name_in_a_live_segment_runs_a_turn_on_the_subscription() {
+        use crate::ambient::{audio, cache, speaker, transcript, worker};
+        use crate::voice::VoicePushItem as I;
+        use tower::ServiceExt as _;
+
+        let state = converse_state(vec![device_turn::tests::reply("晴れです")]);
+        let device_id = fixture_device_id(&state).await;
+        let mut sub = register(&state, &device_id, true).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (routes, replay_rx, _live_tx, live_rx) = ingest_routes(&state);
+        let (converse_tx, converse_rx) = mpsc::channel(16);
+        let w = worker::Worker {
+            gate: Box::new(audio::PassthroughGate::new()),
+            embedder: Box::new(audio::FixedEmbedder::new(vec![1.0, 0.0])),
+            stt: Arc::new(crate::voice::MockStt::new(
+                "mock".into(),
+                "さふぃーな、天気は？".into(),
+            )),
+            registry: speaker::registry::SpeakerRegistry::open(
+                root.join("voices"),
+                root.join("emb"),
+                "test-model".into(),
+                0.55,
+            )
+            .unwrap(),
+            candidates: Arc::new(std::sync::Mutex::new(
+                speaker::candidates::CandidateStore::open(
+                    root.join("candidates"),
+                    "test-model".into(),
+                )
+                .unwrap(),
+            )),
+            cache: cache::AudioCache::open(root.join("audio")).unwrap(),
+            transcripts: transcript::TranscriptStore::open(root.join("transcripts"), 4).unwrap(),
+            voices_dir: root.join("voices"),
+            min_embed_ms: 1500,
+            promote_after_seconds: 60,
+            promote_after_days: 2,
+            day_boundary_hour: 4,
+            language: None,
+            converse_tx: Some(converse_tx),
+        };
+        tokio::spawn(worker::run(w, live_rx, replay_rx));
+        state
+            .converse_hub
+            .spawn(Arc::downgrade(&state), converse_rx);
+
+        let status = routes
+            .oneshot(ingest_request("seg-wake"))
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, StatusCode::OK);
+
+        let mut kinds = Vec::new();
+        loop {
+            let item = tokio::time::timeout(std::time::Duration::from_secs(10), sub.recv())
+                .await
+                .expect("the turn finished in time")
+                .expect("the subscription stayed open");
+            let done = matches!(item, I::Done);
+            kinds.push(match item {
+                I::ConversationStarted => "conversation_started",
+                I::Thinking => "thinking",
+                I::AssistantText(_) => "assistant_text",
+                I::AudioChunk(_) => "audio_chunk",
+                I::Done => "push_done",
+                other => panic!("unexpected {other:?}"),
+            });
+            if done {
+                break;
+            }
+        }
+        kinds.dedup_by(|a, b| a == b && *a == "audio_chunk");
+        assert_eq!(
+            kinds,
+            [
+                "conversation_started",
+                "thinking",
+                "assistant_text",
+                "audio_chunk",
+                "push_done"
+            ]
+        );
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn subscribe_rejects_a_malformed_avatar() {
+        let (state, body) = subscribe_with(json!({"avatar": {"expressions": 3}})).await;
+        assert_eq!(body["error"]["code"], -32602, "{body}");
+        assert!(state.voice_subscribers.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn translate_emits_the_new_kinds() {
+        use crate::voice::VoicePushItem as I;
+        let (push_tx, push_rx) = mpsc::channel(8);
+        let (sse_tx, mut sse_rx) = mpsc::channel(8);
+        for item in [
+            I::ConversationStarted,
+            I::ConversationEnded,
+            I::Wake,
+            I::Thinking,
+            I::Expression {
+                name: "happy".into(),
+                intensity: 0.5,
+            },
+        ] {
+            push_tx.send(item).await.unwrap();
+        }
+        drop(push_tx);
+        translate_voice_pushes(push_rx, sse_tx).await;
+        let mut texts = Vec::new();
+        while let Some(Ok(evt)) = sse_rx.recv().await {
+            texts.push(format!("{evt:?}"));
+        }
+        assert_eq!(texts.len(), 5);
+        for (text, kind) in texts.iter().zip([
+            "conversation_started",
+            "conversation_ended",
+            "wake",
+            "thinking",
+            "expression",
+        ]) {
+            assert!(
+                text.contains(&format!("\\\"kind\\\":\\\"{kind}\\\"")),
+                "{kind}: {text}"
+            );
+        }
+        assert!(
+            texts[4].contains("happy") && texts[4].contains("0.5"),
+            "{}",
+            texts[4]
+        );
+    }
+
     // `handle_voice_pipeline_run` carries the identical guard (added right
     // after its own `device_id` extraction), but exercising it directly
     // needs a configured `VoiceProviders`, which `ServeState::for_test`
@@ -8206,6 +8770,20 @@ type = "mock"
             assert!(!names.contains(&"set_expression".to_string()), "{names:?}");
             assert!(!names.contains(&"play_action".to_string()), "{names:?}");
             assert!(!names.contains(&"set_pose".to_string()), "{names:?}");
+        }
+    }
+
+    /// Likewise `end_conversation`: only a device conversation turn offers
+    /// it, so the channels (which use this predicate alone) never see it.
+    #[test]
+    fn end_conversation_is_hidden_on_every_path() {
+        for bits in 0..64u8 {
+            let f = |i: u8| bits & (1 << i) != 0;
+            let visible = visible_tool_predicate(f(0), f(1), f(2), f(3), f(4), f(5));
+            assert!(
+                !visible(crate::tools::device_tools::END_CONVERSATION),
+                "visible for flags {bits:06b}"
+            );
         }
     }
 

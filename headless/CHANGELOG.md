@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The agent draws the character in the workspace's `avatar/` folder, as a 3D (VRM) model, an
+  ayatsuri_2d puppet or still images, in a process of its own that runs while the desktop
+  app shows it. It needs a GPU; without one everything else runs as usual.
+  `[avatar_render]` turns it off, or allows drawing on the CPU.
+
+### Changed
+
+- The headless edition is no longer published to crates.io: install it with the install
+  script, or with `cargo binstall --git https://github.com/sapphire-turtle/sapphire-agent
+  sapphire-agent-headless`. A copy installed from crates.io stays at its version until
+  then; `sapphire-agent update` still names the old command for one that cargo-binstall
+  installed.
+
 ## [0.16.1](https://github.com/sapphire-turtle/sapphire-agent/compare/v0.16.0...v0.16.1) - 2026-12-25
 
 ### Other

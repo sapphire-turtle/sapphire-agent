@@ -174,6 +174,9 @@ pub struct Config {
     /// Ambient (always-on) audio capture ingest configuration.
     #[serde(default)]
     pub ambient: AmbientConfig,
+    /// Drawing the avatar for the desktop app and other displays.
+    #[serde(default)]
+    pub avatar_render: AvatarRenderConfig,
     /// Removed when tokens moved to the workgroup's external devices; kept
     /// only so a leftover `[keys]` block reaches `Config::migration_errors`
     /// and fails loudly with instructions. Never read otherwise.
@@ -514,6 +517,27 @@ pub struct CliConfig {
     pub profile: Option<String>,
 }
 
+/// `[avatar_render]` — the process that draws the avatar. It starts when
+/// something shows the avatar, never with the server.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct AvatarRenderConfig {
+    /// `false`: never draw.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Draw on the CPU when the host has no GPU. Slow, and busy all the time.
+    #[serde(default)]
+    pub allow_software: bool,
+}
+
+impl Default for AvatarRenderConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allow_software: false,
+        }
+    }
+}
+
 /// Image cache settings. See [`Config::image_cache`] for an overview
 /// of how this interacts with persistence and provider calls.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -601,6 +625,71 @@ pub struct AmbientConfig {
     /// Inference threads for the embedding model.
     #[serde(default = "default_embedding_num_threads")]
     pub embedding_num_threads: i32,
+    /// Server-side wake word and live conversation (`[ambient.converse]`).
+    #[serde(default)]
+    pub converse: ConverseConfig,
+}
+
+/// `[ambient.converse]`: wake names and conversation limits for devices
+/// that hold `voice/subscribe` with `converse: true`. With `wake_names`
+/// empty every device stays idle.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConverseConfig {
+    /// Names that wake a device (any script; matching is the tracker's job).
+    #[serde(default)]
+    pub wake_names: Vec<String>,
+    /// Phrases that end a conversation.
+    #[serde(default = "default_end_phrases")]
+    pub end_phrases: Vec<String>,
+    /// Seconds of silence after which a conversation ends. Must be > 0.
+    #[serde(default = "default_converse_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+}
+
+fn default_end_phrases() -> Vec<String> {
+    vec!["おしまい".to_string()]
+}
+fn default_converse_idle_timeout_secs() -> u64 {
+    20
+}
+
+impl Default for ConverseConfig {
+    fn default() -> Self {
+        Self {
+            wake_names: Vec::new(),
+            end_phrases: default_end_phrases(),
+            idle_timeout_secs: default_converse_idle_timeout_secs(),
+        }
+    }
+}
+
+impl ConverseConfig {
+    /// Conversation is on only when at least one wake name is configured.
+    pub fn enabled(&self) -> bool {
+        !self.wake_names.is_empty()
+    }
+}
+
+impl AmbientConfig {
+    /// Conversation is live: `[ambient]` is on (so live transcripts flow
+    /// and the conversation hub ticks) and a wake name is set. The one
+    /// condition the hub, `voice/converse|interrupt` and the startup
+    /// wiring all go by.
+    pub fn conversation_enabled(&self) -> bool {
+        self.enabled && self.converse.enabled()
+    }
+
+    /// The conversation config in force: `[ambient.converse]` when
+    /// [`conversation_enabled`](Self::conversation_enabled), otherwise
+    /// the default, which is off.
+    pub fn live_converse(&self) -> ConverseConfig {
+        if self.conversation_enabled() {
+            self.converse.clone()
+        } else {
+            ConverseConfig::default()
+        }
+    }
 }
 
 fn default_audio_retention_days() -> u32 {
@@ -644,6 +733,7 @@ impl Default for AmbientConfig {
             embedding_model_dir: None,
             vad_threshold: default_vad_threshold(),
             embedding_num_threads: default_embedding_num_threads(),
+            converse: ConverseConfig::default(),
         }
     }
 }
@@ -2182,6 +2272,9 @@ api_key = "test"
                     "voice.wake_word_model = '{path}' is not an existing file"
                 ));
             }
+        }
+        if self.ambient.converse.idle_timeout_secs == 0 {
+            errors.push("ambient.converse.idle_timeout_secs must be greater than 0".to_string());
         }
         for (vp_name, vp) in &self.voice_pipelines {
             if !self.stt_providers.contains_key(&vp.stt_provider) {
@@ -4098,6 +4191,15 @@ devices = ["a3f9k2p"]
     }
 
     #[test]
+    fn avatar_render_defaults_to_on_without_software() {
+        let render = parse(MINIMAL).avatar_render;
+        assert!(render.enabled && !render.allow_software);
+        let text = format!("{MINIMAL}\n[avatar_render]\nallow_software = true\n");
+        let render = parse(&text).avatar_render;
+        assert!(render.enabled && render.allow_software);
+    }
+
+    #[test]
     fn namespace_default_resolves_when_unconfigured() {
         let cfg = parse(MINIMAL);
         assert_eq!(
@@ -5246,6 +5348,65 @@ keepalive_secs = 0
         assert_eq!(cfg.promote_after_days, 2);
         assert_eq!(cfg.max_queue, 1000);
         assert!(cfg.cache_dir.is_none());
+    }
+
+    #[test]
+    fn ambient_converse_defaults_when_absent() {
+        let cfg: crate::config::AmbientConfig = toml::from_str("enabled = true").unwrap();
+        assert!(cfg.converse.wake_names.is_empty());
+        assert_eq!(cfg.converse.end_phrases, vec!["おしまい".to_string()]);
+        assert_eq!(cfg.converse.idle_timeout_secs, 20);
+        assert!(!cfg.converse.enabled());
+    }
+
+    #[test]
+    fn ambient_converse_parses_wake_names() {
+        let cfg: crate::config::AmbientConfig = toml::from_str(
+            r#"
+[converse]
+wake_names = ["さふぃーな", "saphina"]
+"#,
+        )
+        .unwrap();
+        assert!(cfg.converse.enabled());
+        assert_eq!(cfg.converse.wake_names, vec!["さふぃーな", "saphina"]);
+        // `[ambient]` itself is off, so conversation is not live.
+        assert!(!cfg.conversation_enabled());
+        assert!(!cfg.live_converse().enabled());
+    }
+
+    #[test]
+    fn conversation_is_live_only_with_ambient_on_and_a_wake_name() {
+        let cfg: crate::config::AmbientConfig = toml::from_str(
+            r#"
+enabled = true
+[converse]
+wake_names = ["さふぃーな"]
+"#,
+        )
+        .unwrap();
+        assert!(cfg.conversation_enabled());
+        assert_eq!(cfg.live_converse().wake_names, vec!["さふぃーな"]);
+    }
+
+    #[test]
+    fn ambient_converse_rejects_zero_idle_timeout() {
+        let cfg = parse(
+            r#"
+[anthropic]
+api_key = "test"
+
+[ambient.converse]
+idle_timeout_secs = 0
+"#,
+        );
+        let errors = cfg.validate_session_profiles();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("ambient.converse.idle_timeout_secs")),
+            "got: {errors:?}"
+        );
     }
 
     #[test]

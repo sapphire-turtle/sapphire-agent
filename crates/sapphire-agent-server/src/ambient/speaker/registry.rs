@@ -104,6 +104,13 @@ impl SpeakerNames {
             .unwrap_or_else(|| id.to_string())
     }
 
+    /// Whether a `voices/` directory claims `id` — a registered speaker,
+    /// as opposed to an unpromoted candidate that is only known by its
+    /// grain-id.
+    pub fn is_registered(&self, id: &str) -> bool {
+        self.by_id.contains_key(id)
+    }
+
     /// Every id belonging to the speaker `who` names — `who` being either a
     /// display name or any one of that speaker's ids.
     ///
@@ -330,6 +337,19 @@ fn read_wav_mono_16k(bytes: &[u8]) -> Result<Vec<i16>> {
 mod tests {
     use super::*;
     use crate::ambient::audio::FixedEmbedder;
+
+    #[test]
+    fn only_ids_claimed_by_a_voices_directory_are_registered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let voices = tmp.path().join("voices");
+        std::fs::create_dir_all(voices.join("me")).unwrap();
+        std::fs::create_dir_all(voices.join("tanaka")).unwrap();
+        std::fs::write(voices.join("tanaka").join(ID_MARKER), "blithe-otter-42\n").unwrap();
+        let names = SpeakerNames::scan(&voices);
+        assert!(names.is_registered("me"));
+        assert!(names.is_registered("blithe-otter-42"), "marker id counts");
+        assert!(!names.is_registered("unpromoted-candidate-1"));
+    }
 
     /// Write a 1-second 16 kHz mono WAV of silence.
     fn write_wav(path: &std::path::Path) {

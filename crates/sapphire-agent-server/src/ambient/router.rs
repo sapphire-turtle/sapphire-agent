@@ -1,21 +1,18 @@
 //! Per-device segment routing.
 //!
-//! Only [`Disposition::RecordOnly`] is reachable today: the worker pins
-//! every device to [`DeviceState::Idle`]. The fork exists now because S4
-//! (server-side wake word, live conversation) changes what a segment
-//! *means*, and introducing that decision point later would mean threading
-//! it through the whole pipeline. Adding a branch to an existing fork is
-//! cheap; creating the fork is not.
+//! A device's [`DeviceState`] is driven by
+//! [`ConversationTracker`](super::converse::tracker::ConversationTracker)
+//! (server-side wake word, live conversation). The fork exists because that
+//! changes what a segment *means*, and a decision point introduced later
+//! would have to be threaded through the whole pipeline.
 
+#[cfg(test)]
 use super::ingest::Segment;
 
-/// What a device is currently doing. Pinned to `Idle` until S4.
+/// What a device is currently doing, as tracked by `ConversationTracker`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceState {
     Idle,
-    // Constructed only by S4 (server-side wake word). No caller sets this
-    // yet; delete this attribute once S4 adds one.
-    #[allow(dead_code)]
     Conversing,
 }
 
@@ -24,9 +21,6 @@ pub enum Disposition {
     /// Transcribe and store. No LLM turn.
     RecordOnly,
     /// Transcribe, store, and feed the conversation.
-    // Returned only once a device can reach `DeviceState::Conversing`,
-    // which is S4's job. Delete this attribute once that path exists.
-    #[allow(dead_code)]
     RecordAndConverse,
 }
 
@@ -36,8 +30,14 @@ pub enum Disposition {
 /// safety property the explicit flag exists for: the agent must never
 /// answer something said six hours ago because the recording of it just
 /// arrived.
+#[cfg(test)]
 pub fn route(seg: &Segment, state: DeviceState) -> Disposition {
-    if !seg.live {
+    route_live(seg.live, state)
+}
+
+/// [`route`] for callers that only have the `live` flag (the tracker).
+pub fn route_live(live: bool, state: DeviceState) -> Disposition {
+    if !live {
         return Disposition::RecordOnly;
     }
     match state {

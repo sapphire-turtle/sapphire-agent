@@ -9,7 +9,7 @@
 //!
 //! The window is a thin shell around [`sapphire_agent_gui::AgentGuiPlugin`],
 //! which owns the chat, its connection to the agent running on this host,
-//! the egui setup, the cameras and the avatar. What stays here is what only
+//! the egui setup, the camera and the avatar. What stays here is what only
 //! a desktop has: logging and the window ([`companion_window`]; a
 //! transparent companion).
 
@@ -45,6 +45,8 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Some(command) => sapphire_agent_cli::run(cli.options, command, Edition::Desktop),
         None => {
+            // SAFETY: nothing has started a thread yet.
+            unsafe { companion_window::draw_through_composition() };
             window(cli.options.config);
             Ok(())
         }
@@ -58,29 +60,27 @@ fn window(config: Option<std::path::PathBuf>) {
         }))
         .init();
 
-    let mut app = App::new();
-    // Before `DefaultPlugins`, whose `AssetPlugin` takes no source after.
-    sapphire_agent_gui::avatar::register_asset_source(&mut app);
-    app.add_plugins(DefaultPlugins.set(WindowPlugin {
-        primary_window: Some(companion_window::window()),
-        ..default()
-    }))
-    .add_plugins(AgentGuiPlugin {
-        app: AppIdentity {
-            app_name: "sapphire-agent",
-            version: env!("CARGO_PKG_VERSION"),
-        },
-        // Idle while nothing happens: the global pointer wakes the
-        // companion window when it matters.
-        update_mode: None,
-        // A new API key takes one of the agent's room profiles, read from
-        // its config (and the selected workspace's) as the API keys page asks.
-        key_profiles: Some({
-            sapphire_agent_cli::init_app_ctx();
-            sapphire_agent_cli::configured_key_profiles(config)
-        }),
-    })
-    .add_plugins(companion_window::CompanionWindowPlugin)
-    .set_file_dialog(std::sync::Arc::new(file_dialog::RfdDialog))
-    .run();
+    App::new()
+        .add_plugins(DefaultPlugins.set(WindowPlugin {
+            primary_window: Some(companion_window::window()),
+            ..default()
+        }))
+        .add_plugins(AgentGuiPlugin {
+            app: AppIdentity {
+                app_name: "sapphire-agent",
+                version: env!("CARGO_PKG_VERSION"),
+            },
+            // Idle while nothing happens: the global pointer wakes the
+            // companion window when it matters.
+            update_mode: None,
+            // A new API key takes one of the agent's room profiles, read from
+            // its config (and the selected workspace's) as the API keys page asks.
+            key_profiles: Some({
+                sapphire_agent_cli::init_app_ctx();
+                sapphire_agent_cli::configured_key_profiles(config)
+            }),
+        })
+        .add_plugins(companion_window::CompanionWindowPlugin)
+        .set_file_dialog(std::sync::Arc::new(file_dialog::RfdDialog))
+        .run();
 }

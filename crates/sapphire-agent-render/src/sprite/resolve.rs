@@ -9,7 +9,7 @@ use sapphire_agent_core::{AvatarCaps, SpriteConfig};
 /// What to draw: a pose's base image and, optionally, an expression overlay.
 /// `base` and `overlay` are avatar paths, as written in the config.
 #[derive(Debug, PartialEq)]
-pub(crate) struct Shown<'a> {
+pub struct Shown<'a> {
     pub pose: &'a str,
     pub base: &'a str,
     pub overlay: Option<&'a str>,
@@ -17,7 +17,7 @@ pub(crate) struct Shown<'a> {
 
 /// The pose to draw (the requested one, else the default) and the overlay for
 /// `expression`. `None` when neither pose has a loaded base.
-pub(crate) fn shown<'a>(
+pub fn shown<'a>(
     config: &'a SpriteConfig,
     loaded: &impl Fn(&str) -> bool,
     pose: Option<&str>,
@@ -49,10 +49,7 @@ pub(crate) fn shown<'a>(
 
 /// What the avatar can do, given what loaded. `None` when the default pose's
 /// base did not load, so there is nothing to declare.
-pub(crate) fn declared(
-    config: &SpriteConfig,
-    loaded: &impl Fn(&str) -> bool,
-) -> Option<AvatarCaps> {
+pub fn declared(config: &SpriteConfig, loaded: &impl Fn(&str) -> bool) -> Option<AvatarCaps> {
     let default = config.poses.get(&config.default_pose)?;
     if !loaded(&default.base) {
         return None;
@@ -83,7 +80,7 @@ pub(crate) fn declared(
 
 /// The shared canvas size. The first size wins; the error names the first
 /// image that differs.
-pub(crate) fn same_canvas(sizes: &[(String, UVec2)]) -> Result<UVec2, String> {
+pub fn same_canvas(sizes: &[(String, UVec2)]) -> Result<UVec2, String> {
     let Some((_, first)) = sizes.first() else {
         return Err("no images".into());
     };
@@ -113,6 +110,7 @@ mod tests {
                 ("normal".to_string(), pose("n.png", "happy", "nh.png")),
                 ("arms".to_string(), pose("a.png", "sad", "as.png")),
             ]),
+            ..Default::default()
         }
     }
 

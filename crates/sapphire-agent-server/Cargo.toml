@@ -1,13 +1,14 @@
 [package]
 name = "sapphire-agent-server"
-# Released together with the editions that run it (release-plz.toml). The
-# server binary was published under this name up to 0.8.0, so it resumes at
-# 0.12.0.
+# Released together with the editions that run it (release-plz.toml). On
+# crates.io up to 0.16.
 version = "0.16.1"
 edition.workspace = true
 description = "sapphire-agent's app server: the agent itself, with its channels, tools, memory and IPC, which `sapphire-agent serve` runs"
 license.workspace = true
 repository.workspace = true
+# Of no use without the editions, which cannot be published.
+publish = false
 homepage = "https://github.com/fluo10/sapphire-agent"
 keywords = ["ai", "agent", "anthropic", "matrix", "discord"]
 categories = ["command-line-utilities"]
@@ -34,6 +35,8 @@ tokio = { workspace = true, features = [
     "fs",
     "signal",
     "net",
+    "io-util",
+    "process",
 ] }
 
 # HTTP client (Anthropic API + tool HTTP calls)
@@ -107,7 +110,7 @@ jiff = { version = "1", features = ["serde"] }
 rand = "0.9"
 
 # Time-ordered unique IDs for session files
-uuid = { version = "1", features = ["v7", "serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
 # Local-first workspace framework: file indexing, FTS, vector search.
 # The facade crate (bevy-style) fronts the internal sapphire-framework-*

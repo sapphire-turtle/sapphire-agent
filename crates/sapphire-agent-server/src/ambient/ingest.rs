@@ -62,17 +62,26 @@ pub struct AmbientState {
     /// Shared with `ServeState` so there is exactly one answer to "who is
     /// this token" in the process.
     pub devices: Arc<DeviceAuth>,
+    /// Replayed (`live=0`) segments.
     pub tx: mpsc::Sender<Segment>,
+    /// Realtime (`live=1`) segments; the worker drains this one first.
+    pub live_tx: mpsc::Sender<Segment>,
     /// Segment ids already admitted, for idempotency.
     seen: Mutex<HashSet<String>>,
 }
 
 impl AmbientState {
-    pub fn new(config: AmbientConfig, devices: Arc<DeviceAuth>, tx: mpsc::Sender<Segment>) -> Self {
+    pub fn new(
+        config: AmbientConfig,
+        devices: Arc<DeviceAuth>,
+        tx: mpsc::Sender<Segment>,
+        live_tx: mpsc::Sender<Segment>,
+    ) -> Self {
         Self {
             config,
             devices,
             tx,
+            live_tx,
             seen: Mutex::new(HashSet::new()),
         }
     }
@@ -169,7 +178,9 @@ async fn handle_ingest(
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
     let device = match authenticate(&state, &headers).await {
-        Ok(r) => r.device.name,
+        // The key id, the same string `voice/subscribe` uses for the device:
+        // the conversation hub joins live transcripts to subscriptions on it.
+        Ok(r) => r.device.id.to_string(),
         Err(status) => return status.into_response(),
     };
 
@@ -233,7 +244,8 @@ async fn handle_ingest(
         pcm,
     };
 
-    match state.tx.try_send(seg) {
+    let queue = if seg.live { &state.live_tx } else { &state.tx };
+    match queue.try_send(seg) {
         Ok(()) => StatusCode::OK.into_response(),
         Err(mpsc::error::TrySendError::Full(_)) => {
             state.forget(&params.segment);
@@ -348,22 +360,99 @@ mod tests {
         crate::device_auth::testing::device_auth(&[("sa-dev-good", "pendant")], &session_profiles)
     }
 
+    async fn token_device_id(auth: &crate::device_auth::DeviceAuth) -> String {
+        auth.resolve("sa-dev-good")
+            .await
+            .unwrap()
+            .device
+            .id
+            .to_string()
+    }
+
     fn harness_with(depth: usize, enabled: bool) -> (Router, mpsc::Receiver<Segment>) {
+        let (app, rx, _live_rx) = harness_queues(depth, enabled);
+        (app, rx)
+    }
+
+    /// Router plus both queue receivers: replay first, live second.
+    fn harness_queues(
+        depth: usize,
+        enabled: bool,
+    ) -> (Router, mpsc::Receiver<Segment>, mpsc::Receiver<Segment>) {
         harness_with_auth(device_auth_fixture(), depth, enabled)
+    }
+
+    /// [`harness_queues`] plus the `DeviceAuth` it runs on, to ask what
+    /// device id a token resolves to.
+    fn harness_auth(
+        depth: usize,
+        enabled: bool,
+    ) -> (
+        Router,
+        mpsc::Receiver<Segment>,
+        mpsc::Receiver<Segment>,
+        Arc<crate::device_auth::DeviceAuth>,
+    ) {
+        let device_auth = device_auth_fixture();
+        let (app, rx, live_rx) = harness_with_auth(Arc::clone(&device_auth), depth, enabled);
+        (app, rx, live_rx, device_auth)
     }
 
     fn harness_with_auth(
         device_auth: Arc<crate::device_auth::DeviceAuth>,
         depth: usize,
         enabled: bool,
-    ) -> (Router, mpsc::Receiver<Segment>) {
+    ) -> (Router, mpsc::Receiver<Segment>, mpsc::Receiver<Segment>) {
         let (tx, rx) = mpsc::channel(depth);
+        let (live_tx, live_rx) = mpsc::channel(depth);
         let cfg = AmbientConfig {
             enabled,
             ..Default::default()
         };
-        let state = Arc::new(AmbientState::new(cfg, device_auth, tx));
-        (routes(state), rx)
+        let state = Arc::new(AmbientState::new(cfg, device_auth, tx, live_tx));
+        (routes(state), rx, live_rx)
+    }
+
+    async fn post_segment(app: &Router, id: &str, live: bool) -> StatusCode {
+        app.clone()
+            .oneshot(
+                Request::post(ingest_uri(id, live))
+                    .header("authorization", "Bearer sa-dev-good")
+                    .header("content-type", "audio/L16")
+                    .body(pcm_body(1_600))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn a_live_segment_goes_to_the_live_queue() {
+        let (app, mut rx, mut live_rx) = harness_queues(16, true);
+        assert_eq!(post_segment(&app, "seg-live", true).await, StatusCode::OK);
+        assert_eq!(live_rx.try_recv().unwrap().segment, "seg-live");
+        assert!(rx.try_recv().is_err(), "not on the replay queue");
+    }
+
+    #[tokio::test]
+    async fn a_replayed_segment_goes_to_the_replay_queue() {
+        let (app, mut rx, mut live_rx) = harness_queues(16, true);
+        assert_eq!(post_segment(&app, "seg-old", false).await, StatusCode::OK);
+        assert_eq!(rx.try_recv().unwrap().segment, "seg-old");
+        assert!(live_rx.try_recv().is_err(), "not on the live queue");
+    }
+
+    #[tokio::test]
+    async fn answers_429_when_the_live_queue_is_full() {
+        let (app, _rx, _live_rx) = harness_queues(1, true);
+        assert_eq!(post_segment(&app, "live-0", true).await, StatusCode::OK);
+        assert_eq!(
+            post_segment(&app, "live-1", true).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // A full live queue does not make the replay queue refuse.
+        assert_eq!(post_segment(&app, "old-0", false).await, StatusCode::OK);
     }
 
     fn pcm_body(samples: usize) -> Body {
@@ -379,7 +468,7 @@ mod tests {
 
     #[tokio::test]
     async fn accepts_a_well_formed_segment_and_enqueues_it() {
-        let (app, mut rx) = harness();
+        let (app, _rx, mut rx, auth) = harness_auth(16, true);
         let res = app
             .oneshot(
                 Request::post(ingest_uri("seg-1", true))
@@ -394,7 +483,8 @@ mod tests {
         let seg = rx.try_recv().expect("segment enqueued");
         assert_eq!(seg.segment, "seg-1");
         assert_eq!(
-            seg.device, "pendant",
+            seg.device,
+            token_device_id(&auth).await,
             "identity comes from the key, not the URL"
         );
         assert!(seg.live);
@@ -766,7 +856,7 @@ mod tests {
     async fn hello_device_id_is_what_rpc_authenticates_as() {
         let auth = device_auth_fixture();
         let resolved = auth.resolve("sa-dev-good").await.unwrap();
-        let (app, _rx) = harness_with_auth(auth, 16, true);
+        let (app, _rx, _live_rx) = harness_with_auth(auth, 16, true);
         let res = app
             .oneshot(
                 Request::post("/audio/hello")

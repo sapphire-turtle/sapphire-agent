@@ -21,6 +21,7 @@ mod app_server;
 mod attachment_store;
 mod autonomous;
 mod autonomous_config;
+mod avatar_hub;
 mod avatar_store;
 mod background;
 mod channel;
@@ -1141,7 +1142,19 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
             // tasks (the worker loop and the daily audio sweep), and
             // hands back the ingest router for `serve::run` to mount.
             let mut ambient_routes: Option<axum::Router> = None;
-            if let Some(runtime) = ambient_runtime {
+            // Live transcripts reach the conversation hub through this
+            // channel; its receiver is handed over once `ServeState`
+            // exists. Only when conversation is on: otherwise the worker
+            // has no sink and forwards nothing.
+            let mut converse_rx: Option<
+                tokio::sync::mpsc::Receiver<ambient::worker::LiveUtterance>,
+            > = None;
+            if let Some(mut runtime) = ambient_runtime {
+                if config.ambient.conversation_enabled() {
+                    let (tx, rx) = tokio::sync::mpsc::channel(config.ambient.max_queue);
+                    runtime.set_converse_sink(tx);
+                    converse_rx = Some(rx);
+                }
                 let (routes, tools) = ambient::startup::spawn(runtime);
                 for tool in tools {
                     tool_set.register_tool(tool).await;
@@ -1160,6 +1173,11 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                 .await;
             tool_set
                 .register_tool(Box::new(tools::avatar_tools::SetPoseTool))
+                .await;
+            // Likewise `end_conversation`, offered only to a conversation
+            // turn on a desk device (see `tools::device_tools`).
+            tool_set
+                .register_tool(Box::new(tools::device_tools::EndConversationTool))
                 .await;
 
             // ── ACP session store (sessions/<namespace>/acp/) ───────────────
@@ -1224,6 +1242,13 @@ async fn run(config: Option<PathBuf>, mode: Mode) -> Result<()> {
                 subagent_cache,
                 background,
             ));
+            // The conversation hub: wake words and live conversation for
+            // devices holding `voice/subscribe` with `converse: true`.
+            if let Some(rx) = converse_rx {
+                serve_state
+                    .converse_hub
+                    .spawn(Arc::downgrade(&serve_state), rx);
+            }
             // Wire serve_state into the timer dispatcher so voice-origin
             // timers can push their messages back to the satellite.
             timer_dispatch.set_serve_state(Arc::downgrade(&serve_state));
