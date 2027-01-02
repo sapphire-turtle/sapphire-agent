@@ -540,16 +540,288 @@ impl Tool for MemoryRemoveTool {
 // workspace_search
 // ---------------------------------------------------------------------------
 
+/// Split a stored path into its workspace-relative form, with `/`
+/// separators whatever the host uses. The retrieve layer stores the path a
+/// walk produced, so on Windows it carries `\` and a `\\?\` verbatim
+/// prefix; a caller-facing prefix like `memory/` has to be compared against
+/// that form or it matches nothing there (#522's review).
+fn stored_rel(path: &str, root: &std::path::Path) -> Option<String> {
+    // Compare on the string, not as a `Path`: a Windows walk stores `\`,
+    // and on a POSIX host `Path::strip_prefix` would not read that as a
+    // separator, so the same stored path would resolve on one host and not
+    // the other. Both separators are accepted; both become `/`.
+    //
+    // Normalise both sides to the same shape: separators as `/`, no
+    // verbatim prefix, and a leading `/` kept on both so a rooted path
+    // still matches a rooted root. A Windows temp dir can be handed to the
+    // index with the prefix and to the tool without it; dropping it from
+    // one side only left `ws/...` against `/ws`, which matched nothing, and
+    // the visibility filter then kept every hit (#522, Windows CI).
+    let norm = |p: &str| {
+        let p = p
+            .strip_prefix(r"\\?\")
+            .or_else(|| p.strip_prefix(r"\\.\"))
+            .unwrap_or(p);
+        let p = p.replace(['\\', '/'], "/");
+        if p.starts_with('/') {
+            p
+        } else {
+            format!("/{p}")
+        }
+    };
+    let root = norm(&root.to_string_lossy());
+    let root = root.trim_end_matches('/');
+    let path = norm(path);
+    // A prefix match on the string alone is not enough: `/home/fum/ws` is a
+    // prefix of `/home/fum/ws-sessions`, and that sibling is not a directory
+    // inside the workspace. Require a separator at the join, so the relation
+    // holds only for a real descendant.
+    let rest = path
+        .strip_prefix(root)
+        .filter(|r| r.is_empty() || r.starts_with('/'))
+        .map(|r| r.trim_start_matches('/').to_string());
+    if rest.is_some() {
+        return rest;
+    }
+    // A segment of the path that merely *starts with* a segment of the root
+    // is a different directory (`/home/fum/ws-sessions` against a root of
+    // `/home/fum/ws`), not a descendant of it, so the relation fails here
+    // rather than reading the sibling as `ws-sessions/...`.
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let root_parts: Vec<&str> = root.trim_matches('/').split('/').collect();
+    if parts.len() > root_parts.len()
+        && parts[..root_parts.len()]
+            .iter()
+            .zip(&root_parts)
+            .any(|(p, r)| p.starts_with(r) && p != r)
+    {
+        return None;
+    }
+    // A path outside the root is still relatable when it sits under a path
+    // that *ends* with the root's segments: the sessions directory may be
+    // configured away from `<workspace>/sessions`, and its hits must be
+    // filtered like any other. Matching the tail, rather than the whole
+    // root, is what lets `/home/fum/ws/data/sessions/...` relate to a root
+    // of `/home/fum/ws` as `data/sessions/...`; a path that merely shares a
+    // prefix (`/home/fum/ws-annex/...`) is not under it and stays `None`.
+    // Segment-wise, and a segment matches only when it *starts with* the
+    // root's segment: the sessions directory is often a sibling of the
+    // workspace (`/home/fum/ws` against `/home/fum/ws-sessions`), and the
+    // root's last segment is the one that carries that relationship. A
+    // segment that merely shares a prefix with an earlier one (`/home/fum`
+    // against `/home/fumws`) is not the same directory.
+    let tail: Vec<&str> = root.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    if tail.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() <= tail.len() {
+        return None;
+    }
+    let (head, rest) = parts.split_at(parts.len() - tail.len());
+    let matched = head
+        .iter()
+        .zip(tail.iter())
+        .all(|(p, t)| p.starts_with(t));
+    if !matched {
+        return None;
+    }
+    // Every segment of the root's tail must be the path's own: a segment
+    // that merely starts with the root's (`/home/fumws` against `/home/fum`)
+    // is a different directory, and the path is then not under the root.
+    let out = rest.join("/");
+    (!out.is_empty()).then_some(out)
+}
+
+/// The tree the index partitions memory by, relative to the workspace root.
+/// The sessions tree is not a constant: `Config::sessions_dir` may point it
+/// anywhere, so it is passed in (see [`hidden_namespace_tree`]).
+const MEMORY_TREE: &str = "memory";
+
+/// The namespace directories this turn may see, one per namespace in its
+/// chain: its own, and the ones it includes. The same chain the memory
+/// and session tools scope by, so `workspace_search` cannot reach further
+/// than the system prompt already lets it (#219).
+fn visible_namespaces() -> Vec<String> {
+    current_memory_chain().into_iter().map(|a| a.name).collect()
+}
+
+/// Whether a workspace-relative path (as `stored_rel` renders it, `/`
+/// separated) is inside one of the partitioned trees — `memory/`, and
+/// whichever directory holds the sessions — but outside everything this
+/// turn may see.
+///
+/// A path with no namespace segment — `memory/notes.md`, `sessions/x.jsonl`
+/// — is not partitioned and stays visible. So is anything outside the two
+/// trees, whatever it is called.
+fn is_hidden_namespace_path(
+    rel: &str,
+    visible: &[String],
+    sessions_tree: Option<&str>,
+) -> bool {
+    // The sessions tree may be more than one segment (`data/sessions`), so
+    // the remainder is whatever follows the tree, not just one segment.
+    let partitioned = rel == MEMORY_TREE
+        || rel.starts_with("memory/")
+        || sessions_tree.is_some_and(|t| rel == t || rel.starts_with(&format!("{t}/")));
+    if !partitioned {
+        return false;
+    }
+    // The namespace is the segment immediately after the tree, and it is a
+    // *directory*: `memory/notes.md` is a file directly under the tree, not
+    // a namespace called `notes.md`. Only a segment followed by another `/`
+    // is one.
+    let after_tree = if let Some(r) = rel.strip_prefix("memory/") {
+        r
+    } else {
+        let t = sessions_tree.expect("checked above");
+        &rel[t.len() + 1..]
+    };
+    let Some((ns, after)) = after_tree.split_once('/') else {
+        return false;
+    };
+    if ns.is_empty() || after.is_empty() {
+        return false;
+    }
+    // A leading dot is not a namespace: `memory/.obsidian/` is a directory
+    // inside `memory/`, not a namespace called `.obsidian`.
+    if ns.starts_with('.') {
+        return false;
+    }
+    !visible.iter().any(|v| v == ns)
+}
+
+/// The workspace-relative tree the sessions directory sits in, when it is
+/// one: `Some("sessions")` for the default `<workspace>/sessions`, and for a
+/// configured directory inside the workspace. `None` when the sessions live
+/// outside the workspace root — there is nothing under the root to filter,
+/// and [`stored_rel`] relates such paths by their tail instead.
+fn hidden_namespace_tree(root: &Path, sessions_dir: &Path) -> Option<String> {
+    let norm = |p: &Path| {
+        p.components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    let root = norm(root).trim_matches('/').to_string();
+    let dir = norm(sessions_dir).trim_matches('/').to_string();
+    let rest = dir.strip_prefix(&root)?.trim_start_matches('/');
+    if rest.is_empty() {
+        // The sessions directory *is* the workspace root: every hit would be
+        // a session, and filtering them all would empty every search.
+        return None;
+    }
+    Some(rest.to_string())
+}
+
+/// Resolve the optional `path` argument into the retrieve layer's
+/// workspace-root-absolute prefix. The retrieve layer matches documents by
+/// `path.starts_with(prefix)`, where the stored path is absolute, so a
+/// relative prefix like `memory/` would silently match nothing.
+fn search_path_prefix(own: &WorkspaceState, input: &Value) -> Result<Option<std::path::PathBuf>> {
+    match input.get("path") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(rel)) => {
+            anyhow::ensure!(!rel.is_empty(), "'path' must not be empty");
+            anyhow::ensure!(!rel.contains('\0'), "'path' must not contain NUL: {rel:?}");
+            let rel = rel.trim_start_matches('/');
+            anyhow::ensure!(!rel.is_empty(), "'path' must not be '/'");
+            anyhow::ensure!(
+                !rel.split('/').any(|seg| seg == "." || seg == ".."),
+                "'path' must not contain '.' or '..' components: {rel:?}"
+            );
+            let root = lock(own).workspace.root.clone();
+            // The retrieve layer matches with a raw string `starts_with`, so an
+            // unanchored prefix like `memory` would also swallow `memory-annexes/`.
+            // Anchor on a separator instead, in whichever form the host's own
+            // paths use: `rel` arrives with `/` because that is what a caller
+            // types, but on Windows the stored paths carry `\`, so a prefix
+            // ending in `/` matches nothing there (#522's review).
+            let seps = [std::path::MAIN_SEPARATOR, '/'];
+            let mut joined = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let tail = joined.to_string_lossy().to_string();
+            if !seps.iter().any(|c| tail.ends_with(*c)) {
+                joined.push(std::path::MAIN_SEPARATOR.to_string());
+            }
+            Ok(Some(joined))
+        }
+        Some(other) => anyhow::bail!("path must be a string, got {other}"),
+    }
+}
+
+/// The tail of an indexed path, relative to the workspace root, in the form a
+/// caller would recognise. Windows hands back verbatim paths (`\\?\C:\...`)
+/// with backslash separators, so a literal `"notes/a.md"` never appears in the
+/// output there; joining with `std::path::MAIN_SEPARATOR` keeps the assertion
+/// platform-independent instead of pinning it to POSIX.
+#[cfg(test)]
+fn rel_tail(rel: &str) -> String {
+    let sep = std::path::MAIN_SEPARATOR.to_string();
+    rel.split('/').collect::<Vec<&str>>().join(&sep)
+}
+
+/// Drop the hits this turn's namespaces hide, and render the rest.
+///
+/// The retrieve layer has already applied `limit`, so filtering after it
+/// can only ever return fewer than `limit` hits. That is the trade the
+/// caller asked for — a hidden hit must not be *counted* — so the query
+/// is over-fetched by the number of namespaces in play and filtered here.
+fn filter_and_render(
+    results: &[sapphire_framework::workspace::FileSearchResult],
+    root: &std::path::Path,
+    visible: &[String],
+    sessions_tree: Option<&str>,
+    score: bool,
+    limit: usize,
+) -> Vec<String> {
+    results
+        .iter()
+        .filter(|r| {
+            let rel = stored_rel(&r.path, root).unwrap_or_else(|| r.path.clone());
+            !is_hidden_namespace_path(&rel, visible, sessions_tree)
+        })
+        .take(limit)
+        .map(|r| {
+            render_hit(
+                &r.path,
+                if score { Some(r.score) } else { None },
+                &r.snippet,
+            )
+        })
+        .collect()
+}
+
+/// Render one search hit: the path, an optional score, and the matched excerpt.
+/// A document with an empty body has an empty snippet, which would otherwise
+/// leave a bare indented line under the path.
+fn render_hit(path: &str, score: Option<f64>, snippet: &str) -> String {
+    let head = match score {
+        Some(s) => format!("- {path} [score: {s:.4}]"),
+        None => format!("- {path}"),
+    };
+    if snippet.is_empty() {
+        head
+    } else {
+        format!("{head}\n  {snippet}")
+    }
+}
+
 /// Full-text and semantic search across workspace files.
 pub struct WorkspaceSearchTool {
     state: Arc<WorkspaceState>,
+    /// Where this host keeps session JSONL, resolved by
+    /// `Config::resolved_sessions_dir`. The namespace filter has to know
+    /// it: a configured sessions directory away from `<workspace>/sessions`
+    /// would otherwise leave every session hit unfiltered.
+    sessions_dir: std::path::PathBuf,
     spec: ToolSpec,
 }
 
 impl WorkspaceSearchTool {
-    pub fn new(state: Arc<WorkspaceState>) -> Self {
+    pub fn new(state: Arc<WorkspaceState>, sessions_dir: std::path::PathBuf) -> Self {
         Self {
             state,
+            sessions_dir,
             spec: ToolSpec {
                 kind: ToolKind::Search,
                 group: Some(crate::config::ToolGroup::Fs),
@@ -558,7 +830,9 @@ impl WorkspaceSearchTool {
                     Two modes are available: \
                     'fts' (full-text / BM25, always available) and \
                     'semantic' (vector similarity, requires an embedder to be configured — falls back to fts if unavailable). \
-                    Returns matching file titles and paths.".into(),
+                    Returns matching file paths with a short excerpt of the matched text. \
+                    Pass 'path' to restrict the search to a workspace-relative directory \
+                    (e.g. 'memory/' or 'sessions/').".into(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -576,6 +850,10 @@ impl WorkspaceSearchTool {
                             "type": "integer",
                             "description": "Maximum number of results (default 10).",
                             "default": 10
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "Optional workspace-relative directory to restrict the search to, e.g. 'memory/' or 'sessions/'."
                         }
                     },
                     "required": ["query"]
@@ -596,29 +874,46 @@ impl Tool for WorkspaceSearchTool {
         let limit = input["limit"].as_u64().unwrap_or(10) as usize;
         let mode = input["mode"].as_str().unwrap_or("fts");
 
+        let prefix = search_path_prefix(&self.state, input)?;
         let state = lock(&self.state);
+        // The namespaces this turn may see, and the root the stored paths
+        // are stripped against. Computed once: both search paths below
+        // filter by them.
+        let visible = visible_namespaces();
+        let root = state.workspace.root.clone();
+        let sessions_tree = hidden_namespace_tree(&root, &self.sessions_dir);
+        // Over-fetch, so filtering hidden hits out cannot cost the caller a
+        // result they were owed. The retrieve layer applies `limit` to
+        // files, and hidden files can sort ahead of visible ones, so the
+        // margin has to cover a whole page of hidden hits and not merely
+        // one per namespace.
+        const HIDDEN_MARGIN: usize = 8;
+        let fetch = limit.saturating_add(HIDDEN_MARGIN);
 
         if mode == "semantic"
             && let Some(embedder) = state.embedder()
         {
-            let vq = VectorQuery::new(query, &*embedder).limit(limit);
+            let mut vq = VectorQuery::new(query, &*embedder).limit(fetch);
+            if let Some(p) = &prefix {
+                vq = vq.path_prefix(p);
+            }
             let results = state
                 .retrieve_db()
                 .search_similar(&vq)
                 .context("Vector similarity search failed")?;
 
-            if results.is_empty() {
+            let lines = filter_and_render(&results, &root, &visible, sessions_tree.as_deref(), true, limit);
+            if lines.is_empty() {
                 return Ok("No results found.".to_string());
             }
-            let lines: Vec<String> = results
-                .iter()
-                .map(|r| format!("- {} [score: {:.4}]", r.path, r.score))
-                .collect();
             return Ok(format!("[semantic]\n{}", lines.join("\n")));
         }
 
         // FTS (default or fallback)
-        let fq = FtsQuery::new(query).limit(limit);
+        let mut fq = FtsQuery::new(query).limit(fetch);
+        if let Some(p) = &prefix {
+            fq = fq.path_prefix(p);
+        }
         let results = state
             .retrieve_db()
             .search_fts(&fq)
@@ -633,7 +928,10 @@ impl Tool for WorkspaceSearchTool {
         } else {
             "[fts]\n"
         };
-        let lines: Vec<String> = results.iter().map(|r| format!("- {}", r.path)).collect();
+        let lines = filter_and_render(&results, &root, &visible, sessions_tree.as_deref(), false, limit);
+        if lines.is_empty() {
+            return Ok("No results found.".to_string());
+        }
         Ok(format!("{}{}", header, lines.join("\n")))
     }
 }
@@ -897,6 +1195,332 @@ mod tests {
         assert!(out.contains("public fact"), "{out}");
         // A read-only namespace is not rewritten to bump the read counters.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "public fact");
+    }
+
+    #[tokio::test]
+    async fn workspace_search_returns_the_matched_text() {
+        let state = test_state();
+        let dir = root(&state).join("notes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.md"), "The zibroflax blooms in spring.\n").unwrap();
+        std::fs::write(dir.join("b.md"), "Nothing of interest here.\n").unwrap();
+        // Index directly rather than via `sync_retrieve`: the tempdir root is
+        // dotted (`.tmpXXXX`), and the indexer's walk prunes dotted directory
+        // components at any depth — including the root itself — so a bulk sync
+        // of a tempdir workspace indexes nothing.
+        let db = state.retrieve_db();
+        db.upsert_document(&sapphire_framework::workspace::Document {
+            id: 1,
+            body: "The zibroflax blooms in spring.".into(),
+            path: dir.join("a.md").to_string_lossy().into_owned(),
+            kind: Default::default(),
+        })
+        .unwrap();
+        // Indexed too, so the negative assertion below is not vacuous: the query
+        // matches a.md only, and b.md must be absent for that reason and not
+        // merely because it was never in the index.
+        db.upsert_document(&sapphire_framework::workspace::Document {
+            id: 2,
+            body: "The zibroflax wilted by autumn.".into(),
+            path: dir.join("b.md").to_string_lossy().into_owned(),
+            kind: Default::default(),
+        })
+        .unwrap();
+        db.rebuild_fts().unwrap();
+
+        let tool = WorkspaceSearchTool::new(Arc::clone(&state), root(&state).join("sessions"));
+        // The excerpt is what makes a session hit usable: without it the
+        // result is just a path the agent would have to read back.
+        let out = tool
+            .execute(&json!({"query": "zibroflax blooms"}))
+            .await
+            .unwrap();
+        let a = rel_tail("notes/a.md");
+        assert!(out.contains(&a), "{out}");
+        assert!(out.contains("zibroflax blooms in spring"), "{out}");
+        // b.md is indexed and matches "zibroflax" alone, so its absence here is
+        // the phrase filter working, not an empty index.
+        assert!(!out.contains(&rel_tail("notes/b.md")), "{out}");
+        // ...and it does come back once the phrase is dropped, which is what
+        // makes the line above mean something.
+        let both = tool.execute(&json!({"query": "zibroflax"})).await.unwrap();
+        assert!(both.contains(&rel_tail("notes/b.md")), "{both}");
+        assert!(both.contains("zibroflax wilted by autumn"), "{both}");
+    }
+
+    #[tokio::test]
+    async fn workspace_search_path_scopes_the_search() {
+        let state = test_state();
+        for (dir, body) in [
+            ("memory/default", "shared term: quaple"),
+            ("sessions/default", "shared term: quaple"),
+        ] {
+            let d = root(&state).join(dir);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("hit.md"), body).unwrap();
+        }
+        // Indexed directly, not via a bulk sync: see the note in
+        // `workspace_search_returns_the_matched_text`.
+        let db = state.retrieve_db();
+        db.upsert_document(&sapphire_framework::workspace::Document {
+            id: 1,
+            body: "shared term: quaple".into(),
+            path: root(&state)
+                .join("memory/default/hit.md")
+                .to_string_lossy()
+                .into_owned(),
+            kind: Default::default(),
+        })
+        .unwrap();
+        db.upsert_document(&sapphire_framework::workspace::Document {
+            id: 2,
+            body: "shared term: quaple".into(),
+            path: root(&state)
+                .join("sessions/default/hit.md")
+                .to_string_lossy()
+                .into_owned(),
+            kind: Default::default(),
+        })
+        .unwrap();
+        db.rebuild_fts().unwrap();
+
+        let tool = WorkspaceSearchTool::new(Arc::clone(&state), root(&state).join("sessions"));
+        let global = tool
+            .execute(&json!({"query": "quaple", "limit": 10}))
+            .await
+            .unwrap();
+        let m = rel_tail("memory/default/hit.md");
+        let sess = rel_tail("sessions/default/hit.md");
+        assert!(global.contains(&m), "{global}");
+        assert!(global.contains(&sess), "{global}");
+
+        let scoped = tool
+            .execute(&json!({"query": "quaple", "path": "memory/"}))
+            .await
+            .unwrap();
+        assert!(scoped.contains(&m), "{scoped}");
+        assert!(!scoped.contains(&sess), "{scoped}");
+    }
+
+    /// A hit in a namespace this turn cannot see is dropped, and does not
+    /// consume a slot of `limit`: with `limit: 1` and two hidden hits
+    /// ahead of a visible one, the visible one still comes back (#219).
+    #[tokio::test]
+    async fn workspace_search_hides_other_namespaces() {
+        let state = test_state();
+        let db = state.retrieve_db();
+        for (id, rel, body) in [
+            (1, "memory/mom/knowledge/secret.md", "quaple in mom"),
+            (2, "sessions/mom/s.jsonl", "quaple in mom sessions"),
+            (3, "memory/default/knowledge/own.md", "quaple in own"),
+            (4, "notes/public.md", "quaple outside both trees"),
+            (5, "notes/also-public.md", "quaple outside both trees too"),
+        ] {
+            db.upsert_document(&sapphire_framework::workspace::Document {
+                id,
+                body: body.into(),
+                path: root(&state).join(rel).to_string_lossy().into_owned(),
+                kind: Default::default(),
+            })
+            .unwrap();
+        }
+        db.rebuild_fts().unwrap();
+
+        let tool = WorkspaceSearchTool::new(Arc::clone(&state), root(&state).join("sessions"));
+        // FTS returns one result per file, and the two hidden files sort
+        // ahead of the visible ones, so `limit: 2` asks for exactly the
+        // two that must be dropped. If a hidden hit consumed a slot the
+        // visible one would be missing, not merely not first.
+        let own = scope_memory_namespace(chain(&["default"]), async {
+            tool.execute(&json!({"query": "quaple", "limit": 2}))
+                .await
+                .unwrap()
+        })
+        .await;
+        assert!(
+            own.contains(&rel_tail("memory/default/knowledge/own.md")),
+            "a hidden hit took the slot: {own}"
+        );
+        assert!(own.contains(&rel_tail("notes/public.md")), "{own}");
+        assert!(!own.contains("secret"), "{own}");
+        assert!(!own.contains("mom/s.jsonl"), "{own}");
+
+        // The same search from a namespace that includes `mom` sees it.
+        let incl = scope_memory_namespace(chain(&["mom", "default"]), async {
+            tool.execute(&json!({"query": "quaple", "limit": 10}))
+                .await
+                .unwrap()
+        })
+        .await;
+        assert!(incl.contains("secret"), "{incl}");
+        assert!(incl.contains("mom/s.jsonl"), "{incl}");
+    }
+
+    /// The restriction holds when `path` names another namespace too: the
+    /// explicit prefix narrows, it does not widen.
+    #[tokio::test]
+    async fn workspace_search_path_cannot_widen_past_the_namespace() {
+        let state = test_state();
+        let db = state.retrieve_db();
+        for (id, rel) in [
+            (1, "memory/mom/knowledge/secret.md"),
+            (2, "memory/default/knowledge/own.md"),
+        ] {
+            db.upsert_document(&sapphire_framework::workspace::Document {
+                id,
+                body: "quaple".into(),
+                path: root(&state).join(rel).to_string_lossy().into_owned(),
+                kind: Default::default(),
+            })
+            .unwrap();
+        }
+        db.rebuild_fts().unwrap();
+        let tool = WorkspaceSearchTool::new(Arc::clone(&state), root(&state).join("sessions"));
+        let out = scope_memory_namespace(chain(&["default"]), async {
+            tool.execute(&json!({"query": "quaple", "path": "memory/", "limit": 10}))
+                .await
+                .unwrap()
+        })
+        .await;
+        assert!(out.contains("own.md"), "{out}");
+        assert!(!out.contains("secret"), "{out}");
+    }
+
+    /// A stored path with the host's own separators — what a walk actually
+    /// produces, `\` on Windows — is still matched by a `memory/` prefix
+    /// and still filtered by namespace. The prefix used to end in `/`
+    /// unconditionally, so on Windows it matched nothing at all.
+    #[test]
+    fn a_host_separator_path_is_matched_and_filtered() {
+        for root in ["/ws", r"\\?\ws", r"\\.\ws"] {
+            let root = std::path::Path::new(root);
+            // As a Windows walk would store it, and as a POSIX one would.
+            for stored in [
+                r"/ws\memory\mom\knowledge\secret.md",
+                "/ws/memory/mom/knowledge/secret.md",
+                // What a Windows temp dir can be handed to the index as, while
+                // the tool is given the plain form. The exact prefix match used
+                // to fail here and the filter kept every hit (#522, Windows CI).
+                r"\\?\ws\memory\mom\knowledge\secret.md",
+                r"\\.\ws\memory\mom\knowledge\secret.md",
+            ] {
+                let rel = stored_rel(stored, root).unwrap();
+                assert_eq!(rel, "memory/mom/knowledge/secret.md", "{stored}");
+                assert!(
+                    is_hidden_namespace_path(&rel, &["default".to_string()], Some("sessions")),
+                    "{rel}"
+                );
+                assert!(
+                    !is_hidden_namespace_path(&rel, &["mom".to_string()], Some("sessions")),
+                    "{rel}"
+                );
+            }
+            // The sessions tree is partitioned by the same rule, wherever it
+            // sits: a configured directory inside the workspace is named by
+            // its own tree, not by a hardcoded `sessions`.
+            assert!(is_hidden_namespace_path(
+                "data/sessions/mom/s.jsonl",
+                &["default".to_string()],
+                Some("data/sessions")
+            ));
+            assert!(!is_hidden_namespace_path(
+                "data/sessions/mom/s.jsonl",
+                &["mom".to_string()],
+                Some("data/sessions")
+            ));
+            // Never hidden: a file directly under a tree (no namespace
+            // segment), a dot-directory, and anything outside both trees.
+            for rel in [
+                "memory/notes.md",
+                "memory/.obsidian/x.md",
+                "sessions/x.jsonl",
+                "notes/memory/mom.md",
+            ] {
+                assert!(!is_hidden_namespace_path(rel, &[], Some("sessions")), "{rel}");
+            }
+            // And a namespace that is visible is never hidden, wherever it sits.
+            assert!(!is_hidden_namespace_path(
+                "memory/mom/x.md",
+                &["mom".to_string()],
+                Some("sessions")
+            ));
+        }
+    }
+
+    /// The sessions tree is not a constant: a `sessions_dir` configured
+    /// inside the workspace is the tree the filter partitions by, so session
+    /// hits in another namespace are dropped there too.
+    #[tokio::test]
+    async fn workspace_search_filters_a_configured_sessions_dir() {
+        let state = test_state();
+        let db = state.retrieve_db();
+        for (id, rel) in [
+            (1, "data/sessions/mom/s.jsonl"),
+            (2, "data/sessions/default/s.jsonl"),
+        ] {
+            db.upsert_document(&sapphire_framework::workspace::Document {
+                id,
+                body: "quaple".into(),
+                path: root(&state).join(rel).to_string_lossy().into_owned(),
+                kind: Default::default(),
+            })
+            .unwrap();
+        }
+        db.rebuild_fts().unwrap();
+        let tool = WorkspaceSearchTool::new(Arc::clone(&state), root(&state).join("data/sessions"));
+        let own = scope_memory_namespace(chain(&["default"]), async {
+            tool.execute(&json!({"query": "quaple", "limit": 10}))
+                .await
+                .unwrap()
+        })
+        .await;
+        assert!(own.contains(&rel_tail("data/sessions/default/s.jsonl")), "{own}");
+        assert!(!own.contains("mom"), "{own}");
+    }
+
+    /// A sessions directory configured outside the workspace root: its hits
+    /// are related by the root's tail, and filtered like any other.
+    #[test]
+    fn a_sessions_dir_outside_the_root_is_related_by_its_tail() {
+        let root = std::path::Path::new("/home/fum/ws");
+        // A sibling of the root whose name starts with the root's last
+        // segment (`/home/fum/ws-sessions`) is not a descendant of the
+        // workspace, so it stays unrelatable rather than being read as
+        // `ws-sessions/...`.
+        assert_eq!(
+            stored_rel("/home/fum/ws-sessions/mom/s.jsonl", root),
+            None
+        );
+        // A directory that merely shares a prefix with an earlier segment is
+        // not the root's parent, and stays unrelatable.
+        assert_eq!(stored_rel("/home/fumws/sessions/x.jsonl", root), None);
+        // The root itself relates to the empty path, not to `None`.
+        assert_eq!(stored_rel("/home/fum/ws", root).as_deref(), Some(""));
+        // The root's own tail is not a namespace path: `ws/...` is the root
+        // itself, not a directory inside it.
+        assert_eq!(stored_rel("/home/fum/ws/note.md", root).as_deref(), Some("note.md"));
+        assert_eq!(stored_rel("/elsewhere/note.md", root), None);
+        // And the tree the filter uses is `None` for an outside directory.
+        assert_eq!(hidden_namespace_tree(root, &std::path::PathBuf::from("/data/sessions")), None);
+        assert_eq!(
+            hidden_namespace_tree(root, &root.join("sessions")).as_deref(),
+            Some("sessions")
+        );
+        assert_eq!(hidden_namespace_tree(root, root).as_deref(), None);
+    }
+
+    #[tokio::test]
+    async fn workspace_search_path_is_validated() {
+        let state = test_state();
+        let tool = WorkspaceSearchTool::new(Arc::clone(&state), root(&state).join("sessions"));
+        for bad in [
+            json!({"query": "x", "path": ""}),
+            json!({"query": "x", "path": "../etc"}),
+            json!({"query": "x", "path": 7}),
+        ] {
+            let err = tool.execute(&bad).await.unwrap_err().to_string();
+            assert!(err.contains("path"), "{bad}: {err}");
+        }
     }
 
     #[tokio::test]
