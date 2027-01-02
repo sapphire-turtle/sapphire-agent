@@ -542,23 +542,56 @@ fn empty_set_hint(dir: &std::path::Path) -> String {
     )
 }
 
-/// Whether an error from an update is the no-origin fact rather than a
-/// failed call, so the update-all aggregate reports it as the former.
-/// Matches on our own wording, which [`no_origin_msg`] owns — reword
-/// that and this must move with it.
-fn is_no_origin(e: &anyhow::Error) -> bool {
-    e.to_string().contains("no recorded origin")
+/// An entry whose stored `origin` remote is gone: the fact an update has to
+/// report as a refusal rather than as a failed call (#519, #521).
+///
+/// Carried as a type, not as prose. The update-all aggregates used to ask
+/// "is this the no-origin fact?" by matching our own error string, which
+/// held only for as long as [`NoOriginError`]'s wording did — reword it and
+/// the aggregate silently went back to labelling a missing origin "failed",
+/// with no test failing, because those tests assert on the message and not
+/// on the marker. Branching on the error chain removes the coupling: the
+/// message and the test can move independently.
+#[derive(Debug)]
+struct NoOriginError {
+    /// Where the entry lives — the directory an update would pull from.
+    dest: String,
+    /// The entry's name, as the caller spelled it.
+    name: String,
 }
+
+impl std::fmt::Display for NoOriginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "'{name}' has no recorded origin remote in {dest}, so there is \
+             nothing to pull from. Run skill_uninstall then skill_install to \
+             give it one.",
+            name = self.name,
+            dest = self.dest
+        )
+    }
+}
+
+impl std::error::Error for NoOriginError {}
 
 /// The refusal for an entry whose stored `origin` is gone: what is
 /// missing, where it is, and the two calls that put it back. `skill_install`
 /// refuses an existing destination on both paths, so naming it alone would
 /// send the caller in a loop — `skill_uninstall` has to be named first.
-fn no_origin_msg(dest: &str, name: &str) -> String {
-    format!(
-        "'{name}' has no recorded origin remote in {dest}, so there is nothing to pull \
-         from. Run skill_uninstall then skill_install to give it one."
-    )
+fn no_origin_err(dest: &str, name: &str) -> NoOriginError {
+    NoOriginError {
+        dest: dest.to_owned(),
+        name: name.to_owned(),
+    }
+}
+
+/// Whether an error from an update is the no-origin fact rather than a
+/// failed call, so the update-all aggregate reports it as the former.
+/// Walks the error chain, so a wrapper around [`NoOriginError`] — or an
+/// anyhow context around it — still counts; the wording is irrelevant.
+fn is_no_origin(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<NoOriginError>())
 }
 
 /// Interpret a finished [`ClientRun`]: bail on a timeout or a failing
@@ -1133,7 +1166,7 @@ impl SkillUpdateTool {
             LOCAL_TIMEOUT,
         )?
         else {
-            anyhow::bail!(no_origin_msg(&dir_str, name));
+            anyhow::bail!(no_origin_err(&dir_str, name));
         };
         validate_source_url(&remote)?;
 
@@ -1175,7 +1208,7 @@ impl SkillUpdateTool {
             LOCAL_TIMEOUT,
         )?
         else {
-            anyhow::bail!(no_origin_msg(&dest, name));
+            anyhow::bail!(no_origin_err(&dest, name));
         };
         validate_source_url(&remote)?;
 
@@ -3152,6 +3185,40 @@ mod tests {
         assert!(
             dest.exists(),
             "a refused removal must leave the entry alone"
+        );
+    }
+
+    /// The marker, not the prose: what the aggregates branch on (#521).
+    /// The wording is free to change — these two assert the fact, and the
+    /// message tests below assert the wording.
+    #[test]
+    fn the_no_origin_fact_is_a_typed_marker() {
+        let bare: anyhow::Error = no_origin_err("/ws/skills/x", "x").into();
+        assert!(is_no_origin(&bare), "a bare NoOriginError must count");
+        // Wrapped, which is what an anyhow context does: the chain is walked,
+        // so a caller that adds context does not break the aggregate.
+        let wrapped =
+            anyhow::Error::new(no_origin_err("/ws/skills/x", "x")).context("updating 'x'");
+        assert!(is_no_origin(&wrapped), "a wrapped NoOriginError must count");
+        // And an unrelated failure must not be mistaken for it.
+        assert!(!is_no_origin(&anyhow::anyhow!("pull failed: exit 128")));
+        // The coupling this refactor removes, pinned: an error whose
+        // *wording* carries none of the marker's phrases still counts,
+        // because the fact is in the chain. Under the old
+        // `to_string().contains("no recorded origin")` this returned
+        // false, so this case is what fails on a reversion.
+        let reworded = anyhow::Error::new(NoOriginError {
+            dest: "/ws/skills/x".to_owned(),
+            name: "x".to_owned(),
+        })
+        .context("the remote is not there any more");
+        assert!(
+            !reworded.to_string().contains("no recorded origin"),
+            "the fixture must not carry the marker's own wording"
+        );
+        assert!(
+            is_no_origin(&reworded),
+            "the fact must survive a wording that never says it"
         );
     }
 
