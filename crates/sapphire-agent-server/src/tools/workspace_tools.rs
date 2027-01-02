@@ -662,8 +662,28 @@ impl Tool for WorkspaceSearchTool {
     }
 
     async fn execute(&self, input: &serde_json::Value) -> Result<String> {
-        let query = input["query"].as_str().context("missing 'query'")?;
-        let limit = input["limit"].as_u64().unwrap_or(10) as usize;
+        // `as_str` alone lets `""` and `"   "` through, and the retrieve
+        // layer then matches nothing and reports "No results found." —
+        // which reads as an empty workspace rather than a bad argument
+        // (#523's review). A non-string is an error too, not a silent
+        // fall-back, matching how `namespace` and `path` behave.
+        let query = match input.get("query") {
+            Some(Value::String(q)) if !q.trim().is_empty() => q.as_str(),
+            Some(Value::String(_)) => anyhow::bail!("'query' must not be empty"),
+            Some(other) => anyhow::bail!("query must be a string, got {other}"),
+            None => anyhow::bail!("missing 'query'"),
+        };
+        // Same reasoning: a `limit` of `0` or a non-number would otherwise
+        // silently return nothing.
+        let limit = match input.get("limit") {
+            None | Some(Value::Null) => 10,
+            Some(Value::Number(n)) => {
+                let l = n.as_u64().context("'limit' must be a whole number")?;
+                anyhow::ensure!(l > 0, "'limit' must be at least 1");
+                l as usize
+            }
+            Some(other) => anyhow::bail!("limit must be a number, got {other}"),
+        };
         let mode = input["mode"].as_str().unwrap_or("fts");
 
         let prefix = search_path_prefix(&self.state, input)?;
