@@ -550,12 +550,33 @@ fn stored_rel(path: &str, root: &std::path::Path) -> Option<String> {
     // and on a POSIX host `Path::strip_prefix` would not read that as a
     // separator, so the same stored path would resolve on one host and not
     // the other. Both separators are accepted; both become `/`.
-    let root = root
-        .to_string_lossy()
-        .trim_end_matches(['/', '\\'])
-        .to_string();
-    let rest = path.strip_prefix(&root)?.strip_prefix(['/', '\\'])?;
-    Some(rest.replace(['\\', '/'], "/"))
+    //
+    // Normalise both sides to the same shape: separators as `/`, no
+    // verbatim prefix, and a leading `/` kept on both so a rooted path
+    // still matches a rooted root. A Windows temp dir can be handed to the
+    // index with the prefix and to the tool without it; dropping it from
+    // one side only left `ws/...` against `/ws`, which matched nothing, and
+    // the visibility filter then kept every hit (#522, Windows CI).
+    let norm = |p: &str| {
+        let p = p
+            .strip_prefix(r"\\?\")
+            .or_else(|| p.strip_prefix(r"\\.\"))
+            .unwrap_or(p);
+        let p = p.replace(['\\', '/'], "/");
+        if p.starts_with('/') {
+            p
+        } else {
+            format!("/{p}")
+        }
+    };
+    let root = norm(&root.to_string_lossy());
+    let root = root.trim_end_matches('/');
+    let path = norm(path);
+    let rest = path
+        .strip_prefix(root)?
+        .strip_prefix('/')
+        .or_else(|| path.strip_prefix(root))?;
+    Some(rest.to_string())
 }
 
 /// The two trees the index partitions by namespace, relative to the
@@ -1293,38 +1314,45 @@ mod tests {
     /// unconditionally, so on Windows it matched nothing at all.
     #[test]
     fn a_host_separator_path_is_matched_and_filtered() {
-        let root = std::path::Path::new("/ws");
-        // As a Windows walk would store it, and as a POSIX one would.
-        for stored in [
-            r"/ws\memory\mom\knowledge\secret.md",
-            "/ws/memory/mom/knowledge/secret.md",
-        ] {
-            let rel = stored_rel(stored, root).unwrap();
-            assert_eq!(rel, "memory/mom/knowledge/secret.md", "{stored}");
-            assert!(
-                is_hidden_namespace_path(&rel, &["default".to_string()]),
-                "{rel}"
-            );
-            assert!(
-                !is_hidden_namespace_path(&rel, &["mom".to_string()]),
-                "{rel}"
-            );
+        for root in ["/ws", r"\\?\ws", r"\\.\ws"] {
+            let root = std::path::Path::new(root);
+            // As a Windows walk would store it, and as a POSIX one would.
+            for stored in [
+                r"/ws\memory\mom\knowledge\secret.md",
+                "/ws/memory/mom/knowledge/secret.md",
+                // What a Windows temp dir can be handed to the index as, while
+                // the tool is given the plain form. The exact prefix match used
+                // to fail here and the filter kept every hit (#522, Windows CI).
+                r"\\?\ws\memory\mom\knowledge\secret.md",
+                r"\\.\ws\memory\mom\knowledge\secret.md",
+            ] {
+                let rel = stored_rel(stored, root).unwrap();
+                assert_eq!(rel, "memory/mom/knowledge/secret.md", "{stored}");
+                assert!(
+                    is_hidden_namespace_path(&rel, &["default".to_string()]),
+                    "{rel}"
+                );
+                assert!(
+                    !is_hidden_namespace_path(&rel, &["mom".to_string()]),
+                    "{rel}"
+                );
+            }
+            // Never hidden: a file directly under a tree (no namespace
+            // segment), a dot-directory, and anything outside both trees.
+            for rel in [
+                "memory/notes.md",
+                "memory/.obsidian/x.md",
+                "sessions/x.jsonl",
+                "notes/memory/mom.md",
+            ] {
+                assert!(!is_hidden_namespace_path(rel, &[]), "{rel}");
+            }
+            // And a namespace that is visible is never hidden, wherever it sits.
+            assert!(!is_hidden_namespace_path(
+                "memory/mom/x.md",
+                &["mom".to_string()]
+            ));
         }
-        // Never hidden: a file directly under a tree (no namespace
-        // segment), a dot-directory, and anything outside both trees.
-        for rel in [
-            "memory/notes.md",
-            "memory/.obsidian/x.md",
-            "sessions/x.jsonl",
-            "notes/memory/mom.md",
-        ] {
-            assert!(!is_hidden_namespace_path(rel, &[]), "{rel}");
-        }
-        // And a namespace that is visible is never hidden, wherever it sits.
-        assert!(!is_hidden_namespace_path(
-            "memory/mom/x.md",
-            &["mom".to_string()]
-        ));
     }
 
     #[tokio::test]
